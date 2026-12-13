@@ -19,13 +19,14 @@ PRUNE_LIBRARY_TO_CURRENT = False  # True: 打包前自动备份并清理 ai_tm.j
 MERGE_PREVIOUS_MODS = True  # mods_delta 模式下保留未更新 Mod 的已有汉化，合并出完整 TSW7-ZH-Mods_P.pak
 ALLOW_PARTIAL_PACK = True  # True: 允许在未 100% 翻完时先打包已翻译部分进游戏试玩
 
-# --- 模型与并发（L4 高吞吐配置） ---
+# --- 模型、质量策略与并发（L4 吃满算力・高质量优先配置） ---
 MODEL = 'qwen4'  # 'qwen4' (自动按显存选 Q4_K_M / UD-IQ4_XS) | 'qwen4-l4' (强制 UD-IQ4_XS)
-PARALLEL_SLOTS = 4  # 并发槽位数 (1~4)；L4 优先 4 路并发提速（显存不足自动降级 3->2->1，-c 联动缩放）
+PARALLEL_SLOTS = 4  # 并发槽位数 (1~4)；L4 优先 4 路并发吃满性能（显存不足自动降级 3->2->1，-c 联动缩放）
+USE_TEMPLATE_COMPRESSION = False  # False(默认): 不拆数字模板，完整上下文直译质量更高；仍保留精确去重与站名统一
 RESPONSE_FORMAT_MODE = 'llama.cpp'  # 'llama.cpp' | 'openai'
-BATCH_ROWS = 32
-STATION_BATCH_ROWS = 48
-MAX_BATCH_CHARS = 3000
+BATCH_ROWS = 10
+STATION_BATCH_ROWS = 20
+MAX_BATCH_CHARS = 1200
 PREVIEW_ROWS = 12
 TERM_OVERRIDES = {}  # 例如 {'Strood': '斯特鲁德'}
 SAVE_TO_DRIVE = True
@@ -141,7 +142,7 @@ REPAK_LINUX_SHA256 = '933bdb8e26f34e8fd70ea50201efca39df041de58aa83b1cd6eb83da12
 
 SYSTEM_GENERAL = (
     '为《模拟火车世界 7》从原文翻译成简体中文。输入可能是英文、德文或其他语言。'
-    '自然、准确、简洁，使用铁路专业用语；车次、时间、车型、数字、单位保持正确。'
+    '自然、准确、完整、地道且细节充分，不要为了追求简短而省略定语、背景说明或操作细节；使用规范的铁路专业用语；车次、时间、车型、数字、单位保持正确。'
     '真正约定俗成的缩写与型号（如 PZB、LZB、AWS、TPWS、GSM-R、ICE、TGV）允许保留。'
     '英国机车/动车组型号如 Class 70、Class 805 译为“70 型”“805 型”（禁止译为“车型 70”）；'
     '禁止在中文句中夹杂未翻译的普通英文单词（如 coast、junction、depot、scenic、shuttle、plant、backdrop 等）；完整保留所有数字与编组后缀。'
@@ -184,6 +185,8 @@ BUILTIN_TERM_OVERRIDES = {
     'Cabin Lights On': '司机室照明开启',
     'Cabin Lights Off': '司机室照明关闭',
     'MU Engine Emergency Shutdown': '重联机车引擎紧急停机',
+    'MU Engine Emergency Shutdown Run': '重联机车引擎紧急停机开启',
+    'MU Engine Emergency Shutdown Stop': '重联机车引擎紧急停机停止',
     'MU Train Control': '重联列车控制',
     'West Coast Main Line': '西海岸干线',
     'Henley-on-Thames': '泰晤士河畔亨利',
@@ -518,6 +521,7 @@ def compute_work_plan(
     scope: str = SCOPE,
     reuse_drive_tm: bool = REUSE_DRIVE_TM,
     auto_heal_drive_tm: bool | None = None,
+    use_template_compression: bool | None = None,
     reuse_official_tm: bool = REUSE_OFFICIAL_TM,
     use_glossary_exact: bool = USE_GLOSSARY_EXACT,
     use_imported_paks: bool = USE_IMPORTED_PAKS,
@@ -530,6 +534,8 @@ def compute_work_plan(
 ):
     if auto_heal_drive_tm is None:
         auto_heal_drive_tm = bool(globals().get('AUTO_HEAL_DRIVE_TM', True))
+    if use_template_compression is None:
+        use_template_compression = bool(globals().get('USE_TEMPLATE_COMPRESSION', False))
 
     scope_filter = {'all': {'dlc', 'mod'}, 'dlc': {'dlc'}, 'mods': {'mod'}}[scope]
     selected_sids = [
@@ -553,6 +559,7 @@ def compute_work_plan(
         return False
 
     active_overrides = term_overrides if term_overrides is not None else TERM_OVERRIDES
+    curated_exact_keys = set(BUILTIN_TERM_OVERRIDES) | {k.strip() for k in active_overrides if k.strip()}
     manual_map = load_manual_overrides(MANUAL_CSV, active_overrides)
     glossary_exact_map, prompt_terms = resolve_glossary_and_terms(
         glossary, active_overrides, official_mem=official_mem, reuse_official_tm=reuse_official_tm
@@ -634,7 +641,11 @@ def compute_work_plan(
         elif use_imported_paks and not forced and sid in imported_full_sids:
             resolved_layers[sid] = 'imported_pak_key_covered'
             layer_counts['imported_pak_key_covered'] += 1
-        elif reuse_official_tm and not forced and sid in official_mem and is_valid_translation(src, official_mem[sid]):
+        elif use_glossary_exact and not forced and src in curated_exact_keys and src in glossary_exact_map and is_valid_translation(src, glossary_exact_map[src]):
+            resolved_strings[sid] = glossary_exact_map[src]
+            resolved_layers[sid] = 'glossary_exact'
+            layer_counts['glossary_exact'] += 1
+        elif reuse_official_tm and not forced and sid in official_mem and _tm_accepts(src, official_mem[sid], 'general'):
             resolved_strings[sid] = official_mem[sid]
             resolved_layers[sid] = 'official_mem'
             layer_counts['official_mem'] += 1
@@ -680,7 +691,9 @@ def compute_work_plan(
 
         if use_imported_paks and not forced and ep_id in imported_text_mem and is_valid_translation(ep, imported_text_mem[ep_id]):
             station_resolved[ep_id] = imported_text_mem[ep_id]
-        elif reuse_official_tm and not forced and ep_id in official_mem and is_valid_translation(ep, official_mem[ep_id]):
+        elif use_glossary_exact and not forced and ep in curated_exact_keys and ep in glossary_exact_map and is_valid_translation(ep, glossary_exact_map[ep]):
+            station_resolved[ep_id] = glossary_exact_map[ep]
+        elif reuse_official_tm and not forced and ep_id in official_mem and _tm_accepts(ep, official_mem[ep_id], 'station'):
             station_resolved[ep_id] = official_mem[ep_id]
         elif use_glossary_exact and not forced and ep in glossary_exact_map and is_valid_translation(ep, glossary_exact_map[ep]):
             station_resolved[ep_id] = glossary_exact_map[ep]
@@ -699,48 +712,49 @@ def compute_work_plan(
                 assembled_count += 1
     layer_counts['service_assembled'] += assembled_count
 
-    # Stage 2: Template compression (reuse works for len>=1, new LLM queue only for len>=2)
+    # Stage 2: Template compression (optional; skipped when USE_TEMPLATE_COMPRESSION=False for higher quality)
     remaining_after_svc = [sid for sid in unresolved if sid not in resolved_layers and sid not in decomposed]
     tpl_plans: dict[str, dict] = {}
-    tpl_groups_all: dict[str, list[str]] = defaultdict(list)
-
-    for sid in remaining_after_svc:
-        rec = strings[sid]
-        matched_terms = {term: zh for pat, term, zh in prompt_terms if pat.search(rec['s'])}
-        plan = make_template(rec['s'], rec.get('de', ''), matched_terms)
-        if plan is not None:
-            tpl_plans[sid] = plan
-            tpl_groups_all[plan['key']].append(sid)
-
     tpl_groups: dict[str, list[str]] = {}
-    tpl_resolved: dict[str, str] = {}
     tpl_queue: list[str] = []
-    for tkey, members in sorted(tpl_groups_all.items()):
-        forced = any(is_forced_sid(sid) for sid in members)
-        rep_sid = members[0]
-        cached_pat = active_tpl.get(tkey)
-        if cached_pat is None and reuse_drive_tm and not forced:
-            cached_pat = hist_tpl.get(tkey)
-        if cached_pat is not None:
-            rep_restored = restore_template(strings[rep_sid]['s'], tpl_plans[rep_sid]['literals'], cached_pat)
-            if rep_restored is not None:
-                tpl_resolved[tkey] = cached_pat
-                tpl_groups[tkey] = members
-                continue
-            _record_rejected('tpl', tkey, strings[rep_sid]['s'], cached_pat, 'general')
-        if len(members) >= 2:
-            tpl_groups[tkey] = members
-            tpl_queue.append(tkey)
 
-    tpl_expanded_count = 0
-    for tkey, zh_pat in tpl_resolved.items():
-        for sid in tpl_groups[tkey]:
-            restored = restore_template(strings[sid]['s'], tpl_plans[sid]['literals'], zh_pat)
-            if restored:
-                resolved_strings[sid] = restored
-                resolved_layers[sid] = 'template_expanded'
-                tpl_expanded_count += 1
-    layer_counts['template_expanded'] += tpl_expanded_count
+    if use_template_compression:
+        tpl_groups_all: dict[str, list[str]] = defaultdict(list)
+        for sid in remaining_after_svc:
+            rec = strings[sid]
+            matched_terms = {term: zh for pat, term, zh in prompt_terms if pat.search(rec['s'])}
+            plan = make_template(rec['s'], rec.get('de', ''), matched_terms)
+            if plan is not None:
+                tpl_plans[sid] = plan
+                tpl_groups_all[plan['key']].append(sid)
+
+        tpl_resolved: dict[str, str] = {}
+        for tkey, members in sorted(tpl_groups_all.items()):
+            forced = any(is_forced_sid(sid) for sid in members)
+            rep_sid = members[0]
+            cached_pat = active_tpl.get(tkey)
+            if cached_pat is None and reuse_drive_tm and not forced:
+                cached_pat = hist_tpl.get(tkey)
+            if cached_pat is not None:
+                rep_restored = restore_template(strings[rep_sid]['s'], tpl_plans[rep_sid]['literals'], cached_pat)
+                if rep_restored is not None:
+                    tpl_resolved[tkey] = cached_pat
+                    tpl_groups[tkey] = members
+                    continue
+                _record_rejected('tpl', tkey, strings[rep_sid]['s'], cached_pat, 'general')
+            if len(members) >= 2:
+                tpl_groups[tkey] = members
+                tpl_queue.append(tkey)
+
+        tpl_expanded_count = 0
+        for tkey, zh_pat in tpl_resolved.items():
+            for sid in tpl_groups[tkey]:
+                restored = restore_template(strings[sid]['s'], tpl_plans[sid]['literals'], zh_pat)
+                if restored:
+                    resolved_strings[sid] = restored
+                    resolved_layers[sid] = 'template_expanded'
+                    tpl_expanded_count += 1
+        layer_counts['template_expanded'] += tpl_expanded_count
 
     tpl_queued_sids = {sid for tkey in tpl_queue for sid in tpl_groups[tkey]}
     individual_queue = [
@@ -1742,6 +1756,9 @@ def pack_outputs(
         ep_id = text_sha16(ep)
         auto_heal = bool(globals().get('AUTO_HEAL_DRIVE_TM', True))
         ok_sta = (lambda s, t: is_acceptable_translation(s, t, mode='station')) if auto_heal else is_valid_translation
+        curated_keys = set(BUILTIN_TERM_OVERRIDES) | {
+            k.strip() for k in (term_overrides if term_overrides is not None else TERM_OVERRIDES) if k.strip()
+        }
         if ep in manual_map and is_valid_translation(ep, manual_map[ep]):
             return manual_map[ep]
         if ep_id in active_sta and ok_sta(ep, active_sta[ep_id]):
@@ -1750,7 +1767,9 @@ def pack_outputs(
             return hist_sta[ep_id]
         if use_imported_paks and not forced and ep_id in imported_text_mem and is_valid_translation(ep, imported_text_mem[ep_id]):
             return imported_text_mem[ep_id]
-        if reuse_official_tm and not forced and ep_id in official_mem and is_valid_translation(ep, official_mem[ep_id]):
+        if use_glossary_exact and not forced and ep in curated_keys and ep in glossary_exact_map and is_valid_translation(ep, glossary_exact_map[ep]):
+            return glossary_exact_map[ep]
+        if reuse_official_tm and not forced and ep_id in official_mem and ok_sta(ep, official_mem[ep_id]):
             return official_mem[ep_id]
         if use_glossary_exact and not forced and ep in glossary_exact_map and is_valid_translation(ep, glossary_exact_map[ep]):
             return glossary_exact_map[ep]

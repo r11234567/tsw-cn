@@ -19,7 +19,7 @@
 
 3. **动态 Google Drive 库 + 高吞吐 Colab L4 翻译（[TSW7-Colab-L4-Studio.ipynb](TSW7-Colab-L4-Studio.ipynb)）**
    - 内容寻址持久化存储于 `MyDrive/TSW7-LocStudio/`（`inputs/`、`imports/`、`library/`、`outputs/`），彻底摆脱静态行号断点与静态目录限制。
-   - **L4 高吞吐优化**：默认 `PARALLEL_SLOTS = 4`、`BATCH_ROWS = 32`、`-c 12288`（显存不足自动梯级降载 `4→3→2→1`），配合线程本地 HTTP Keep-Alive 与 429/5xx/超时退避重试。
+   - **高质量高算力优化**：默认 `PARALLEL_SLOTS = 4`、`-c 12288`（显存不足自动梯级降载 `4→3→2→1`）、`BATCH_ROWS = 10`、`MAX_BATCH_CHARS = 1200` 与 `USE_TEMPLATE_COMPRESSION = False`（不做省钱式数字挖空压缩，保留精准去重与站名统一），配合线程本地 HTTP Keep-Alive 与 429/5xx/超时退避重试，输出细节更充分的完整译文。
    - **可插拔外部 `.pak` 拼装**：随时将他人或旧版 `.pak` 放入 `imports/` 并设 `USE_IMPORTED_PAKS = True`，自动按 `native_hash` 校验复用、剔除过期项；配合 `manual_overrides.csv` 与 `EXCLUDE_DLC_PAKS` / `PRUNE_LIBRARY_TO_CURRENT` 实现一键删减、纠偏与版本对比。
    - 直接输出带 UE4 高优先级 `_P` 后缀的两个统一包：`TSW7-ZH-DLC_P.pak` 与 `TSW7-ZH-Mods_P.pak`。
 

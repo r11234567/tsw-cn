@@ -71,9 +71,10 @@ def load_colab_engine(work_root: Path):
         'BUNDLE_MODE': 'full',
         'REUSE_DRIVE_TM': False,
         'AUTO_HEAL_DRIVE_TM': True,
+        'USE_TEMPLATE_COMPRESSION': False,
         'REUSE_OFFICIAL_TM': True,
-        'BATCH_ROWS': 32,
-        'STATION_BATCH_ROWS': 48,
+        'BATCH_ROWS': 10,
+        'STATION_BATCH_ROWS': 20,
         'PREVIEW_ROWS': 12,
         'USE_GLOSSARY_EXACT': True,
         'USE_IMPORTED_PAKS': False,
@@ -87,7 +88,7 @@ def load_colab_engine(work_root: Path):
         'ACTIVE_MOD_PAKS': None,
         'MERGE_PREVIOUS_MODS': True,
         'ALLOW_PARTIAL_PACK': True,
-        'MAX_BATCH_CHARS': 3000,
+        'MAX_BATCH_CHARS': 1200,
         'RESPONSE_FORMAT_MODE': 'llama.cpp',
         'TERM_OVERRIDES': {},
         'LOCAL_CACHE': work_root / 'cache',
@@ -288,10 +289,10 @@ class StudioTests(unittest.TestCase):
             self.assertEqual(p1['resolved'][text_ops.text_sha16(s_sw)], '切换')  # official_mem beats glossary conflict
             self.assertEqual(p1['resolved'][text_ops.text_sha16(s_horn)], '鸣笛')  # non-conflicting glossary reused
 
-            # 2) Reuse Drive TM + single-item template reuse + shared-station FORCE_RETRANSLATE_PAKS
+            # 2) Reuse Drive TM + single-item template reuse (explicitly enabled) + shared-station FORCE_RETRANSLATE_PAKS
             p2 = ns['compute_work_plan'](
                 strings, dlc_tables, mod_tables, official_mem, glossary,
-                reuse_drive_tm=True, force_retranslate_paks=['Neckartalbahn'],
+                reuse_drive_tm=True, use_template_compression=True, force_retranslate_paks=['Neckartalbahn'],
                 resume_current_run=True, run_tag='run-1', session_id='sess-1',
             )
             self.assertEqual(p2['resolved'][text_ops.text_sha16(s_a)], '旧译打开门')
@@ -767,6 +768,20 @@ class StudioTests(unittest.TestCase):
             'domain_mistranslation',
             text_ops.hard_rejection_reasons('6O05 - Colnbrook to Grain Oil Terminal', '6O05 - 科恩布鲁克 — 谷物油脂终点站'),
         )
+        # US unit grain train MUST be allowed to translate "grain" as 谷物
+        self.assertEqual(
+            text_ops.hard_rejection_reasons(
+                'Continue the run of a unit grain train from Summit to San Bernardino.',
+                '继续驾驶谷物专列从萨米特前往圣贝纳迪诺。',
+            ),
+            [],
+        )
+        # Short UI button labels & neutral position must NOT false-trigger dangling/no_term
+        self.assertEqual(text_ops.hard_rejection_reasons('Quick Tap Down', '快速点按下'), [])
+        self.assertEqual(
+            text_ops.hard_rejection_reasons('Set the Reverser handle into the Neutral position.', '将反向器手柄设置为空档'),
+            [],
+        )
         self.assertIn(
             'domain_mistranslation',
             text_ops.hard_rejection_reasons('Class 70', '车型 70'),
@@ -907,6 +922,58 @@ class StudioTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_high_quality_defaults_and_override_priority(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ns = load_colab_engine(root)
+
+            # Verify Colab config section defaults match high-quality strategy
+            src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
+            cfg_ns = {}
+            exec(src.split('# %% config\n', 1)[1].split('# %% load', 1)[0], cfg_ns)
+            self.assertFalse(cfg_ns['USE_TEMPLATE_COMPRESSION'])
+            self.assertEqual(cfg_ns['BATCH_ROWS'], 10)
+            self.assertEqual(cfg_ns['STATION_BATCH_ROWS'], 20)
+            self.assertEqual(cfg_ns['MAX_BATCH_CHARS'], 1200)
+            self.assertEqual(cfg_ns['PARALLEL_SLOTS'], 4)
+
+            s_num1 = 'Platform 1 ready'
+            s_num2 = 'Platform 2 ready'
+            s_cab = 'Cabin Lights On'
+            s_bad_off = 'Open the left side doors'
+            strings = {
+                text_ops.text_sha16(s_num1): {'s': s_num1, 'de': '', 'scopes': ['dlc'], 'paks': ['DLC1']},
+                text_ops.text_sha16(s_num2): {'s': s_num2, 'de': '', 'scopes': ['dlc'], 'paks': ['DLC1']},
+                text_ops.text_sha16(s_cab): {'s': s_cab, 'de': '', 'scopes': ['dlc'], 'paks': ['DLC1']},
+                text_ops.text_sha16(s_bad_off): {'s': s_bad_off, 'de': '', 'scopes': ['dlc'], 'paks': ['DLC1']},
+            }
+            dlc_tables = {
+                'TS2Prototype/Plugins/DLC/DLC1/Content/Localization/DLC1/zh/DLC1.locres': {
+                    'pak': 'DLC1',
+                    'entries': [[f'NS/K{i}', locres.native_hash(rec['s']), None, sid] for i, (sid, rec) in enumerate(strings.items())],
+                }
+            }
+            mod_tables = {'core_path': 'CSXHeavyHaul.locres', 'stock_core': [], 'mods': {}}
+            # Poison official_mem with known bad translations
+            official_mem = {
+                text_ops.text_sha16(s_cab): '开车厢灯',
+                text_ops.text_sha16(s_bad_off): '打开右侧车门',
+            }
+
+            plan = ns['compute_work_plan'](
+                strings, dlc_tables, mod_tables, official_mem, {},
+                reuse_drive_tm=False, reuse_official_tm=True, use_glossary_exact=True,
+                auto_heal_drive_tm=True, use_template_compression=False,
+            )
+            # 1) Template compression disabled -> numeric variants go straight to individual_queue
+            self.assertEqual(plan['tpl_queue'], [])
+            self.assertIn(text_ops.text_sha16(s_num1), plan['individual_queue'])
+            self.assertIn(text_ops.text_sha16(s_num2), plan['individual_queue'])
+            # 2) BUILTIN_TERM_OVERRIDES beats bad official_mem
+            self.assertEqual(plan['resolved'][text_ops.text_sha16(s_cab)], '司机室照明开启')
+            # 3) Bad official_mem (left side -> 右侧) is rejected by quality gate and queued for fresh translation
+            self.assertIn(text_ops.text_sha16(s_bad_off), plan['individual_queue'])
 
 
 if __name__ == '__main__':

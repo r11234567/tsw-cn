@@ -261,9 +261,11 @@ def restore_template(source: str, literals: list[str], target_pattern: str):
 _REPEAT_CHAR_RE = re.compile(r'(.)\1{7,}')
 _ARTIFACT_RE = re.compile(r'[⟦⟧]|```|\{"zh"|对不起|作为\s*AI|无法翻译|翻译如下|译文：', re.I)
 
+_DANGLING_CLAUSE_RE = re.compile(
+    r'(?:设置为|设为|显示为|转至|拨至|调至|移至|切至|切换至|切换为|切换到)$'
+)
 _DANGLING_STRONG_RE = re.compile(
-    r'(?:设置为|设为|显示为|转至|拨至|调至|移至|切至|切换至|切换为|切换到|'
-    r'不得处于|处于|可以在|不会设置|完成了|进入|按下|点击|名为|称为|叫做|穿越|替换|位于|属于|作为|来自|是从)$'
+    r'(?:不得处于|处于|可以在|不会设置|完成了|进入|按下|点击|名为|称为|叫做|穿越|替换|位于|属于|作为|来自|是从)$'
 )
 _DANGLING_WEAK_RE = re.compile(r'(?:[，、；]|的|为|从|把|将|在|至|到|于|输入|是|动力车|接触器)$')
 _ABBREV_END_RE = re.compile(
@@ -277,7 +279,7 @@ _INLINE_LOWER_EN_RE = re.compile(r'[\u4e00-\u9fff]\s*([a-z]{5,})(?=(?:\s*[\u4e00
 _INLINE_EN_ALLOWLIST = {'uasset', 'locres', 'steam', 'volts', 'hertz', 'watts'}
 
 _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
-    (re.compile(r'\bGrain\b', re.I), re.compile(r'谷物'), 'Grain Oil Terminal 为格雷恩油库/格雷恩石油码头，Grain 是地名非“谷物”'),
+    (re.compile(r'\b(?:Isle\s+of\s+Grain|Grain\s+Oil|Grain\b[^\n]*\bTerminal)\b', re.I), re.compile(r'谷物'), 'Grain Oil Terminal 为格雷恩油库/格雷恩石油码头，Grain 是地名非“谷物”'),
     (re.compile(r'\bCarlisle\s+N\.Y\.', re.I), re.compile(r'纽约'), 'Carlisle N.Y. 为“卡莱尔新编组场（New Yard）”，非“纽约”'),
     (re.compile(r'\bDrs\b', re.I), re.compile(r'司机室'), 'DRS 为 Direct Rail Services 货运公司缩写，非“司机室”'),
     (re.compile(r'\bF\.L\.T\.', re.I), re.compile(r'滚装码头'), 'F.L.T. 为 Freightliner Terminal（货运集装箱站），非“滚装码头”'),
@@ -340,11 +342,15 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
     words = re.findall(r'[A-Za-z]+', ss)
     ratio = len(zs) / max(len(ss), 1)
     if len(words) >= 3:
-        if _DANGLING_STRONG_RE.search(zs) and ratio < 0.45:
+        if _DANGLING_CLAUSE_RE.search(zs) and ratio < 0.45:
+            reasons.append('truncated_dangling')
+        elif len(words) >= 4 and _DANGLING_STRONG_RE.search(zs) and ratio < 0.45:
             reasons.append('truncated_dangling')
         elif zs.endswith(('：', ':')) and not ss.endswith(':'):
             reasons.append('truncated_dangling')
         elif _DANGLING_WEAK_RE.search(zs) and (ratio < 0.25 or (len(words) >= 6 and ss[-1] in '.!?')):
+            reasons.append('truncated_dangling')
+        elif re.search(r'(?:型|号)$', zs) and len(words) >= 6 and ss[-1] in '.!?' and ratio < 0.25:
             reasons.append('truncated_dangling')
 
     if (
@@ -352,7 +358,7 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
         and ss[-1] in '.!?'
         and not _ABBREV_END_RE.search(ss)
         and zs[-1] not in '。！？.!?…”’」』）)】]》"\'0123456789'
-        and ratio < 0.25
+        and ratio < 0.20
     ):
         reasons.append('truncated_no_term')
 

@@ -47,7 +47,7 @@ def build():
     - `outputs/`：直接输出带 UE `_P` 高优先级的 `TSW7-ZH-DLC_P.pak` 和 `TSW7-ZH-Mods_P.pak`。
 
     ### 常用场景参数速查（第 1 节）
-    1. **先核对后修补 / 日常增量 / 导入精简补充包（当前默认设置）**：`REUSE_DRIVE_TM = True`、`AUTO_HEAL_DRIVE_TM = True`（自动核对并检出截断/丢数字/夹杂英文/专名误译条目，定向返修后自动清理 Drive 坏缓存）、`PARALLEL_SLOTS = 4`。
+    1. **先核对后修补 / 日常增量 / 导入精简补充包（当前默认设置）**：`REUSE_DRIVE_TM = True`、`AUTO_HEAL_DRIVE_TM = True`、`USE_TEMPLATE_COMPRESSION = False`（默认关闭数字挖空压缩以保证完整语境高质量翻译）、`BATCH_ROWS = 10`、`MAX_BATCH_CHARS = 1200`、`PARALLEL_SLOTS = 4`（吃满 L4 算力，不做省 Token 妥协）。
     2. **从零全新强制重译**：将 `REUSE_DRIVE_TM = False`，并改一个新的 `RUN_TAG`（例如 `'fresh-20261213'`）；断线重连后保持同一 `RUN_TAG` 不变即可无缝续跑。
     3. **只更新了几个 Mod**：在本机运行 `python extract_pack.py --only-mods <Mod名>` 或 `--changed-mods`，上传生成的 Delta ZIP 并保持 `MERGE_PREVIOUS_MODS = True`，即可只翻新 Mod、自动同步清理已卸载 Mod 与纠偏，并合并输出完整 `TSW7-ZH-Mods_P.pak`。
     4. **指定 DLC 强制重译 / 删除排除 / 库清理**：设置 `FORCE_RETRANSLATE_PAKS = ['Neckartalbahn']`、`EXCLUDE_DLC_PAKS = [...]`、`PRUNE_LIBRARY_TO_CURRENT = True`（清理前自动备份 `.jsonl.bak`）。

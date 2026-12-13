@@ -181,6 +181,8 @@ Cabin Lights,司机室照明
 Cabin Lights On,司机室照明开启
 Cabin Lights Off,司机室照明关闭
 MU Engine Emergency Shutdown,重联机车引擎紧急停机
+MU Engine Emergency Shutdown Run,重联机车引擎紧急停机开启
+MU Engine Emergency Shutdown Stop,重联机车引擎紧急停机停止
 MU Train Control,重联列车控制
 West Coast Main Line,西海岸干线
 Henley-on-Thames,泰晤士河畔亨利
