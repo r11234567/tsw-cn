@@ -402,7 +402,7 @@ class StudioTests(unittest.TestCase):
                 text_ops.text_sha16(s_svc): {'s': s_svc, 'de': '', 'scopes': ['mod'], 'paks': ['ModA']},
             }
             ns['append_jsonl_tm'](ns['AI_TM_PATH'], [
-                {'k': text_ops.text_sha16(s_imp), 's': s_imp, 'zh': '旧译ModA', 'run': 'run-1', 'sess': 'sess-1'},
+                {'k': text_ops.text_sha16(s_imp), 's': s_imp, 'zh': '旧译模组甲', 'run': 'run-1', 'sess': 'sess-1'},
                 {'k': text_ops.text_sha16(s_stale), 's': s_stale, 'zh': '旧译过期', 'run': 'run-1', 'sess': 'sess-1'},
             ])
             ns['append_jsonl_tm'](ns['STATION_TM_PATH'], [
@@ -436,7 +436,7 @@ class StudioTests(unittest.TestCase):
             # P1-2A: Put external.pak in imports/ targeting ModA (NOT present in delta mod_tables['mods'])
             imp_stage = root / 'imp_delta'
             locres.save(imp_stage / core_path, {
-                'MOD/A_IMP': (locres.native_hash(s_imp), '外部包新译ModA'),
+                'MOD/A_IMP': (locres.native_hash(s_imp), '外部包新译模组甲'),
                 'MOD/A_STALE': (locres.native_hash('OUTDATED SOURCE'), '外部包过期译文'),
             })
             subprocess.run([str(REPAK), 'pack', str(imp_stage), str(root / 'imports' / 'mod_patch.pak'), '--version', 'V11', '-q'], check=True)
@@ -458,7 +458,7 @@ class StudioTests(unittest.TestCase):
             unpack_dir = root / 'verify_delta_prune'
             subprocess.run([str(REPAK), 'unpack', str(built[0]), '-o', str(unpack_dir), '-q'], check=True)
             core_res = locres.read(unpack_dir / ns['MOD_LOCRES_ZH'])
-            self.assertEqual(core_res['MOD/A_IMP'][1], '外部包新译ModA')  # P1-2A refreshed from imports/*.pak!
+            self.assertEqual(core_res['MOD/A_IMP'][1], '外部包新译模组甲')  # P1-2A refreshed from imports/*.pak!
             self.assertEqual(core_res['MOD/A_STALE'][1], '旧译过期')  # stale hash rejected!
             self.assertEqual(core_res['MOD/A_SVC'][1], '1H15: 布莱顿 — 贝德福德新译')  # P1-2B station refresh!
             self.assertNotIn('MOD/B1', core_res)  # P2-2 ModB pruned on uninstall-only delta!
@@ -688,7 +688,7 @@ class StudioTests(unittest.TestCase):
             ns = load_colab_engine(root / 'colab_ws')
             # Seed ai_tm with current strings + 1 stale string not in current strings
             records = [
-                {'k': sid, 's': rec['s'], 'zh': f'译_{rec["s"]}', 'run': 'run-1', 'sess': 'sess-1'}
+                {'k': sid, 's': rec['s'], 'zh': f'中文译文（{rec["s"]}）', 'run': 'run-1', 'sess': 'sess-1'}
                 for sid, rec in strings.items()
             ]
             records.append({'k': 'deadbeef00000000', 's': 'Obsolete String', 'zh': '过期译文', 'run': 'run-1', 'sess': 'sess-1'})
@@ -864,6 +864,59 @@ class StudioTests(unittest.TestCase):
         )
         self.assertIn('斯特鲁德', drift_res['sid1'][0])
 
+        # 9. General bare_foreign_word / awkward_vehicle_card / inconsistent_oebb rules & exemptions
+        self.assertIn(
+            'bare_foreign_word',
+            text_ops.hard_rejection_reasons(
+                'Drive this Hull Trains Service from Doncaster to Selby.',
+                '驾驶这趟 Hull Trains 列车，从唐卡斯特站开往塞尔比。',
+            ),
+        )
+        self.assertIn(
+            'bare_foreign_word',
+            text_ops.hard_rejection_reasons(
+                'Almtalbahn: Wels - Grünau im Almtal',
+                '阿尔姆河谷铁路：韦尔斯—格林瑙 im 阿尔姆谷',
+            ),
+        )
+        self.assertIn(
+            'bare_foreign_word',
+            text_ops.hard_rejection_reasons(
+                '1D11 0708 Birmingham Int to Holyhead',
+                '1D11 0708 伯明翰Int — 霍利黑德',
+            ),
+        )
+        defect_desc = text_ops.describe_defects(
+            'Drive this Southeastern ECS service around Maidstone West.',
+            '驾驶这趟 Southeastern 空客车底服务，在梅德斯通西站周边运行。',
+        )
+        self.assertIn('Southeastern', defect_desc)
+        # Parenthetical glosses & pure vehicle/formation codes are exempt
+        self.assertEqual(
+            text_ops.hard_rejection_reasons(
+                'Drive this Southeastern ECS service around Maidstone West.',
+                '驾驶这趟东南铁路（Southeastern）空客车底班次，在梅德斯通西站周边运行。',
+            ),
+            [],
+        )
+        self.assertEqual(
+            text_ops.hard_rejection_reasons('Class 375/3 SEB', 'Class 375/3 SEB'),
+            [],
+        )
+        self.assertEqual(
+            text_ops.hard_rejection_reasons(
+                '66010 Freightliner x20 HKA [Loaded]',
+                '66010 Freightliner ×20 HKA [重车]',
+            ),
+            [],
+        )
+        # Awkward "X 型 OP" cards & inconsistent ÖBB caught; technical codes like "171 型 DMCL" allowed
+        self.assertIn('awkward_vehicle_card', text_ops.hard_rejection_reasons('Class 375/3 SEB', '375/3 型 SEB'))
+        self.assertIn('awkward_vehicle_card', text_ops.hard_rejection_reasons('Class 150/1 NT', '150/1 型 NT'))
+        self.assertEqual(text_ops.hard_rejection_reasons('Class 171 DMCL', '171 型 DMCL'), [])
+        self.assertIn('inconsistent_oebb', text_ops.hard_rejection_reasons('ÖBB 5022 (Cityjet - VOR)', '奥地利联邦铁路 5022 型（“城市快线”-VOR）'))
+        self.assertIn('inconsistent_oebb', text_ops.hard_rejection_reasons('ÖBB 5022 (Cityjet - OÖVV)', 'ÖBB 5022（Cityjet - 上奥地利）'))
+
     def test_audit_and_repair_end_to_end(self):
         import audit_repair
         from zipfile import ZipFile
@@ -895,7 +948,7 @@ class StudioTests(unittest.TestCase):
                             if n == 1:
                                 rows.append({'id': it['id'], 'zh': '接着，进入'})
                             else:
-                                rows.append({'id': it['id'], 'zh': '接着，进入“Switches（开关）”页面并启用司机警惕装置。'})
+                                rows.append({'id': it['id'], 'zh': '接着，进入“开关（Switches）”页面并启用司机警惕装置。'})
                         elif src == s_bad_num:
                             rows.append({'id': it['id'], 'zh': '输入“9 15 24 20”'})
                         else:

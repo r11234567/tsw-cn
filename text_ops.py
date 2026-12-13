@@ -277,7 +277,7 @@ _REAL_EN_WORD_RE = re.compile(r'\b[A-Za-z][a-z]{3,}\b')
 _LOWER_EN_WORD_RE = re.compile(r'\b[a-z]{3,}\b')
 _INLINE_LOWER_EN_RE = re.compile(r'[\u4e00-\u9fff]\s*([a-z]{5,})(?=(?:\s*[\u4e00-\u9fff，。、；：！？（）])|$)')
 _INLINE_EN_ALLOWLIST = {'uasset', 'locres', 'steam', 'volts', 'hertz', 'watts'}
-_PAREN_GLOSS_RE = re.compile(r'[（(][^()（）]{1,48}[）)]')
+_PAREN_GLOSS_RE = re.compile(r'[（(][^()（）]{1,64}[）)]|\[[^\[\]]{1,48}\]|〔[^〔〕]{1,48}〕')
 _DIACRITIC_WORD_RE = re.compile(
     r'[A-Za-z]*[ÁÉÍÓÚÝáéíóúýČčĎďĚěŇňŘřŠšŤťŮůŽžÄÖÜäöüß][A-Za-zÁÉÍÓÚÝáéíóúýČčĎďĚěŇňŘřŠšŤťŮůŽžÄÖÜäöüß]*'
 )
@@ -286,6 +286,59 @@ _BARE_FOREIGN_PLACE_RE = re.compile(
     r'\b(?:Stara\s+Paka|Kostalov|Liberec|Turnov|Semily|Lomnice|Jermanice|Vlecka|kolej)\b',
     re.I,
 )
+_LATIN_TOKEN_RE = re.compile(r'(?<![A-Za-z0-9])[A-Za-zÀ-ÖØ-öø-ÿĀ-ž]{2,}(?:-[A-Za-zÀ-ÖØ-öø-ÿĀ-ž]{2,})*(?![A-Za-z0-9])')
+_VEH_OR_FORM_RE = re.compile(
+    r'\s\+\s|\bx\s*\d+\b|\b\d+\s*x\b|\[\s*(?:Loaded|Empty|Unloaded|Coach|Car|Wagon|Light|Consist)|'
+    r'^(?:(?:BR|DB|ÖBB|OBB|CD|ČD|SBB|NS|SNCF|GWR|LNER|LNWR|AWC|WMT|WMR|XC|NT|EMR|TPE|SWR|SN|SE|SEB|FL|DRS|GBRf|EWS|TFW|MBS|RCC|RTS|SETG|STB|RBH|JT|ATS|AABS|SHG|ECW|EMK|B2C|CMK|MAC|CLI|CLN|SYC|FTS)\s+)?'
+    r'(?:Class\s*\d+|BR\s+\d+|E\d{2}|V\d{2,3}|\d{2,4}(?:[/-]\d+)?)\b',
+    re.I,
+)
+_AWKWARD_VEHICLE_CARD_RE = re.compile(r'(?:^|\s)\d+(?:[/-]\d+)?\s*型\s+([A-Z]{2,5})(?:\s|$|[（(])')
+_VEH_CODE_AFTER_TYPE = {
+    'DMCL', 'DMSL', 'DMS', 'PTS', 'TC', 'TSO', 'FO', 'BSO', 'DVT', 'FKA', 'FCA', 'FNA', 'HKA', 'MLA',
+    'JNA', 'KWA', 'HAA', 'HEA', 'IZA', 'LED', 'RCH', 'EMU', 'DMU', 'HST', 'AC', 'DC', 'EX', 'NV',
+    'TTA', 'TEA', 'FEA', 'FSA', 'VGA', 'PCA', 'JHA', 'IOA', 'MBA', 'MFA', 'PZB', 'LZB', 'ETCS',
+}
+_FORBID_UPPER_IN_PROSE = {
+    'WCML', 'ECML', 'GWML', 'SEB', 'TRACK', 'TRAIN', 'STAGE', 'START', 'ROUTE', 'CLASS', 'LIGHT',
+    'DOOR', 'DOORS', 'BRAKE', 'STOP', 'OPEN', 'CLOSE',
+}
+_ALLOW_PROSE_LATIN_LOWER = {w.lower() for w in {
+    'S-Bahn', 'U-Bahn', 'EBuLa', 'SiFa', 'GBRf', 'Railjet', 'Cityjet', 'CityShuttle', 'Pendolino',
+    'Flirt', 'Desiro', 'Talent', 'Taurus', 'Vectron', 'Sprinter', 'Pacer', 'Electrostar', 'Turbostar',
+    'Voyager', 'Meridian', 'Javelin', 'Evero', 'Azuma', 'Nova', 'Aventra', 'Networker', 'Eurofima',
+    'InterCity', 'EuroCity', 'RegioJet', 'Westbahn', 'FlixTrain', 'Nightjet', 'Najbrt', 'RABe',
+    'Habbins', 'Habbiins', 'Shimmns', 'Zaes', 'Zacns', 'Roos', 'Eas', 'Eanos', 'Laaers', 'Tadgs', 'Tads',
+    'Falns', 'Fals', 'Fcs', 'Res', 'Rils', 'Rs', 'Sggmrss', 'Sgns', 'Sgnss', 'Sdggmrss', 'Sdgkkmss',
+    'Hbis', 'Hbillns', 'Gbs', 'Kbs', 'Kls', 'Lps', 'Uacns', 'Uacs', 'Uagps', 'Ucs', 'Zans', 'Zas',
+    'Da-k', 'Bmz', 'Bmpz', 'Bcmz', 'Amz', 'Ampz', 'WRmz', 'WLABmz', 'BDmpsz', 'ABmz', 'Dms', 'Bdmpee',
+    'Mk1', 'Mk2', 'Mk2a', 'Mk2b', 'Mk2c', 'Mk2d', 'Mk2e', 'Mk2f', 'Mk3', 'Mk4', 'Mk5', 'Class',
+    'Köf', 'Üg', 'Os', 'Sp', 'Ex', 'Sn', 'Gag', 'Dg', 'Ng', 'Mn', 'Lz', 'Rf', 'Brh', 'hl', 'km',
+    'mph', 'kph', 'kV', 'kW', 'MW', 'Hz', 'mm', 'cm', 'dB', 'rpm', 'psi', 'bar', 'min', 'sec', 'hr',
+    'am', 'pm', 'No', 'St', 'iPort', 'Steam', 'Discord', 'YouTube', 'Windows', 'PlayStation', 'Xbox',
+    'Dovetail', 'Rivet', 'Skyhook', 'JustTrains', 'TrainSim', 'TSW', 'UE4', 'Unreal', 'Google', 'RhB',
+    'Cemex', 'Crompton', 'Grampus', 'Buckeye', 'Oerlikon', 'Knorr', 'Westinghouse', 'Siemens', 'Alstom',
+    'Bombardier', 'Hitachi', 'Stadler', 'Skoda', 'Škoda', 'Vossloh', 'Krauss-Maffei', 'BREL', 'Brush',
+}}
+
+
+def find_bare_foreign_words(source: str, target: str) -> list[str]:
+    """Return bare foreign words left outside parenthetical glosses in prose/route/station translations."""
+    if not target or not HAN.search(target) or _VEH_OR_FORM_RE.search(source.strip()):
+        return []
+    bare = _PAREN_GLOSS_RE.sub(' ', TOKEN.sub(' ', target))
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _LATIN_TOKEN_RE.finditer(bare):
+        tok = m.group(0)
+        if tok.lower() in _ALLOW_PROSE_LATIN_LOWER:
+            continue
+        if tok.isupper() and 2 <= len(tok) <= 5 and tok not in _FORBID_UPPER_IN_PROSE:
+            continue
+        if tok not in seen:
+            seen.add(tok)
+            out.append(tok)
+    return out
 
 _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'\b(?:Isle\s+of\s+Grain|Grain\s+Oil|Grain\b[^\n]*\bTerminal)\b', re.I), re.compile(r'谷物'), 'Grain Oil Terminal 为格雷恩油库/格雷恩石油码头，Grain 是地名非“谷物”'),
@@ -317,6 +370,9 @@ _REASON_HINTS = {
     'truncated_formation': '编组名称在“+”或括号处截断，丢失车厢或编组状态后缀',
     'number_dropped': '丢失了原文中的关键数字/年份/车号（如年代、编号、速度或指令数字）',
     'inline_untranslated': '中文句子中夹杂未翻译的普通英文单词',
+    'bare_foreign_word': '中文译文中裸留未翻译的外文词（请全部译为中文，如需附注原文仅允许放在中文后括号内）',
+    'awkward_vehicle_card': '车型牌卡语序生硬（须用“运营商中文+涂装中文+型号+型机车/动车组”，若代号冷门可原样保留英文型号如 Class 375/3 SEB）',
+    'inconsistent_oebb': 'ÖBB 请统一译为“奥铁”，勿混用“奥地利联邦铁路”或半截保留 ÖBB',
     'untranslated_foreign_place': '中文译文中裸留未翻译的外文地名或带变音符外文词（请完整汉化，仅允许在中文后用括号附原文如“斯特鲁德（Strood）”）',
     'sentence_dropped': '英文包含多句但中文译文明显漏翻整句',
     'untranslated_station': '站名/地名原文原样未翻译',
@@ -463,6 +519,16 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
         elif _BARE_FOREIGN_PLACE_RE.search(zs_no_paren):
             reasons.append('untranslated_foreign_place')
 
+    if HAN.search(zs):
+        m_awk = _AWKWARD_VEHICLE_CARD_RE.search(zs)
+        if m_awk and m_awk.group(1) not in _VEH_CODE_AFTER_TYPE:
+            reasons.append('awkward_vehicle_card')
+        if '奥地利联邦铁路' in zs or re.match(r'^ÖBB\s+\d+', zs):
+            reasons.append('inconsistent_oebb')
+
+    if find_bare_foreign_words(ss, zs):
+        reasons.append('bare_foreign_word')
+
     for sp, tp, _hint in _DOMAIN_BAD_RULES:
         if sp.search(ss) and tp.search(zs):
             reasons.append('domain_mistranslation')
@@ -484,7 +550,13 @@ def describe_defects(source: str, target: str, reasons: list[str] | None = None)
     tags = reasons if reasons is not None else hard_rejection_reasons(source, target)
     parts: list[str] = []
     for tag in tags:
-        if tag == 'domain_mistranslation':
+        if tag == 'bare_foreign_word':
+            bad_toks = find_bare_foreign_words(source, target)[:6]
+            if bad_toks:
+                parts.append(f'以下外文词在中文句外裸留未译，请全部翻成中文（如需保留仅能置于中文后括号内）: {", ".join(bad_toks)}')
+            else:
+                parts.append(_REASON_HINTS[tag])
+        elif tag == 'domain_mistranslation':
             for sp, tp, hint in _DOMAIN_BAD_RULES:
                 if sp.search(source) and tp.search(target):
                     parts.append(hint)
