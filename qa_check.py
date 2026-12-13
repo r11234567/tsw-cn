@@ -81,8 +81,18 @@ def inspect_pak(input_zip: Path, pak_path: Path, repak_bin: Path = REPAK) -> tup
 
     # Detect whether this PAK is DLC or Mods based on internal paths
     mod_plugin_slot = 'TS2Prototype/Plugins/DLC/TSW7_ZH_Mods/Content/Localization/TSW7_ZH_Mods/zh/TSW7_ZH_Mods.locres'
+    host_slot = (mod_tables.get('host_dlc') or {}).get('slot', '')
     core_path = mod_tables.get('core_path', '')
-    additions_slot = mod_plugin_slot if mod_plugin_slot in unpacked_tables else core_path
+    additions_slot = ''
+    for cand in (host_slot, mod_plugin_slot, core_path):
+        if cand and cand in unpacked_tables:
+            additions_slot = cand
+            break
+    if not additions_slot and mod_tables.get('mods') and len(unpacked_tables) == 1:
+        sole_slot = next(iter(unpacked_tables))
+        if sole_slot not in dlc_tables:
+            additions_slot = sole_slot
+
     if additions_slot and additions_slot in unpacked_tables:
         summary['pak_kind_mods'] = 1
         for mod_name, mod_data in mod_tables.get('mods', {}).items():

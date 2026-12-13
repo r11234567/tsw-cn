@@ -373,6 +373,10 @@ class StudioTests(unittest.TestCase):
             uplugin_data = json.loads((unpack_dir / ns['MOD_UPLUGIN']).read_text(encoding='utf-8'))
             self.assertEqual(uplugin_data['LocalizationTargets'][0]['Name'], 'TSW7_ZH_Mods')
             self.assertEqual(uplugin_data['LocalizationTargets'][0]['LoadingPolicy'], 'Always')
+            manifest_data = json.loads((unpack_dir / ns['MOD_UPLUGINMANIFEST']).read_text(encoding='utf-8'))
+            self.assertEqual(manifest_data['Contents'][0]['Descriptor']['LocalizationTargets'][0]['Name'], 'TSW7_ZH_Mods')
+            ugc_data = json.loads((unpack_dir / ns['MOD_UGC']).read_text(encoding='utf-8'))
+            self.assertEqual(ugc_data['Name'], 'TSW7_ZH_Mods')
             self.assertTrue((unpack_dir / ns['MOD_LOCMETA']).read_bytes().startswith(locres.LOCMETA_MAGIC))
             mod_zh_res = locres.read(unpack_dir / ns['MOD_LOCRES_ZH'])
             mod_en_res = locres.read(unpack_dir / ns['MOD_LOCRES_EN'])
@@ -1124,6 +1128,132 @@ class StudioTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_mod_host_dlc_carrier_and_extract_selection(self):
+        import audit_repair
+        import extract_pack
+        import qa_check
+        import struct
+        from zipfile import ZipFile
+
+        def make_ftext(ns_str: str, key_hex32: str, src: str) -> bytes:
+            def fstr(t: str) -> bytes:
+                b = t.encode('ascii') + b'\0'
+                return struct.pack('<i', len(b)) + b
+            return b'\x00' * 5 + fstr(ns_str) + fstr(key_hex32) + fstr(src)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            core_dir = root / 'core'
+            dlc_dir = root / 'dlc'
+            mod_dir = root / 'mods'
+            for d in (core_dir, dlc_dir, mod_dir):
+                d.mkdir()
+
+            core_stage = root / 'core_stage'
+            core_path = 'TS2Prototype/Content/Localization/CSXHeavyHaul/zh/CSXHeavyHaul.locres'
+            locres.save(core_stage / core_path, {'CORE/K0': (locres.native_hash('Core'), '核心')})
+            subprocess.run([str(REPAK), 'pack', str(core_stage), str(core_dir / 'Core.pak'), '--version', 'V11', '-q'], check=True)
+
+            # Build DLC PAKs: UnlocDLC (0% zh), SmallOK (2 entries, 100% zh), LargeOK (4 entries, 100% zh)
+            unloc_stage = root / 'dlc_unloc'
+            locres.save(
+                unloc_stage / 'TS2Prototype/Plugins/DLC/UnlocDLC/Content/Localization/UnlocDLC/en/UnlocDLC.locres',
+                {'DLC/U1': (locres.native_hash('English Station'), 'English Station')},
+            )
+            subprocess.run([str(REPAK), 'pack', str(unloc_stage), str(dlc_dir / 'TS2Prototype-WindowsNoEditor-UnlocDLC.pak'), '--version', 'V11', '-q'], check=True)
+
+            small_stage = root / 'dlc_small'
+            small_en = {f'SM/K{i}': (locres.native_hash(f'Small {i}'), f'Small {i}') for i in range(2)}
+            small_zh = {f'SM/K{i}': (locres.native_hash(f'Small {i}'), f'小型官方{i}') for i in range(2)}
+            locres.save(small_stage / 'TS2Prototype/Plugins/DLC/SmallOK/Content/Localization/SmallOK/en/SmallOK.locres', small_en)
+            locres.save(small_stage / 'TS2Prototype/Plugins/DLC/SmallOK/Content/Localization/SmallOK/zh/SmallOK.locres', small_zh)
+            subprocess.run([str(REPAK), 'pack', str(small_stage), str(dlc_dir / 'TS2Prototype-WindowsNoEditor-SmallOK.pak'), '--version', 'V11', '-q'], check=True)
+
+            large_stage = root / 'dlc_large'
+            large_en = {f'LG/K{i}': (locres.native_hash(f'Large {i}'), f'Large {i}') for i in range(4)}
+            large_zh = {f'LG/K{i}': (locres.native_hash(f'Large {i}'), f'大型官方{i}') for i in range(4)}
+            locres.save(large_stage / 'TS2Prototype/Plugins/DLC/LargeOK/Content/Localization/LargeOK/en/LargeOK.locres', large_en)
+            locres.save(large_stage / 'TS2Prototype/Plugins/DLC/LargeOK/Content/Localization/LargeOK/zh/LargeOK.locres', large_zh)
+            subprocess.run([str(REPAK), 'pack', str(large_stage), str(dlc_dir / 'TS2Prototype-WindowsNoEditor-LargeOK.pak'), '--version', 'V11', '-q'], check=True)
+
+            mod_stage = root / 'mod_stage'
+            uexp_path = mod_stage / 'TS2Prototype/Plugins/DLC/MyMod/Content/Scenarios/S1.uexp'
+            uexp_path.parent.mkdir(parents=True, exist_ok=True)
+            uexp_path.write_bytes(make_ftext('MODNS', '11223344556677889900AABBCCDDEEFF', 'Dresden Park Railway'))
+            subprocess.run([str(REPAK), 'pack', str(mod_stage), str(mod_dir / 'DresdenMod.pak'), '--version', 'V11', '-q'], check=True)
+
+            out_zip = root / 'full.zip'
+            old_paths = (extract_pack.CACHE_DIR, extract_pack.INDEX_CACHE_PATH, extract_pack.MOD_SNAPSHOT_PATH,
+                         extract_pack.MOD_KEY_REGISTRY_PATH, extract_pack.OUTPUT_DIR)
+            try:
+                extract_pack.CACHE_DIR = root / 'cache'
+                extract_pack.INDEX_CACHE_PATH = extract_pack.CACHE_DIR / 'pak_index_cache.json'
+                extract_pack.MOD_SNAPSHOT_PATH = extract_pack.CACHE_DIR / 'last_mod_snapshot.json'
+                extract_pack.MOD_KEY_REGISTRY_PATH = extract_pack.CACHE_DIR / 'mod_key_registry.json'
+                extract_pack.OUTPUT_DIR = root / 'output'
+                extract_pack.OUTPUT_DIR.mkdir()
+                extract_pack.main([
+                    '--mode', 'all', '--no-fix-ref',
+                    '--core-dir', str(core_dir), '--dlc-dir', str(dlc_dir), '--mod-dir', str(mod_dir),
+                    '--out', str(out_zip),
+                ])
+            finally:
+                (extract_pack.CACHE_DIR, extract_pack.INDEX_CACHE_PATH, extract_pack.MOD_SNAPSHOT_PATH,
+                 extract_pack.MOD_KEY_REGISTRY_PATH, extract_pack.OUTPUT_DIR) = old_paths
+
+            with ZipFile(out_zip) as zf:
+                strings = json.loads(zf.read('strings.json'))
+                dlc_tables = json.loads(zf.read('dlc_tables.json'))
+                mod_tables = json.loads(zf.read('mod_tables.json'))
+                official_mem = json.loads(zf.read('official_memory.json'))
+
+            expected_host = 'TS2Prototype/Plugins/DLC/SmallOK/Content/Localization/SmallOK/zh/SmallOK.locres'
+            self.assertNotIn(expected_host, dlc_tables)
+            self.assertEqual(mod_tables['host_dlc']['slot'], expected_host)
+            self.assertEqual(mod_tables['host_dlc']['pak'], 'SmallOK')
+            self.assertEqual(len(mod_tables['host_dlc']['base_entries']), 2)
+
+            # Pack Mods via host_dlc carrier and verify QA + Audit both pass
+            ns = load_colab_engine(root / 'drive')
+            s_mod = 'Dresden Park Railway'
+            ns['append_jsonl_tm'](ns['AI_TM_PATH'], [
+                {'k': text_ops.text_sha16(s_mod), 's': s_mod, 'zh': '德累斯顿公园铁路', 'run': 'r1', 'sess': 's1'},
+            ])
+            built = ns['pack_outputs'](
+                strings, dlc_tables, mod_tables, official_mem, {},
+                bundle_mode='mods', scope='mods', allow_partial=False,
+                reuse_drive_tm=True, repak_bin=REPAK,
+            )
+            self.assertEqual([p.name for p in built], ['TSW7-ZH-Mods.pak'])
+            unpack_dir = root / 'verify_carrier'
+            subprocess.run([str(REPAK), 'unpack', str(built[0]), '-o', str(unpack_dir), '-q'], check=True)
+            unpacked_files = [p.relative_to(unpack_dir).as_posix() for p in unpack_dir.rglob('*') if p.is_file()]
+            self.assertEqual(unpacked_files, [expected_host])
+            merged = locres.read(unpack_dir / expected_host)
+            self.assertEqual(merged['SM/K0'][1], '小型官方0')
+            self.assertEqual(merged['SM/K1'][1], '小型官方1')
+            self.assertEqual(merged['MODNS/11223344556677889900AABBCCDDEEFF'][1], '德累斯顿公园铁路')
+
+            summary, issues = qa_check.inspect_pak(out_zip, built[0], repak_bin=REPAK)
+            self.assertEqual(summary['pak_kind_mods'], 1)
+            self.assertEqual(issues, [])
+            audit_res = audit_repair.audit_paks(out_zip, mods_pak=built[0], repak_bin=REPAK)
+            self.assertEqual(audit_res['struct_counts'], {})
+            self.assertEqual(audit_res['hard_unique_count'], 0)
+
+            # Also test backwards compatibility when ZIP lacks mod_tables['host_dlc']
+            compat_zip = root / 'compat.zip'
+            compat_mod_tables = {k: v for k, v in mod_tables.items() if k != 'host_dlc'}
+            with ZipFile(out_zip, 'r') as zin, ZipFile(compat_zip, 'w') as zout:
+                for info in zin.infolist():
+                    if info.filename == 'mod_tables.json':
+                        zout.writestr('mod_tables.json', json.dumps(compat_mod_tables))
+                    else:
+                        zout.writestr(info, zin.read(info.filename))
+            compat_summary, compat_issues = qa_check.inspect_pak(compat_zip, built[0], repak_bin=REPAK)
+            self.assertEqual(compat_summary['pak_kind_mods'], 1)
+            self.assertEqual(compat_issues, [])
 
 
 if __name__ == '__main__':

@@ -162,8 +162,17 @@ def audit_paks(
 
     if mods_pak:
         mod_plugin_slot = 'TS2Prototype/Plugins/DLC/TSW7_ZH_Mods/Content/Localization/TSW7_ZH_Mods/zh/TSW7_ZH_Mods.locres'
+        host_slot = (mod_tables.get('host_dlc') or {}).get('slot', '')
         core_path = mod_tables.get('core_path', '')
-        additions_slot = mod_plugin_slot if mod_plugin_slot in mod_map else core_path
+        additions_slot = ''
+        for cand in (host_slot, mod_plugin_slot, core_path):
+            if cand and cand in mod_map:
+                additions_slot = cand
+                break
+        if not additions_slot and mod_tables.get('mods') and len(mod_map) == 1:
+            sole_slot = next(iter(mod_map))
+            if sole_slot not in dlc_tables:
+                additions_slot = sole_slot
         for mod_name, mod_data in mod_tables.get('mods', {}).items():
             for slot, rows in mod_data.get('native_tables', {}).items():
                 for key, h, literal, sid in rows:

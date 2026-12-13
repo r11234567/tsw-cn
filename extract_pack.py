@@ -178,9 +178,12 @@ def is_loc_patch_pak(pak: Path, paths: list[str]) -> bool:
     stem_low = pak.stem.lower()
     if any(stem_low.startswith(prefix) for prefix in LOC_PATCH_PREFIXES):
         return True
+    patch_exts = ('.locres', '.locmeta', '.uplugin', '.upluginmanifest', '.ugc')
     has_locres = any(p.endswith('.locres') for p in paths)
     has_uexp = any(p.endswith('.uexp') for p in paths)
-    return has_locres and not has_uexp
+    if has_locres and not has_uexp:
+        return True
+    return bool(paths) and not has_uexp and all(p.endswith(patch_exts) for p in paths)
 
 
 def locres_paths_from_list(paths: list[str], dlc_only: bool = False) -> list[str]:
@@ -573,6 +576,32 @@ def main(argv=None):
     if include_mods:
         stock_zh = core_tables.get(CORE_PATH, {}).get('zh', {})
         mod_tables_out['stock_core'] = [[k, h, text] for k, (h, text) in stock_zh.items()]
+
+        host_candidates = []
+        for slot, tables in sorted(dlc_catalog.items()):
+            if slot in dlc_tables_out or not slot.startswith('TS2Prototype/Plugins/DLC/'):
+                continue
+            is_unlocalized, fix_keys = slot_classification.get(slot, (True, set()))
+            if is_unlocalized or fix_keys:
+                continue
+            en = select_locales(tables, LOCALES[:3])
+            zh = select_locales(tables, LOCALES[3:])
+            if not zh or not any(HAN.search(txt) for _, txt in zh.values()):
+                continue
+            if any(k in zh and zh[k][0] != h for k, (h, _) in en.items()):
+                continue
+            host_candidates.append((len(zh), slot, zh))
+
+        if host_candidates:
+            host_candidates.sort(key=lambda item: (item[0], item[1]))
+            _, best_slot, best_zh = host_candidates[0]
+            host_pak = sorted(dlc_owners[best_slot])[-1].removeprefix('TS2Prototype-WindowsNoEditor-')
+            mod_tables_out['host_dlc'] = {
+                'slot': best_slot,
+                'pak': host_pak,
+                'base_entries': [[k, h, text] for k, (h, text) in best_zh.items()],
+            }
+            print(f'Selected Mod carrier DLC slot: {best_slot} (pak={host_pak}, preserved={len(best_zh)})', flush=True)
 
         genuine_mods: list[Path] = []
         skipped_loc_paks: list[str] = []

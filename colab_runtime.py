@@ -215,6 +215,8 @@ MOD_LOCRES_ZH = f'{MOD_PLUGIN_ROOT}/Content/Localization/{MOD_PLUGIN_NAME}/zh/{M
 MOD_LOCRES_EN = f'{MOD_PLUGIN_ROOT}/Content/Localization/{MOD_PLUGIN_NAME}/en/{MOD_PLUGIN_NAME}.locres'
 MOD_LOCMETA = f'{MOD_PLUGIN_ROOT}/Content/Localization/{MOD_PLUGIN_NAME}/{MOD_PLUGIN_NAME}.locmeta'
 MOD_UPLUGIN = f'{MOD_PLUGIN_ROOT}/{MOD_PLUGIN_NAME}.uplugin'
+MOD_UPLUGINMANIFEST = f'TS2Prototype/Plugins/{MOD_PLUGIN_NAME}.upluginmanifest'
+MOD_UGC = f'{MOD_PLUGIN_ROOT}/Content/{MOD_PLUGIN_NAME}.ugc'
 
 
 def build_mod_uplugin_bytes() -> bytes:
@@ -241,6 +243,30 @@ def build_mod_uplugin_bytes() -> bytes:
         ],
     }
     return (json.dumps(meta, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+
+
+def build_mod_upluginmanifest_bytes() -> bytes:
+    """Build UE4 .upluginmanifest registering TSW7_ZH_Mods LocalizationTargets."""
+    manifest = {
+        'Contents': [
+            {
+                'File': f'../../../{MOD_UPLUGIN}',
+                'Descriptor': json.loads(build_mod_uplugin_bytes().decode('utf-8')),
+            }
+        ]
+    }
+    return (json.dumps(manifest, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+
+
+def build_mod_ugc_bytes() -> bytes:
+    """Build TSW7 .ugc descriptor so UserContent UGC scanner mounts the plugin."""
+    ugc = {
+        'ContentPath': f'Plugins/DLC/{MOD_PLUGIN_NAME}/Content/',
+        'DLCDependencies': ['TrainingCentre'],
+        'MountPoint': f'/{MOD_PLUGIN_NAME}/',
+        'Name': MOD_PLUGIN_NAME,
+    }
+    return (json.dumps(ugc, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
 
 _TM_LOCK = threading.Lock()
 _THREAD_LOCAL = threading.local()
@@ -447,6 +473,9 @@ def load_imported_paks(import_dir: Path, repak_bin: Path, dlc_tables: dict, mod_
     if not paks:
         return {}, {}, set(), {}
     by_slot_key: dict[tuple[str, str], tuple[int, str]] = {}
+    by_single_mod_pak_key: dict[str, tuple[int, str]] = {}
+    core_path = mod_tables.get('core_path', '')
+    host_slot = (mod_tables.get('host_dlc') or {}).get('slot', '')
     with tempfile.TemporaryDirectory(dir=LOCAL_CACHE) as tmp:
         tmp_root = Path(tmp)
         for idx, pak in enumerate(paks):
@@ -461,14 +490,29 @@ def load_imported_paks(import_dir: Path, repak_bin: Path, dlc_tables: dict, mod_
                 for lf in locres_files[start:start + 80]:
                     cmd.extend(['--include', lf])
                 subprocess.run(cmd, check=True, capture_output=True)
+            pak_slots = set()
+            pak_entries: dict[str, tuple[int, str]] = {}
             for lf in locres_files:
                 rel = PurePosixPath(lf)
                 if len(rel.parts) < 2:
                     continue
                 slot = (rel.parent.parent / 'zh' / rel.name).as_posix()
+                pak_slots.add(slot)
                 for key, (h, zh_text) in read(out_dir.joinpath(*rel.parts)).items():
                     if HAN.search(zh_text):
                         by_slot_key[(slot, key)] = (h, zh_text)
+                        pak_entries[key] = (h, zh_text)
+            if len(pak_slots) == 1:
+                sole_slot = next(iter(pak_slots))
+                if sole_slot not in dlc_tables:
+                    by_single_mod_pak_key.update(pak_entries)
+
+    if by_single_mod_pak_key:
+        for k, val in by_single_mod_pak_key.items():
+            if host_slot and (host_slot, k) not in by_slot_key:
+                by_slot_key[(host_slot, k)] = val
+            if (MOD_LOCRES_ZH, k) not in by_slot_key:
+                by_slot_key[(MOD_LOCRES_ZH, k)] = val
 
     imported_slot_key = {}
     mem_candidates = defaultdict(set)
@@ -489,7 +533,6 @@ def load_imported_paks(import_dir: Path, repak_bin: Path, dlc_tables: dict, mod_
                     mem_candidates[sid].add(hit[1])
                     sid_covered_occ[sid] += 1
 
-    core_path = mod_tables.get('core_path', '')
     for mod_data in mod_tables.get('mods', {}).values():
         for slot, rows in mod_data.get('native_tables', {}).items():
             for key, h, literal, sid in rows:
@@ -505,10 +548,17 @@ def load_imported_paks(import_dir: Path, repak_bin: Path, dlc_tables: dict, mod_
                             sid_covered_occ[sid] += 1
         for key, h, sid in mod_data.get('core_additions', []):
             sid_total_occ[sid] += 1
-            hit = by_slot_key.get((MOD_LOCRES_ZH, key)) or by_slot_key.get((core_path, key))
+            hit = (
+                (by_slot_key.get((host_slot, key)) if host_slot else None)
+                or by_slot_key.get((MOD_LOCRES_ZH, key))
+                or by_slot_key.get((core_path, key))
+                or by_single_mod_pak_key.get(key)
+            )
             if hit and hit[0] == h:
                 src = strings[sid]['s']
                 if is_valid_translation(src, hit[1]):
+                    if host_slot:
+                        imported_slot_key[(host_slot, key)] = hit[1]
                     imported_slot_key[(MOD_LOCRES_ZH, key)] = hit[1]
                     imported_slot_key[(core_path, key)] = hit[1]
                     mem_candidates[sid].add(hit[1])
@@ -2052,7 +2102,7 @@ def build_pak_from_resources(
             save(stage_dir.joinpath(*rel.parts), rows)
         for rel_str, raw_bytes in sorted((extra_files or {}).items()):
             rel = PurePosixPath(rel_str)
-            if rel.is_absolute() or '..' in rel.parts or rel.suffix not in ('.uplugin', '.locmeta'):
+            if rel.is_absolute() or '..' in rel.parts or rel.suffix not in ('.uplugin', '.upluginmanifest', '.ugc', '.locmeta'):
                 raise ValueError(f'非法附加资源路径: {rel_str}')
             target = stage_dir.joinpath(*rel.parts)
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -2212,6 +2262,8 @@ def pack_outputs(
             return glossary_exact_map[ep]
         return None
 
+    host_slot_ref = (mod_tables.get('host_dlc') or {}).get('slot', '')
+
     def refresh_preserved_entry(slot: str, mod_name: str, entry: list) -> list:
         """Re-resolve a preserved mod_state entry (5-elem [key,h,sid,source,zh] or legacy 3-elem [key,h,zh])."""
         if len(entry) < 5:
@@ -2228,9 +2280,15 @@ def pack_outputs(
         elif reuse_drive_tm and not forced and sid and sid in hist_ai and (not source or ok_ai(source, hist_ai[sid])):
             new_zh = hist_ai[sid]
         elif use_imported_paks and not forced and (
-            (slot, key) in imported_raw_slot_key or (MOD_LOCRES_ZH, key) in imported_raw_slot_key
+            (slot, key) in imported_raw_slot_key
+            or (host_slot_ref and (host_slot_ref, key) in imported_raw_slot_key)
+            or (MOD_LOCRES_ZH, key) in imported_raw_slot_key
         ):
-            hit_h, hit_zh = imported_raw_slot_key.get((slot, key)) or imported_raw_slot_key[(MOD_LOCRES_ZH, key)]
+            hit_h, hit_zh = (
+                imported_raw_slot_key.get((slot, key))
+                or (imported_raw_slot_key.get((host_slot_ref, key)) if host_slot_ref else None)
+                or imported_raw_slot_key[(MOD_LOCRES_ZH, key)]
+            )
             if hit_h == h and (not source or is_valid_translation(source, hit_zh)):
                 new_zh = hit_zh
         elif use_imported_paks and not forced and sid and sid in imported_text_mem and (not source or is_valid_translation(source, imported_text_mem[sid])):
@@ -2285,7 +2343,7 @@ def pack_outputs(
             )
         built.append(build_pak_from_resources('TSW7-ZH-DLC.pak', dlc_resources, repak_bin))
 
-    # 2. Mods PAK (standalone TSW7_ZH_Mods .uplugin/.locmeta/.locres package — never touches CSXHeavyHaul.locres)
+    # 2. Mods PAK (official DLC carrier slot when available; otherwise standalone TSW7_ZH_Mods plugin — never touches CSXHeavyHaul.locres)
     if scope in ('all', 'mods') and bundle_mode in ('full', 'mods', 'mods_delta') and (mod_tables.get('mods') or mod_tables.get('stock_core') or MOD_STATE_PATH.is_file()):
         prev_missing = missing_total
         state_mods = {}
@@ -2353,12 +2411,30 @@ def pack_outputs(
                 if k not in stock_core_keys:
                     mod_zh_entries[k] = (h, zh_text)
                     mod_en_entries[k] = (h, src_text)
-        mod_resources[MOD_LOCRES_ZH] = mod_zh_entries
-        mod_resources[MOD_LOCRES_EN] = mod_en_entries
-        extra_files = {
-            MOD_UPLUGIN: build_mod_uplugin_bytes(),
-            MOD_LOCMETA: build_locmeta_bytes(MOD_PLUGIN_NAME, 'en'),
-        }
+
+        host_dlc = mod_tables.get('host_dlc') or {}
+        host_slot = host_dlc.get('slot', '')
+        extra_files = None
+        if host_slot:
+            host_entries = dict(mod_zh_entries)
+            base_rows = host_dlc.get('base_entries', [])
+            for item in base_rows:
+                host_entries[item[0]] = (item[1], item[2])
+            mod_resources[host_slot] = host_entries
+            print(
+                f'Mod 载体槽位: {host_slot} (pak={host_dlc.get("pak", "")}) | '
+                f'保留官方={len(base_rows)} | 注入 Mod={len(mod_zh_entries)}',
+                flush=True,
+            )
+        else:
+            mod_resources[MOD_LOCRES_ZH] = mod_zh_entries
+            mod_resources[MOD_LOCRES_EN] = mod_en_entries
+            extra_files = {
+                MOD_UPLUGIN: build_mod_uplugin_bytes(),
+                MOD_UPLUGINMANIFEST: build_mod_upluginmanifest_bytes(),
+                MOD_UGC: build_mod_ugc_bytes(),
+                MOD_LOCMETA: build_locmeta_bytes(MOD_PLUGIN_NAME, 'en'),
+            }
         built.append(build_pak_from_resources('TSW7-ZH-Mods.pak', mod_resources, repak_bin, extra_files=extra_files))
 
     review_path = OUTPUT_DIR / 'review_report.csv'

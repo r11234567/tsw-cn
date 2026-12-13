@@ -21,7 +21,7 @@
    - 内容寻址持久化存储于 `MyDrive/TSW7-LocStudio/`（`inputs/`、`imports/`、`library/`、`outputs/`），彻底摆脱静态行号断点与静态目录限制。
    - **高质量高算力优化**：默认 `PARALLEL_SLOTS = 4`、`-c 12288`（显存不足自动梯级降载 `4→3→2→1`）、`BATCH_ROWS = 10`、`MAX_BATCH_CHARS = 1200` 与 `USE_TEMPLATE_COMPRESSION = False`（不做省钱式数字挖空压缩，保留精准去重与站名统一），配合线程本地 HTTP Keep-Alive 与 429/5xx/超时退避重试，输出细节更充分的完整译文。
    - **可插拔外部 `.pak` 拼装**：随时将他人或旧版 `.pak` 放入 `imports/` 并设 `USE_IMPORTED_PAKS = True`，自动按 `native_hash` 校验复用、剔除过期项；配合 `manual_overrides.csv` 与 `EXCLUDE_DLC_PAKS` / `PRUNE_LIBRARY_TO_CURRENT` 实现一键删减、纠偏与版本对比。
-   - 直接输出适配 TSW7 `UserContent` 加载规则的两个统一包（**不带 `_P` 后缀**，避免被 `UserContent` 拒载）：`TSW7-ZH-DLC.pak` 与独立插件 `TSW7-ZH-Mods.pak`（内置 `TSW7_ZH_Mods.uplugin` + `.locmeta` + `en/zh.locres` 声明 Always 加载的 `LocalizationTargets`，彻底不碰本体 `CSXHeavyHaul.locres`，避免被本体加载顺序压死及更新冲突）。
+   - 直接输出适配 TSW7 `UserContent` 加载规则的两个统一包（**不带 `_P` 后缀**，避免被 `UserContent` 拒载）：`TSW7-ZH-DLC.pak` 与 `TSW7-ZH-Mods.pak`。`TSW7-ZH-Mods.pak` 默认采用**官方 DLC 载体挂载机制**：自动挑选本机一个已安装、汉化完整且不被 `TSW7-ZH-DLC.pak` 修改的官方小型 DLC 槽位（保留其 100% 官方中文词条并注入全部 Mod 词条，利用 UE4 `FTextLocalizationManager` 全局合并机制直接加载），彻底解决本体 `CSXHeavyHaul.locres` 加载顺序过早及 `UserContent` 忽略裸 `.uplugin` 的问题；无官方载体时自动回退为附带 `.upluginmanifest` 与 `.ugc` 的独立插件包。
 
 ---
 
