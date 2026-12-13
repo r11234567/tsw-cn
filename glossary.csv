@@ -3,11 +3,11 @@ AWS,AWS
 Active,激活
 BP,BP
 Brake,制动
-CC,CC
-WMT,WMT
-AWC,AWC
-TFW,TFW
-NT,NT
+CC,越野铁路
+WMT,西米德兰铁路
+AWC,阿万蒂西海岸
+TFW,威尔士交通局
+NT,北方列车
 DRA,DRA
 GSMR,GSMR
 Cab,驾驶室
@@ -49,7 +49,7 @@ Night Running Lights,夜间行车灯
 Marker Lights,标志灯
 Tail Lights,车尾灯
 Head Lights,前照灯
-XC,XC
+XC,越野铁路
 Blind,遮阳帘
 Both,同时
 Doors Close,车门关闭
@@ -189,6 +189,36 @@ Strood,斯特鲁德
 Marlow,马洛
 Headlights,前照灯
 Manchester Airport Commuter,曼彻斯特机场通勤线
-Class 70 FL,Class 70 FL
-Class 90 DB Blue,德铁 90 型机车（蓝色）
-Class 90 DB Blue Light Engine,德铁 90 型机车（蓝色·单机）
+Class 70 FL,货运班列（Freightliner）70 型机车
+Class 90 DB Blue,德铁蓝色涂装 90 型电力机车
+Class 90 DB Blue Light Engine,德铁蓝色涂装 90 型电力机车（单机）
+WCML,西海岸干线
+Cross City,伯明翰跨城线
+Cross-City,伯明翰跨城线
+GWR,大西铁路
+Freightliner,货运班列
+WMR,西米德兰铁路
+CrossCountry,越野铁路
+Avanti West Coast,阿万蒂西海岸
+LNWR,伦敦及西北铁路
+Stará Paka,斯塔拉帕卡
+Stara Paka,斯塔拉帕卡
+Liberec,利贝雷茨
+Malá Skála,小斯卡拉
+Železný Brod,热莱兹尼布罗德
+Košťálov,科什佳洛夫
+Kostalov,科什佳洛夫
+Turnov,图尔诺夫
+Semily,塞米利
+Jeřmanice,耶日马尼采
+Jaroměř,亚罗梅日
+Hodkovice nad Mohelkou,莫赫尔卡河畔霍德科维采
+Hradec Králové hl. n.,赫拉德茨-克拉洛韦总站
+Dvůr Králové n. L.,拉贝河畔德武尔克拉洛韦
+Vlečka,专用线
+Vlecká,专用线
+nádraží,车站
+dolní,下站
+Störung,故障
+ČD,捷克铁路
+ÖBB,奥铁

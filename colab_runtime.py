@@ -156,19 +156,21 @@ REPAK_LINUX_URL = 'https://github.com/trumank/repak/releases/download/v0.2.3/rep
 REPAK_LINUX_SHA256 = '933bdb8e26f34e8fd70ea50201efca39df041de58aa83b1cd6eb83da124a2046'
 
 SYSTEM_GENERAL = (
-    '为《模拟火车世界 7》从原文翻译成简体中文。输入可能是英文、德文或其他语言。'
+    '为《模拟火车世界 7》从原文翻译成简体中文。输入可能是英文、德文、捷克文或其他语言。'
     '自然、准确、完整、地道且细节充分，不要为了追求简短而省略定语、背景说明或操作细节；使用规范的铁路专业用语；车次、时间、车型、数字、单位保持正确。'
     '真正约定俗成的缩写与型号（如 PZB、LZB、AWS、TPWS、GSM-R、ICE、TGV）允许保留。'
-    '英国机车/动车组型号如 Class 70、Class 805 译为“70 型”“805 型”（禁止译为“车型 70”）；'
-    '欧洲铁路机车/动车组将 ÖBB 译为“奥铁”、DB 译为“德铁”、BR xxx 译为“xxx 型机车”（如 ÖBB 5022 (Cityjet)→奥铁 5022 型（Cityjet），MBS BR 204→MBS 204 型机车）；保留已指定英文代号（如 Class 70 FL）。'
-    '禁止在中文句中夹杂未翻译的普通英文单词（如 coast、junction、depot、scenic、shuttle、plant、backdrop 等）；完整保留所有数字与编组后缀。'
+    '车辆与机车牌卡必须严格采用官方中文顺序：“运营商中文 + 涂装中文（如有）+ 型号 + 型[机车/动车组]”'
+    '（例如“东南铁路蓝色涂装 395 型机车”“阿万蒂西海岸 390 型动车组”“大西铁路 165 型动车组”“货运班列（Freightliner）70 型机车”“捷克铁路绿色涂装 750 型机车”“西米德兰铁路 170/5 型动车组”“奥铁 5022 型（Cityjet）”“MBS 204 型机车”），'
+    '严禁把运营商或涂装放在型号后面（禁止“70 型 FL”“165 型 GWR”“CD 750 绿色”“车型 70”）。'
+    '线路名 WCML 译为“西海岸干线”，Cross City/Cross-City 译为“伯明翰跨城线”（严禁译为“交叉城市”），所有捷克/德文/英文地名与车站名必须完整汉化，不得裸留外文；若需附注原文仅允许放在中文后方全角括号内（如“斯特鲁德（Strood）”）。'
+    '禁止在中文句中夹杂未翻译的普通外文单词（如 coast、junction、depot、scenic、shuttle、vlečka 等）；完整保留所有数字与编组后缀。'
     '严禁在译文中使用英文半角双引号 "（请改用中文弯引号 “” 或书名号 《》，以免提前闭合 JSON 字符串导致译文截断）。'
     '站名与地名翻译要一致。所有 ⟦T数字⟧ 占位符必须按原顺序逐字保留在相应位置。'
     '只输出 JSON，按 id 返回译文。'
 )
 SYSTEM_STATION = (
     '你是《模拟火车世界 7》铁路站名与地名翻译专家。请将输入的英国、欧洲或北美铁路车站、车辆段、调车场或地名翻译为规范、简洁的简体中文。'
-    '仅输出站名/地名本身（如“London Euston”->“伦敦尤斯顿”，“Crewe Basford Hall”->“克鲁巴斯福德霍尔”），不要添加“站”字以外的多余解释；'
+    '仅输出站名/地名本身（如“London Euston”->“伦敦尤斯顿”，“Crewe Basford Hall”->“克鲁巴斯福德霍尔”，“Stará Paka”->“斯塔拉帕卡”），不要添加“站”字以外的多余解释、也不要裸留未翻译的捷克文/德文词（如 Vlečka 译为专用线、nádraží 译为站）；'
     '若原文自带“Depot/Yard/Sidings/Junction/Hbf/Bf”，按铁路习惯译为“车辆段/调车场/存车线/枢纽/总站/站”；'
     '英国铁路缩写 C.S.=客车存车线、F.L.T.=货运集装箱站、P.S.=发电厂、Car. M.D.=客车检修段、T.M.D.=机务检修段、DRS/GBRf=货运公司简称（禁止译成司机室/滚装码头/乘降所/纽约）。'
     '严禁输出英文半角双引号 "（改用中文弯引号 “”）。所有 ⟦T数字⟧ 占位符必须原样按顺序保留。只输出 JSON，按 id 返回译文。'
@@ -180,7 +182,8 @@ SYSTEM_TEMPLATE = (
 SYSTEM_REPAIR = (
     SYSTEM_GENERAL
     + '本批为缺陷返修条目，输入中的 prev_bad 为上次不合格译文，defect 指出了具体错误原因。'
-    '请彻底修复 defect 指出的问题，输出完整、准确的全新简体中文译文，绝不能半途截断、遗漏数字或夹杂英文单词，且严禁输出英文半角双引号 "。'
+    '请彻底修复 defect 指出的问题（特别注意完整汉化裸留的 WCML、Cross City、捷克/德文地名与变音符词，或修正“交叉城市”等直译），'
+    '输出完整、准确的全新简体中文译文，绝不能半途截断、遗漏数字或夹杂外文单词，且严禁输出英文半角双引号 "。'
 )
 
 BUILTIN_TERM_OVERRIDES = {
@@ -211,9 +214,110 @@ BUILTIN_TERM_OVERRIDES = {
     'Marlow': '马洛',
     'Headlights': '前照灯',
     'Manchester Airport Commuter': '曼彻斯特机场通勤线',
-    'Class 70 FL': 'Class 70 FL',
-    'Class 90 DB Blue': '德铁 90 型机车（蓝色）',
-    'Class 90 DB Blue Light Engine': '德铁 90 型机车（蓝色·单机）',
+    'Manchester Airport Commuter: Manchester - Alderley Edge': '曼彻斯特机场通勤线：曼彻斯特—奥德利埃奇',
+    'Cross City': '伯明翰跨城线',
+    'Cross City Class 170': '伯明翰跨城线 170 型动车组',
+    'Cross City Class 170 Introduction': '伯明翰跨城线 170 型动车组简介',
+    'Cross-City Class 170 Timetable': '伯明翰跨城线 170 型时刻表',
+    'WCML: Crewe to Milton Keynes': '西海岸干线：克鲁至米尔顿凯恩斯',
+    'WCML: Crewe to Milton Keynes Timetable': '西海岸干线：克鲁至米尔顿凯恩斯时刻表',
+    'WCML: Birmingham to Crewe': '西海岸干线：伯明翰至克鲁',
+    'WCML: Birmingham New Street to Crewe': '西海岸干线：伯明翰新街至克鲁',
+    'WCML - London Euston to Milton Keynes': '西海岸干线：伦敦尤斯顿至米尔顿凯恩斯',
+    'WCML Crewe - Preston': '西海岸干线：克鲁至普雷斯顿',
+    'WCML Crewe - Preston Reduced': '西海岸干线：克鲁至普雷斯顿（精简时刻表）',
+    'WCML Preston - Carlisle Class 86-2': '西海岸干线：普雷斯顿至卡莱尔 86/2 型',
+    'WCML Shap': '西海岸干线：沙普',
+    'WCML TRENT VALLEY INTRODUCTION': '西海岸干线特伦特谷简介',
+    'WCML: Cargo Line 1986 (Military)': '西海岸干线：货运专线 1986（军用）',
+    'WCML: Cargo Line 1986 (Nuclear)': '西海岸干线：货运专线 1986（核燃料）',
+    'WCML: Cargo Line 2024 (Intermodal)': '西海岸干线：货运专线 2024（多式联运）',
+    'WCML: Cargo Line 2024 (Nuclear)': '西海岸干线：货运专线 2024（核燃料）',
+    'WCML: Cargo Line 2024 (Vans)': '西海岸干线：货运专线 2024（棚车）',
+    'West Coast Main Line: Crewe - Preston': '西海岸干线：克鲁至普雷斯顿',
+    'West Coast Main Line: Preston-Crewe': '西海岸干线：普雷斯顿至克鲁',
+    'Liberec - Stará Paka': '利贝雷茨 — 斯塔拉帕卡',
+    'Liberec - Stara Paka': '利贝雷茨 — 斯塔拉帕卡',
+    'Stará Paka': '斯塔拉帕卡',
+    'Stara Paka': '斯塔拉帕卡',
+    'Liberec': '利贝雷茨',
+    'Malá Skála': '小斯卡拉',
+    'Železný Brod': '热莱兹尼布罗德',
+    'Košťálov': '科什佳洛夫',
+    'Kostalov': '科什佳洛夫',
+    'Jeřmanice': '耶日马尼采',
+    'Jaroměř': '亚罗梅日',
+    'Dvůr Králové n. L.': '拉贝河畔德武尔克拉洛韦',
+    'Dvůr Králové n.L.': '拉贝河畔德武尔克拉洛韦',
+    'Hodkovice nad Mohelkou': '莫赫尔卡河畔霍德科维采',
+    'Hradec Králové hl. n.': '赫拉德茨-克拉洛韦总站',
+    'Hradec Králové hl.n.': '赫拉德茨-克拉洛韦总站',
+    'Class 70 FL': '货运班列（Freightliner）70 型机车',
+    'Class 70 Freightliner': '货运班列（Freightliner）70 型机车',
+    'Class 70': '英铁 70 型机车',
+    'Class 165 GWR': '大西铁路 165 型动车组',
+    'GWR Class 165': '大西铁路 165 型动车组',
+    'Class 165 GWR 2 car': '大西铁路 165 型动车组（2 编组）',
+    'Class 165 GWR DMSL': '大西铁路 165 型带卫生间驾驶动车',
+    'Class 170/5 WMT': '西米德兰铁路 170/5 型动车组',
+    'WMT Class 170/5': '西米德兰铁路 170/5 型动车组',
+    'Class 170/6 WMT': '西米德兰铁路 170/6 型动车组',
+    'WMT Class 170/6': '西米德兰铁路 170/6 型动车组',
+    'Class 170/5 XC': '越野铁路 170/5 型动车组',
+    'XC Class 170/5': '越野铁路 170/5 型动车组',
+    'Class 170/6 XC': '越野铁路 170/6 型动车组',
+    'XC Class 170/6': '越野铁路 170/6 型动车组',
+    'Class 170 CC': '越野铁路 170 型动车组',
+    'Class 170 BR': '英铁 170 型动车组',
+    'Class 171 SN': '南方铁路 171 型动车组',
+    'Class 171 BR': '英铁 171 型动车组',
+    'Class 171/7 BR': '英铁 171/7 型动车组',
+    'Class 171/8 BR': '英铁 171/8 型动车组',
+    'Class 377/3 SN': '南方铁路 377/3 型动车组',
+    'Class 377/3 SN 6Car': '南方铁路 377/3 型动车组（6 编组）',
+    'Class 805 AWC': '阿万蒂西海岸 805 型动车组',
+    'AWC Class 805': '阿万蒂西海岸 805 型动车组',
+    "'Evero' Class 805": '阿万蒂西海岸“Evero”805 型动车组',
+    'Class 807 AWC': '阿万蒂西海岸 807 型动车组',
+    'AWC Class 807': '阿万蒂西海岸 807 型动车组',
+    "'Evero' Class 807": '阿万蒂西海岸“Evero”807 型动车组',
+    'Class 90': '英铁 90 型电力机车',
+    'Class 90 DB Blue': '德铁蓝色涂装 90 型电力机车',
+    'Class 90 DB Blue Light Engine': '德铁蓝色涂装 90 型电力机车（单机）',
+    'Class 90 DB Red': '德铁红色涂装 90 型电力机车',
+    'Class 90 DB Red Light Engine': '德铁红色涂装 90 型电力机车（单机）',
+    'Class 90 FL Green New': '货运班列新绿涂装 90 型电力机车',
+    'Class 90 FL Green Old': '货运班列旧绿涂装 90 型电力机车',
+    'Class 90 FL Grey': '货运班列灰色涂装 90 型电力机车',
+    'Class 86/2 BLU': '英铁蓝色涂装 86/2 型电力机车',
+    'Class 86/2 BLU Light Engine': '英铁蓝色涂装 86/2 型电力机车（单机）',
+    'Class 86/4 BR Blue': '英铁蓝色涂装 86/4 型电力机车',
+    'Class 86/4 Electric Blue': '英铁电蓝涂装 86/4 型电力机车',
+    'Class 323 NTR': '北方列车 323 型动车组',
+    'Class 323 WMR': '西米德兰铁路 323 型动车组',
+    'Class 350/2 LNR': '伦敦及西北铁路 350/2 型动车组',
+    'Class 43 GWR': '大西铁路 43 型高速列车',
+    'GWR Class 43': '大西铁路 43 型高速列车',
+    'Class 43 FGB': '第一大西铁路 43 型高速列车',
+    'CD 750 Green': '捷克铁路绿色涂装 750 型机车',
+    'CD 750 Green With Stripe': '捷克铁路绿白条纹涂装 750 型机车',
+    'CD 750 Green Yellow Stripe': '捷克铁路绿黄条纹涂装 750 型机车',
+    'CD 750 Red Yellow': '捷克铁路红黄涂装 750 型机车',
+    'CD 750 Red Yellow Star (Historical)': '捷克铁路红黄星徽历史涂装 750 型机车',
+    'CD 843 N1': '捷克铁路 Najbrt 1 涂装 843 型动车组',
+    'CD 843 N1 LED': '捷克铁路 Najbrt 1 涂装 843 型动车组（LED）',
+    'CD 843 N2': '捷克铁路 Najbrt 2 涂装 843 型动车组',
+    'CD 843 N2 LED': '捷克铁路 Najbrt 2 涂装 843 型动车组（LED）',
+    'CD 843 Red': '捷克铁路红色涂装 843 型动车组',
+    'CD 843 Red LED': '捷克铁路红色涂装 843 型动车组（LED）',
+    'CD 043 N1': '捷克铁路 Najbrt 1 涂装 043 型拖车',
+    'CD 043 N2': '捷克铁路 Najbrt 2 涂装 043 型拖车',
+    'CD 043 Red': '捷克铁路红色涂装 043 型拖车',
+    'DB BR 101': '德铁 101 型电力机车',
+    'DB BR 145 Expert': '德铁 145 型电力机车（专家版）',
+    'DB BR 145 Expert (NV)': '德铁 145 型电力机车（专家版·近郊）',
+    'BR 145 Expert': '145 型电力机车（专家版）',
+    'RBH BR 145 Expert': 'RBH 145 型电力机车（专家版）',
     'Medway Valley: Strood - Tonbridge': '梅德韦河谷线：斯特鲁德—汤布里奇',
     'MBS BR 204': 'MBS 204 型机车',
     'RCC BR 204': 'RCC 204 型机车',
@@ -738,6 +842,15 @@ def compute_work_plan(
             resolved_layers[sid] = 'manual_override'
             layer_counts['manual_override'] += 1
             continue
+        if src in BUILTIN_TERM_OVERRIDES and is_valid_translation(src, BUILTIN_TERM_OVERRIDES[src]):
+            if sid in active_ai and not _tm_accepts(src, active_ai[sid], 'general'):
+                _record_rejected('ai', sid, src, active_ai[sid], 'general')
+            elif reuse_drive_tm and not forced and sid in hist_ai and not _tm_accepts(src, hist_ai[sid], 'general'):
+                _record_rejected('ai', sid, src, hist_ai[sid], 'general')
+            resolved_strings[sid] = BUILTIN_TERM_OVERRIDES[src]
+            resolved_layers[sid] = 'curated_override'
+            layer_counts['curated_override'] += 1
+            continue
         if sid in active_ai:
             if _tm_accepts(src, active_ai[sid], 'general'):
                 resolved_strings[sid] = active_ai[sid]
@@ -796,6 +909,13 @@ def compute_work_plan(
         forced = station_forced[ep_id]
         if ep in manual_map and is_valid_translation(ep, manual_map[ep]):
             station_resolved[ep_id] = manual_map[ep]
+            continue
+        if ep in BUILTIN_TERM_OVERRIDES and is_valid_translation(ep, BUILTIN_TERM_OVERRIDES[ep]):
+            if ep_id in active_sta and not _tm_accepts(ep, active_sta[ep_id], 'station'):
+                _record_rejected('station', ep_id, ep, active_sta[ep_id], 'station')
+            elif reuse_drive_tm and not forced and ep_id in hist_sta and not _tm_accepts(ep, hist_sta[ep_id], 'station'):
+                _record_rejected('station', ep_id, ep, hist_sta[ep_id], 'station')
+            station_resolved[ep_id] = BUILTIN_TERM_OVERRIDES[ep]
             continue
         if ep_id in active_sta:
             if _tm_accepts(ep, active_sta[ep_id], 'station'):
@@ -1481,9 +1601,9 @@ def run_audit_and_repair(
 
 SYSTEM_CRITIC = (
     '你是《模拟火车世界 7》资深铁路本地化审校员。请逐条对照原文 src（参考德文 ref）与当前简体中文译文 cur：\n'
-    '检查是否存在：1) 漏译整句或重要定语/数字；2) 语境级误译（如 HEADLIGHTS 错译为标志灯而非前照灯、车载屏幕 Switches 页面错译为道岔而非开关、MU 错译为动车组而非重联、左右方位翻反）；'
-    '欧洲铁路机车/动车组请统一将 ÖBB 译为“奥铁”、DB 译为“德铁”、BR xxx 译为“xxx 型机车”（保留已指定英文代号如 Class 70 FL）；\n'
-    '3) 中文句中夹杂未翻译英文单词、人名地名与 hint 提示不统一、或明显生硬机翻。\n'
+    '检查是否存在：1) 漏译整句或重要定语/数字；2) 语境级误译（如 HEADLIGHTS 错译为标志灯而非前照灯、车载屏幕 Switches 页面错译为道岔而非开关、MU 错译为动车组而非重联、Cross City 错译为交叉城市、左右方位翻反）；'
+    '机车/动车组牌卡须符合官方顺序“运营商中文 + 涂装中文 + 型号 + 型[机车/动车组]”（如“货运班列（Freightliner）70 型机车”“大西铁路 165 型动车组”“捷克铁路绿色涂装 750 型机车”“奥铁 5022 型（Cityjet）”“MBS 204 型机车”）；\n'
+    '3) 中文句中裸留 WCML 或未翻译外文/捷克文/德文词（仅允许在中文后用括号附注原文如“斯特鲁德（Strood）”）、人名地名与 hint 提示不统一、或明显生硬机翻。\n'
     '若 cur 已经准确、完整、自然：设 ok=true，zh 原样返回 cur，note 留空。\n'
     '仅当 cur 确实存在上述错误或明显可改善缺陷时：设 ok=false，在 zh 输出修正后的完整简体中文（严禁使用英文半角双引号 "，改用“”或《》，所有 ⟦T数字⟧ 原样按顺序保留），并在 note 用一句简短中文说明修改原因。'
 )
@@ -1615,7 +1735,11 @@ def select_ai_review_candidates(
     """Select candidate sids for pass-2 AI Critic Review and gather per-sid QA/station-drift hints."""
     canonical_stations = {}
     for en, zh in BUILTIN_TERM_OVERRIDES.items():
-        if en in ('Strood', 'Marlow', 'Stockport', 'Henley-on-Thames', 'Carlisle N.Y.', 'Carlisle New Yard', 'Grain Oil Terminal', 'West Coast Main Line'):
+        if en in (
+            'Strood', 'Marlow', 'Stockport', 'Henley-on-Thames', 'Carlisle N.Y.',
+            'Carlisle New Yard', 'Grain Oil Terminal', 'West Coast Main Line',
+            'WCML', 'Cross City', 'Stará Paka', 'Liberec', 'Malá Skála', 'Železný Brod', 'Košťálov',
+        ):
             canonical_stations[en] = zh
     for ep_id, ep in plan['station_texts'].items():
         if ep_id in plan['station_resolved']:
@@ -1629,7 +1753,7 @@ def select_ai_review_candidates(
     for sid in plan['selected_sids']:
         if sid not in plan['resolved']:
             continue
-        if plan['resolved_layers'].get(sid) == 'manual_override':
+        if plan['resolved_layers'].get(sid) in ('manual_override', 'curated_override'):
             continue
         src = strings[sid]['s']
         cur = plan['resolved'][sid]
@@ -2240,7 +2364,7 @@ def pack_outputs(
             return literal
         src = strings[sid]['s']
         layer = resolved_layers.get(sid, '')
-        if layer in ('manual_override', 'resume_current_run', 'drive_tm', 'service_assembled', 'template_expanded', 'imported_pak_mem'):
+        if layer in ('manual_override', 'curated_override', 'resume_current_run', 'drive_tm', 'service_assembled', 'template_expanded', 'imported_pak_mem'):
             zh = resolved[sid]
             record_qa(pak_name, slot, key, src, zh)
             return zh
@@ -2267,6 +2391,8 @@ def pack_outputs(
         }
         if ep in manual_map and is_valid_translation(ep, manual_map[ep]):
             return manual_map[ep]
+        if ep in BUILTIN_TERM_OVERRIDES and is_valid_translation(ep, BUILTIN_TERM_OVERRIDES[ep]):
+            return BUILTIN_TERM_OVERRIDES[ep]
         if ep_id in active_sta and ok_sta(ep, active_sta[ep_id]):
             return active_sta[ep_id]
         if reuse_drive_tm and not forced and ep_id in hist_sta and ok_sta(ep, hist_sta[ep_id]):
@@ -2294,6 +2420,8 @@ def pack_outputs(
         new_zh = old_zh
         if source and source in manual_map and is_valid_translation(source, manual_map[source]):
             new_zh = manual_map[source]
+        elif source and source in BUILTIN_TERM_OVERRIDES and is_valid_translation(source, BUILTIN_TERM_OVERRIDES[source]):
+            new_zh = BUILTIN_TERM_OVERRIDES[source]
         elif sid and sid in active_ai and (not source or ok_ai(source, active_ai[sid])):
             new_zh = active_ai[sid]
         elif reuse_drive_tm and not forced and sid and sid in hist_ai and (not source or ok_ai(source, hist_ai[sid])):

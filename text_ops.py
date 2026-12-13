@@ -277,6 +277,15 @@ _REAL_EN_WORD_RE = re.compile(r'\b[A-Za-z][a-z]{3,}\b')
 _LOWER_EN_WORD_RE = re.compile(r'\b[a-z]{3,}\b')
 _INLINE_LOWER_EN_RE = re.compile(r'[\u4e00-\u9fff]\s*([a-z]{5,})(?=(?:\s*[\u4e00-\u9fff，。、；：！？（）])|$)')
 _INLINE_EN_ALLOWLIST = {'uasset', 'locres', 'steam', 'volts', 'hertz', 'watts'}
+_PAREN_GLOSS_RE = re.compile(r'[（(][^()（）]{1,48}[）)]')
+_DIACRITIC_WORD_RE = re.compile(
+    r'[A-Za-z]*[ÁÉÍÓÚÝáéíóúýČčĎďĚěŇňŘřŠšŤťŮůŽžÄÖÜäöüß][A-Za-zÁÉÍÓÚÝáéíóúýČčĎďĚěŇňŘřŠšŤťŮůŽžÄÖÜäöüß]*'
+)
+_DIACRITIC_ALLOWLIST = {'ÖBB', 'NBÜ', 'Köf', 'Üg'}
+_BARE_FOREIGN_PLACE_RE = re.compile(
+    r'\b(?:Stara\s+Paka|Kostalov|Liberec|Turnov|Semily|Lomnice|Jermanice|Vlecka|kolej)\b',
+    re.I,
+)
 
 _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'\b(?:Isle\s+of\s+Grain|Grain\s+Oil|Grain\b[^\n]*\bTerminal)\b', re.I), re.compile(r'谷物'), 'Grain Oil Terminal 为格雷恩油库/格雷恩石油码头，Grain 是地名非“谷物”'),
@@ -293,6 +302,9 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'\bright\s+side\b', re.I), re.compile(r'^(?!.*右).*左'), '原文为右侧（right side），译文误作“左”'),
     (re.compile(r'^Class\s+\d+', re.I), re.compile(r'^车型\s*\d+'), '英国铁路 Class XX 应译为“XX 型”，禁止译为“车型 XX”'),
     (re.compile(r'\bCabin\s+Lights\s+(?:On|Off)\b', re.I), re.compile(r'车厢灯'), 'Cabin Lights 应译为“司机室照明”以保持与 Cabin Lights 一致'),
+    (re.compile(r'\bCross[\s-]+City\b', re.I), re.compile(r'交叉城市'), 'Cross City 为“伯明翰跨城线/跨城线”，禁止直译为“交叉城市”'),
+    (re.compile(r'\bWCML\b'), re.compile(r'\bWCML\b'), 'WCML 应译为“西海岸干线”，请勿在译文中保留英文缩写 WCML'),
+    (re.compile(r'^Manchester\s+Airport\s+Commuter$', re.I), re.compile(r'通勤列车'), 'Manchester Airport Commuter 为线路名，应译为“曼彻斯特机场通勤线”，非“通勤列车”'),
 ]
 
 _REASON_HINTS = {
@@ -305,6 +317,7 @@ _REASON_HINTS = {
     'truncated_formation': '编组名称在“+”或括号处截断，丢失车厢或编组状态后缀',
     'number_dropped': '丢失了原文中的关键数字/年份/车号（如年代、编号、速度或指令数字）',
     'inline_untranslated': '中文句子中夹杂未翻译的普通英文单词',
+    'untranslated_foreign_place': '中文译文中裸留未翻译的外文地名或带变音符外文词（请完整汉化，仅允许在中文后用括号附原文如“斯特鲁德（Strood）”）',
     'sentence_dropped': '英文包含多句但中文译文明显漏翻整句',
     'untranslated_station': '站名/地名原文原样未翻译',
     'untranslated_prose': '英文句子原样未翻译',
@@ -439,9 +452,16 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
         if not src_nums.issubset(tgt_nums):
             reasons.append('number_dropped')
 
-    m_inline = _INLINE_LOWER_EN_RE.search(zs)
+    zs_no_paren = _PAREN_GLOSS_RE.sub('', zs)
+    m_inline = _INLINE_LOWER_EN_RE.search(zs_no_paren)
     if m_inline and m_inline.group(1) not in _INLINE_EN_ALLOWLIST:
         reasons.append('inline_untranslated')
+
+    if HAN.search(zs_no_paren):
+        if any(m.group(0) not in _DIACRITIC_ALLOWLIST for m in _DIACRITIC_WORD_RE.finditer(zs_no_paren)):
+            reasons.append('untranslated_foreign_place')
+        elif _BARE_FOREIGN_PLACE_RE.search(zs_no_paren):
+            reasons.append('untranslated_foreign_place')
 
     for sp, tp, _hint in _DOMAIN_BAD_RULES:
         if sp.search(ss) and tp.search(zs):

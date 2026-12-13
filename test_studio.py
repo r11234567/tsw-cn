@@ -843,6 +843,25 @@ class StudioTests(unittest.TestCase):
             {'Strood': '斯特鲁德'},
         )
         self.assertIn('sid1', drift_res)
+
+        # 8. Cross City / WCML / Czech-diacritic bare places caught; parenthetical glosses preserved
+        self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons('170/5 Class WMT Cross City', '170/5 型（WMT）交叉城市'))
+        self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons('WCML: Crewe to Milton Keynes', 'WCML：克鲁至米尔顿凯恩斯'))
+        self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons('Manchester Airport Commuter', '曼彻斯特机场通勤列车'))
+        self.assertIn('untranslated_foreign_place', text_ops.hard_rejection_reasons('Liberec - Stará Paka', '利贝雷茨 - Stará Paka'))
+        self.assertIn('untranslated_foreign_place', text_ops.hard_rejection_reasons('Stará Paka 2 - Kostalov 2', 'Stará Paka 站 2 道 - Kostalov 站 2 道'))
+        self.assertIn('untranslated_foreign_place', text_ops.hard_rejection_reasons('Drive through Malá Skála.', '驶过 Malá Skála 站。'))
+        self.assertEqual(
+            text_ops.hard_rejection_reasons(
+                'Drive this Southeastern passenger service between Strood and Paddock Wood.',
+                '驾驶这趟东南铁路（Southeastern）客运列车，往返于斯特鲁德（Strood）与帕多克伍德（Paddock Wood）之间。',
+            ),
+            [],
+        )
+        self.assertEqual(
+            text_ops.hard_rejection_reasons('Drive to Stará Paka.', '驾驶前往斯塔拉帕卡（Stará Paka）。'),
+            [],
+        )
         self.assertIn('斯特鲁德', drift_res['sid1'][0])
 
     def test_audit_and_repair_end_to_end(self):
@@ -1025,12 +1044,44 @@ class StudioTests(unittest.TestCase):
             self.assertNotIn('Switches', term_keys)
             self.assertNotIn('Switch', term_keys)
             self.assertIn('Door', term_keys)
-            # 5) Builtin curated vehicle & route-title terms resolve exactly
+            # 5) Builtin curated vehicle & route-title terms resolve cleanly and beat stale Drive TM
             exact_map, _ = ns['resolve_glossary_and_terms']({}, {})
             self.assertEqual(exact_map['Manchester Airport Commuter'], '曼彻斯特机场通勤线')
-            self.assertEqual(exact_map['Class 70 FL'], 'Class 70 FL')
-            self.assertEqual(exact_map['Class 90 DB Blue'], '德铁 90 型机车（蓝色）')
-            self.assertEqual(exact_map['Class 90 DB Blue Light Engine'], '德铁 90 型机车（蓝色·单机）')
+            self.assertEqual(exact_map['Class 70 FL'], '货运班列（Freightliner）70 型机车')
+            self.assertEqual(exact_map['Class 90 DB Blue'], '德铁蓝色涂装 90 型电力机车')
+            self.assertEqual(exact_map['Class 90 DB Blue Light Engine'], '德铁蓝色涂装 90 型电力机车（单机）')
+            self.assertEqual(exact_map['Class 165 GWR'], '大西铁路 165 型动车组')
+            self.assertEqual(exact_map['Cross City'], '伯明翰跨城线')
+            self.assertEqual(exact_map['WCML: Crewe to Milton Keynes'], '西海岸干线：克鲁至米尔顿凯恩斯')
+            self.assertEqual(exact_map['CD 750 Green'], '捷克铁路绿色涂装 750 型机车')
+
+            s_c70 = 'Class 70 FL'
+            s_c165 = 'Class 165 GWR'
+            s_manual_ovr = 'Class 170/5 WMT'
+            strings_ovr = {
+                text_ops.text_sha16(s_c70): {'s': s_c70, 'de': '', 'scopes': ['dlc'], 'paks': ['DLC1']},
+                text_ops.text_sha16(s_c165): {'s': s_c165, 'de': '', 'scopes': ['dlc'], 'paks': ['DLC1']},
+                text_ops.text_sha16(s_manual_ovr): {'s': s_manual_ovr, 'de': '', 'scopes': ['dlc'], 'paks': ['DLC1']},
+            }
+            dlc_ovr = {
+                'TS2Prototype/Plugins/DLC/DLC1/Content/Localization/DLC1/zh/DLC1.locres': {
+                    'pak': 'DLC1',
+                    'entries': [[f'NS/O{i}', locres.native_hash(rec['s']), None, sid] for i, (sid, rec) in enumerate(strings_ovr.items())],
+                }
+            }
+            ns['append_jsonl_tm'](ns['AI_TM_PATH'], [
+                {'k': text_ops.text_sha16(s_c70), 's': s_c70, 'zh': '70 型 FL', 'run': 'old-run', 'sess': 'old-sess'},
+                {'k': text_ops.text_sha16(s_c165), 's': s_c165, 'zh': '165 型 GWR', 'run': 'old-run', 'sess': 'old-sess'},
+                {'k': text_ops.text_sha16(s_manual_ovr), 's': s_manual_ovr, 'zh': '170/5 型 WMT 交叉城市', 'run': 'old-run', 'sess': 'old-sess'},
+            ])
+            ns['MANUAL_CSV'].write_text(f'source,zh\n{s_manual_ovr},手动覆盖_西米德兰170/5\n', encoding='utf-8-sig')
+            plan_ovr = ns['compute_work_plan'](
+                strings_ovr, dlc_ovr, mod_tables, {}, {},
+                reuse_drive_tm=True, auto_heal_drive_tm=True,
+            )
+            self.assertEqual(plan_ovr['resolved'][text_ops.text_sha16(s_c70)], '货运班列（Freightliner）70 型机车')
+            self.assertEqual(plan_ovr['resolved'][text_ops.text_sha16(s_c165)], '大西铁路 165 型动车组')
+            self.assertEqual(plan_ovr['resolved'][text_ops.text_sha16(s_manual_ovr)], '手动覆盖_西米德兰170/5')
 
     def test_ai_review_opt_in_critic_safety_and_checkpoint(self):
         from zipfile import ZipFile
