@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 cache/
 output/
+zhcn/
 tools/repak.exe
 *.pak
 *.zip

@@ -47,7 +47,7 @@ def build():
     - `outputs/`：直接输出带 UE `_P` 高优先级的 `TSW7-ZH-DLC_P.pak` 和 `TSW7-ZH-Mods_P.pak`。
 
     ### 常用场景参数速查（第 1 节）
-    1. **日常增量 / 续跑 / 导入精简补充包（当前默认设置）**：`REUSE_DRIVE_TM = True`、`REUSE_OFFICIAL_TM = True`、`USE_GLOSSARY_EXACT = True`、`RESUME_CURRENT_RUN = True`、`PARALLEL_SLOTS = 4`（L4 高吞吐 4 路并发）。
+    1. **先核对后修补 / 日常增量 / 导入精简补充包（当前默认设置）**：`REUSE_DRIVE_TM = True`、`AUTO_HEAL_DRIVE_TM = True`（自动核对并检出截断/丢数字/夹杂英文/专名误译条目，定向返修后自动清理 Drive 坏缓存）、`PARALLEL_SLOTS = 4`。
     2. **从零全新强制重译**：将 `REUSE_DRIVE_TM = False`，并改一个新的 `RUN_TAG`（例如 `'fresh-20261213'`）；断线重连后保持同一 `RUN_TAG` 不变即可无缝续跑。
     3. **只更新了几个 Mod**：在本机运行 `python extract_pack.py --only-mods <Mod名>` 或 `--changed-mods`，上传生成的 Delta ZIP 并保持 `MERGE_PREVIOUS_MODS = True`，即可只翻新 Mod、自动同步清理已卸载 Mod 与纠偏，并合并输出完整 `TSW7-ZH-Mods_P.pak`。
     4. **指定 DLC 强制重译 / 删除排除 / 库清理**：设置 `FORCE_RETRANSLATE_PAKS = ['Neckartalbahn']`、`EXCLUDE_DLC_PAKS = [...]`、`PRUNE_LIBRARY_TO_CURRENT = True`（清理前自动备份 `.jsonl.bak`）。
@@ -58,8 +58,8 @@ def build():
         ('1. 配置范围、复用/重译策略与并发参数', rt['config']),
         ('2. 挂载 Drive、读取输入 ZIP 并加载动态译文引擎', rt['load'] + '\n\n' + locres_core + '\n\n' + text_ops_core + '\n\n' + rt['engine']),
         ('3. 检测 GPU 并启动 Qwen4-35B-A3B 服务（L4 优先并发）', rt['backend']),
-        ('4. 计算待译队列（站名/模板/独立句拆解）并试译预览', rt['preview']),
-        ('5. 三阶段并发正式翻译并实时写入 Drive 库', rt['translate']),
+        ('4. 计算待译队列（自动核对缓存坏条/拆解）并试译预览', rt['preview']),
+        ('5. 先核对后修补：三阶段并发翻译、清理坏缓存并前后对比', rt['translate']),
         ('6. 校验、合并并导出 TSW7-ZH-DLC_P.pak 与 TSW7-ZH-Mods_P.pak', rt['pack_lib'] + '\n\n' + rt['pack_run']),
     ]
 

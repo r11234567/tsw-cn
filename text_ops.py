@@ -251,23 +251,159 @@ def restore_template(source: str, literals: list[str], target_pattern: str):
     if len(found) != len(expected) or sorted(found) != expected:
         return None
     restored = MARKER.sub(lambda m: literals[int(m.group()[2:-1])], cleaned)
-    if not is_valid_translation(source, restored):
-        return None
     if sorted(NUMBER.findall(source)) != sorted(NUMBER.findall(restored)):
+        return None
+    if not is_acceptable_translation(source, restored):
         return None
     return restored
 
 
 _REPEAT_CHAR_RE = re.compile(r'(.)\1{7,}')
-_ARTIFACT_RE = re.compile(r'⟦T|```|\{"zh"|对不起|作为\s*AI|无法翻译|翻译如下|译文：', re.I)
+_ARTIFACT_RE = re.compile(r'[⟦⟧]|```|\{"zh"|对不起|作为\s*AI|无法翻译|翻译如下|译文：', re.I)
+
+_DANGLING_STRONG_RE = re.compile(
+    r'(?:设置为|设为|显示为|转至|拨至|调至|移至|切至|切换至|切换为|切换到|'
+    r'不得处于|处于|可以在|不会设置|完成了|进入|按下|点击|名为|称为|叫做|穿越|替换|位于|属于|作为|来自|是从)$'
+)
+_DANGLING_WEAK_RE = re.compile(r'(?:[，、；]|的|为|从|把|将|在|至|到|于|输入|是|动力车|接触器)$')
+_ABBREV_END_RE = re.compile(
+    r'(?:[A-Z]\.|Hbf\.|Bf\.|Jn\.|St\.|No\.|Dr\.|Mr\.|Mrs\.|Stn\.|Rd\.|Ave\.|Inc\.|Ltd\.|Co\.|Ft\.|Mt\.|Dep\.|Arr\.|Plt\.|hl\.\s*n\.)$'
+)
+_DECADE_OR_CURRENCY_RE = re.compile(r'\b(?:1[789]\d0s|20[012]0s)\b|[£$€]\s*\d+(?:\.\d+)?\s*[mMbBkK]\b')
+_MULTI_NUM_RE = re.compile(r'(?<![A-Za-z0-9])\d{2,}(?![A-Za-z0-9])')
+_REAL_EN_WORD_RE = re.compile(r'\b[A-Za-z][a-z]{3,}\b')
+_LOWER_EN_WORD_RE = re.compile(r'\b[a-z]{3,}\b')
+_INLINE_LOWER_EN_RE = re.compile(r'[\u4e00-\u9fff]\s*([a-z]{5,})(?=(?:\s*[\u4e00-\u9fff，。、；：！？（）])|$)')
+_INLINE_EN_ALLOWLIST = {'uasset', 'locres', 'steam', 'volts', 'hertz', 'watts'}
+
+_DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
+    (re.compile(r'\bGrain\b', re.I), re.compile(r'谷物'), 'Grain Oil Terminal 为格雷恩油库/格雷恩石油码头，Grain 是地名非“谷物”'),
+    (re.compile(r'\bCarlisle\s+N\.Y\.', re.I), re.compile(r'纽约'), 'Carlisle N.Y. 为“卡莱尔新编组场（New Yard）”，非“纽约”'),
+    (re.compile(r'\bDrs\b', re.I), re.compile(r'司机室'), 'DRS 为 Direct Rail Services 货运公司缩写，非“司机室”'),
+    (re.compile(r'\bF\.L\.T\.', re.I), re.compile(r'滚装码头'), 'F.L.T. 为 Freightliner Terminal（货运集装箱站），非“滚装码头”'),
+    (re.compile(r'\bP\.S\.', re.I), re.compile(r'乘降所'), 'P.S. 为发电厂（Power Station），非“乘降所”'),
+    (re.compile(r'\bC\.S\.', re.I), re.compile(r'信号所'), 'C.S. 为客车存车线（Carriage Sidings），非“信号所”'),
+    (re.compile(r'\bCar\.?\s*M\.D\.', re.I), re.compile(r'维护组'), 'Car. M.D. 为客车检修段（Carriage Maintenance Depot），非“维护组”'),
+    (re.compile(r'\bMU\s+(?:Engine|Train|Control|Shutdown|Cable|Jumper)', re.I), re.compile(r'动车组'), '机车语境下 MU 为“重联（Multiple Unit）”，非“动车组”'),
+    (re.compile(r'\bElectro-Motive\b', re.I), re.compile(r'通用电气'), 'Electro-Motive (EMD) 为易安迪公司，非“通用电气（GE）”'),
+    (re.compile(r'Česká\s+Třebová', re.I), re.compile(r'捷克布杰约维采'), 'Česká Třebová 为“捷克特热博瓦”，非“捷克布杰约维采”'),
+    (re.compile(r'\bleft\s+side\b', re.I), re.compile(r'^(?!.*左).*右'), '原文为左侧（left side），译文误作“右”'),
+    (re.compile(r'\bright\s+side\b', re.I), re.compile(r'^(?!.*右).*左'), '原文为右侧（right side），译文误作“左”'),
+    (re.compile(r'^Class\s+\d+', re.I), re.compile(r'^车型\s*\d+'), '英国铁路 Class XX 应译为“XX 型”，禁止译为“车型 XX”'),
+    (re.compile(r'\bCabin\s+Lights\s+(?:On|Off)\b', re.I), re.compile(r'车厢灯'), 'Cabin Lights 应译为“司机室照明”以保持与 Cabin Lights 一致'),
+]
+
+_REASON_HINTS = {
+    'invalid_basic': '译文为空、含 TBT 或占位符/格式标记不匹配',
+    'model_artifact': '包含残余占位符/模型废话/代码块标记（如 ⟦ ⟧）',
+    'truncated_ellipsis': '译文未完整翻译并以多余省略号“……”截断结尾',
+    'truncated_dangling': '译文在关键动词或助词处半截截断（疑似误输出英文双引号导致 JSON 提前闭合）',
+    'truncated_no_term': '完整英文长句在译文中被腰斩且缺少结尾标点与后半句内容',
+    'truncated_short': '长英文段落译文异常过短、严重漏译',
+    'truncated_formation': '编组名称在“+”或括号处截断，丢失车厢或编组状态后缀',
+    'number_dropped': '丢失了原文中的关键数字/年份/车号（如年代、编号、速度或指令数字）',
+    'inline_untranslated': '中文句子中夹杂未翻译的普通英文单词',
+    'untranslated_station': '站名/地名原文原样未翻译',
+    'untranslated_prose': '英文句子原样未翻译',
+}
 
 
 def has_model_artifact(target: str) -> bool:
     return bool(isinstance(target, str) and _ARTIFACT_RE.search(target))
 
 
+def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -> list[str]:
+    """Return high-confidence quality defect tags that justify rejecting and re-translating a candidate."""
+    if not is_valid_translation(source, target):
+        return ['invalid_basic']
+
+    reasons: list[str] = []
+    ss = source.strip()
+    zs = target.strip()
+
+    if has_model_artifact(zs):
+        reasons.append('model_artifact')
+
+    bare = TOKEN.sub('', ss).strip()
+    if zs == ss and is_translatable(ss):
+        if mode == 'station':
+            if _REAL_EN_WORD_RE.search(bare):
+                reasons.append('untranslated_station')
+        elif len(_LOWER_EN_WORD_RE.findall(bare)) >= 3:
+            reasons.append('untranslated_prose')
+
+    if (zs.endswith('……') or zs.endswith('...')) and not (
+        ss.endswith('...') or ss.endswith('…') or ss.endswith('. . .')
+    ):
+        reasons.append('truncated_ellipsis')
+
+    words = re.findall(r'[A-Za-z]+', ss)
+    ratio = len(zs) / max(len(ss), 1)
+    if len(words) >= 3:
+        if _DANGLING_STRONG_RE.search(zs) and ratio < 0.45:
+            reasons.append('truncated_dangling')
+        elif zs.endswith(('：', ':')) and not ss.endswith(':'):
+            reasons.append('truncated_dangling')
+        elif _DANGLING_WEAK_RE.search(zs) and (ratio < 0.25 or (len(words) >= 6 and ss[-1] in '.!?')):
+            reasons.append('truncated_dangling')
+
+    if (
+        len(words) >= 6
+        and ss[-1] in '.!?'
+        and not _ABBREV_END_RE.search(ss)
+        and zs[-1] not in '。！？.!?…”’」』）)】]》"\'0123456789'
+        and ratio < 0.25
+    ):
+        reasons.append('truncated_no_term')
+
+    if len(ss) >= 50 and ratio < 0.13:
+        reasons.append('truncated_short')
+
+    if (' + ' in ss and len(ss) >= 25 and ratio < 0.25) or (zs.startswith('+') and not ss.startswith('+')):
+        reasons.append('truncated_formation')
+
+    src_cleaned = _DECADE_OR_CURRENCY_RE.sub('', TOKEN.sub('', ss))
+    src_nums = {int(n) for n in _MULTI_NUM_RE.findall(src_cleaned)}
+    if src_nums:
+        tgt_nums = {int(n) for n in re.findall(r'\d+', TOKEN.sub('', zs))}
+        if not src_nums.issubset(tgt_nums):
+            reasons.append('number_dropped')
+
+    m_inline = _INLINE_LOWER_EN_RE.search(zs)
+    if m_inline and m_inline.group(1) not in _INLINE_EN_ALLOWLIST:
+        reasons.append('inline_untranslated')
+
+    for sp, tp, _hint in _DOMAIN_BAD_RULES:
+        if sp.search(ss) and tp.search(zs):
+            reasons.append('domain_mistranslation')
+            break
+
+    return reasons
+
+
+def is_acceptable_translation(source: str, target: str, *, mode: str = 'general') -> bool:
+    """Return True when translation passes all structural and semantic integrity gates."""
+    return not hard_rejection_reasons(source, target, mode=mode)
+
+
+def describe_defects(source: str, target: str, reasons: list[str] | None = None) -> str:
+    """Produce a concise Chinese explanation of detected defects to guide LLM repair."""
+    tags = reasons if reasons is not None else hard_rejection_reasons(source, target)
+    parts: list[str] = []
+    for tag in tags:
+        if tag == 'domain_mistranslation':
+            for sp, tp, hint in _DOMAIN_BAD_RULES:
+                if sp.search(source) and tp.search(target):
+                    parts.append(hint)
+        elif tag in _REASON_HINTS:
+            parts.append(_REASON_HINTS[tag])
+        else:
+            parts.append(tag)
+    return '；'.join(dict.fromkeys(parts))
+
+
 def audit_translation(source: str, target: str) -> list[str]:
-    """Run grammar/placeholder/number/artifact/length QA checks on a translated pair."""
+    """Run grammar/placeholder/number/artifact/truncation/domain QA checks on a translated pair."""
     issues: list[str] = []
     if not isinstance(target, str) or not target.strip() or target.strip() == 'TBT':
         return ['untranslated']
@@ -289,4 +425,7 @@ def audit_translation(source: str, target: str) -> list[str]:
         non_space = [c for c in bare_t if not c.isspace()]
         if non_space and sum(c.isascii() and c.isalpha() for c in non_space) / len(non_space) > 0.65:
             issues.append('high_latin_ratio')
+    for tag in hard_rejection_reasons(source, target):
+        if tag not in issues and tag != 'invalid_basic':
+            issues.append(tag)
     return issues

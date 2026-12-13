@@ -4,6 +4,7 @@ INPUT_ZIP = 'AUTO_LATEST'  # 'AUTO_LATEST' 或文件名（例如 'TSW7-Full-Inpu
 
 # --- 历史译文复用与重译控制 ---
 REUSE_DRIVE_TM = True  # True: 自动复用 Drive 历史译文（含续跑本轮补充/精简包）；全新从零重译改 False
+AUTO_HEAL_DRIVE_TM = True  # True: 自动核对 Drive 缓存，剔除并重译截断/漏数字/专名误译等坏条目
 REUSE_OFFICIAL_TM = True  # True: 仅复用游戏官方自带简中站名/精确文本（不复用旧第三方包）
 USE_GLOSSARY_EXACT = True  # True: 与官方记忆无冲突的术语表整句命中直接复用
 USE_IMPORTED_PAKS = False  # True: 自动读取 Drive imports/ 里上传的任意 .pak 并按原文哈希校验拼装
@@ -142,19 +143,52 @@ SYSTEM_GENERAL = (
     '为《模拟火车世界 7》从原文翻译成简体中文。输入可能是英文、德文或其他语言。'
     '自然、准确、简洁，使用铁路专业用语；车次、时间、车型、数字、单位保持正确。'
     '真正约定俗成的缩写与型号（如 PZB、LZB、AWS、TPWS、GSM-R、ICE、TGV）允许保留。'
+    '英国机车/动车组型号如 Class 70、Class 805 译为“70 型”“805 型”（禁止译为“车型 70”）；'
+    '禁止在中文句中夹杂未翻译的普通英文单词（如 coast、junction、depot、scenic、shuttle、plant、backdrop 等）；完整保留所有数字与编组后缀。'
+    '严禁在译文中使用英文半角双引号 "（请改用中文弯引号 “” 或书名号 《》，以免提前闭合 JSON 字符串导致译文截断）。'
     '站名与地名翻译要一致。所有 ⟦T数字⟧ 占位符必须按原顺序逐字保留在相应位置。'
     '只输出 JSON，按 id 返回译文。'
 )
 SYSTEM_STATION = (
     '你是《模拟火车世界 7》铁路站名与地名翻译专家。请将输入的英国、欧洲或北美铁路车站、车辆段、调车场或地名翻译为规范、简洁的简体中文。'
     '仅输出站名/地名本身（如“London Euston”->“伦敦尤斯顿”，“Crewe Basford Hall”->“克鲁巴斯福德霍尔”），不要添加“站”字以外的多余解释；'
-    '若原文自带“Depot/Yard/Sidings/Junction/Hbf/Bf”，按铁路习惯译为“车辆段/调车场/存车线/枢纽/总站/站”。'
-    '所有 ⟦T数字⟧ 占位符必须原样按顺序保留。只输出 JSON，按 id 返回译文。'
+    '若原文自带“Depot/Yard/Sidings/Junction/Hbf/Bf”，按铁路习惯译为“车辆段/调车场/存车线/枢纽/总站/站”；'
+    '英国铁路缩写 C.S.=客车存车线、F.L.T.=货运集装箱站、P.S.=发电厂、Car. M.D.=客车检修段、T.M.D.=机务检修段、DRS/GBRf=货运公司简称（禁止译成司机室/滚装码头/乘降所/纽约）。'
+    '严禁输出英文半角双引号 "（改用中文弯引号 “”）。所有 ⟦T数字⟧ 占位符必须原样按顺序保留。只输出 JSON，按 id 返回译文。'
 )
 SYSTEM_TEMPLATE = (
     SYSTEM_GENERAL + '本批使用数字模板，⟦T数字⟧ 代表可变车次号、时间、数字或格式标记。'
     '每个 ⟦T数字⟧ 必须恰好出现一次（可按中文习惯调整语序）；原文型号中的数字（如 S3、Mk2D）请原样保留，禁止凭空增删其他数字。'
 )
+SYSTEM_REPAIR = (
+    SYSTEM_GENERAL
+    + '本批为缺陷返修条目，输入中的 prev_bad 为上次不合格译文，defect 指出了具体错误原因。'
+    '请彻底修复 defect 指出的问题，输出完整、准确的全新简体中文译文，绝不能半途截断、遗漏数字或夹杂英文单词，且严禁输出英文半角双引号 "。'
+)
+
+BUILTIN_TERM_OVERRIDES = {
+    'Grain Oil Terminal': '格雷恩油库',
+    'Carlisle N.Y.': '卡莱尔新编组场',
+    'Carlisle New Yard': '卡莱尔新编组场',
+    'Drs': 'DRS',
+    'Gbrf': 'GBRf',
+    'F.L.T.': '货运集装箱站',
+    'C.S.': '客车存车线',
+    'Car. M.D.': '客车检修段',
+    'Car M.D.': '客车检修段',
+    'T.M.D.': '机务检修段',
+    'TMD': '机务检修段',
+    'Electro-Motive': '易安迪（EMD）',
+    'Česká Třebová': '捷克特热博瓦',
+    'Cabin Lights': '司机室照明',
+    'Cabin Lights On': '司机室照明开启',
+    'Cabin Lights Off': '司机室照明关闭',
+    'MU Engine Emergency Shutdown': '重联机车引擎紧急停机',
+    'MU Train Control': '重联列车控制',
+    'West Coast Main Line': '西海岸干线',
+    'Henley-on-Thames': '泰晤士河畔亨利',
+    'Stockport': '斯托克波特',
+}
 
 _TM_LOCK = threading.Lock()
 _THREAD_LOCAL = threading.local()
@@ -195,6 +229,88 @@ def prune_library_to_current(strings: dict, tm_path: Path | None = None) -> int:
         tmp.write_text(('\n'.join(kept_lines) + '\n') if kept_lines else '', encoding='utf-8')
         tmp.replace(target)
     return removed
+
+
+def _rewrite_clean_jsonl(path: Path, keep_fn) -> int:
+    if not path.is_file():
+        return 0
+    latest: dict[str, dict] = {}
+    order: list[str] = []
+    total_valid_lines = 0
+    for line in path.read_text(encoding='utf-8').splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            rec = json.loads(s)
+        except Exception:
+            continue
+        k = rec.get('k')
+        if not isinstance(k, str) or not k:
+            continue
+        total_valid_lines += 1
+        if k not in latest:
+            order.append(k)
+        latest[k] = rec
+
+    kept_lines = []
+    for k in order:
+        rec = latest[k]
+        if keep_fn(rec):
+            kept_lines.append(json.dumps(rec, ensure_ascii=False))
+    removed = max(0, total_valid_lines - len(kept_lines))
+    if removed:
+        bak = path.with_suffix('.jsonl.bak')
+        shutil.copyfile(path, bak)
+        tmp = path.with_suffix('.jsonl.tmp')
+        tmp.write_text(('\n'.join(kept_lines) + '\n') if kept_lines else '', encoding='utf-8')
+        tmp.replace(path)
+    return removed
+
+
+def compact_and_purge_tm(
+    strings: dict,
+    *,
+    valid_station_keys: set[str] | None = None,
+    prune_stale: bool = False,
+    ai_path: Path | None = None,
+    station_path: Path | None = None,
+    template_path: Path | None = None,
+) -> dict[str, int]:
+    """Deduplicate TM files by latest key and purge entries failing quality gates (and optionally stale keys)."""
+    ai_p = ai_path or AI_TM_PATH
+    sta_p = station_path or STATION_TM_PATH
+    tpl_p = template_path or TEMPLATE_TM_PATH
+
+    def _keep_ai(rec: dict) -> bool:
+        k, zh = rec.get('k', ''), rec.get('zh', '')
+        src = strings[k]['s'] if k in strings else rec.get('s', '')
+        if prune_stale and k not in strings:
+            return False
+        if not isinstance(zh, str) or not zh.strip():
+            return False
+        return is_acceptable_translation(src, zh, mode='general') if src else (not has_model_artifact(zh))
+
+    def _keep_sta(rec: dict) -> bool:
+        k, zh = rec.get('k', ''), rec.get('zh', '')
+        src = rec.get('s', '')
+        if prune_stale and valid_station_keys is not None and k not in valid_station_keys:
+            return False
+        if not isinstance(zh, str) or not zh.strip():
+            return False
+        return is_acceptable_translation(src, zh, mode='station') if src else (not has_model_artifact(zh))
+
+    def _keep_tpl(rec: dict) -> bool:
+        zh = rec.get('zh', '')
+        if not isinstance(zh, str) or not zh.strip() or zh.strip() == 'TBT':
+            return False
+        return '```' not in zh and '{"zh"' not in zh
+
+    return {
+        'ai_tm': _rewrite_clean_jsonl(ai_p, _keep_ai),
+        'station_tm': _rewrite_clean_jsonl(sta_p, _keep_sta),
+        'template_tm': _rewrite_clean_jsonl(tpl_p, _keep_tpl),
+    }
 
 
 def ensure_repak() -> Path:
@@ -360,16 +476,16 @@ def resolve_glossary_and_terms(
     reuse_official_tm: bool = True,
 ) -> tuple[dict[str, str], list[tuple[re.Pattern, str, str]]]:
     """
-    Reconcile glossary against official_mem (when reuse_official_tm=True) and user TERM_OVERRIDES.
-    Returns (exact_glossary_map, compiled_prompt_terms).
+    Reconcile glossary against official_mem (when reuse_official_tm=True), BUILTIN_TERM_OVERRIDES,
+    and user TERM_OVERRIDES. Returns (exact_glossary_map, compiled_prompt_terms).
     """
-    override_keys = {k.strip() for k in term_overrides if k.strip()}
+    override_keys = {k.strip() for k in term_overrides if k.strip()} | set(BUILTIN_TERM_OVERRIDES)
     merged = {}
     exact_map = {}
 
     for en, zh in glossary.items():
         en_s, zh_s = en.strip(), zh.strip()
-        if not en_s or not zh_s:
+        if not en_s or not zh_s or en_s == 'Class':
             continue
         off_zh = official_mem.get(text_sha16(en_s)) if (reuse_official_tm and official_mem) else None
         if off_zh and en_s not in override_keys:
@@ -378,11 +494,12 @@ def resolve_glossary_and_terms(
             merged[en_s] = zh_s
             exact_map[en_s] = zh_s
 
-    for en, zh in term_overrides.items():
-        en_s, zh_s = en.strip(), zh.strip()
-        if en_s and zh_s:
-            merged[en_s] = zh_s
-            exact_map[en_s] = zh_s
+    for source_dict in (BUILTIN_TERM_OVERRIDES, term_overrides):
+        for en, zh in source_dict.items():
+            en_s, zh_s = en.strip(), zh.strip()
+            if en_s and zh_s:
+                merged[en_s] = zh_s
+                exact_map[en_s] = zh_s
 
     compiled = [
         (re.compile(r'(?<!\w)' + re.escape(en_s) + r'(?!\w)', re.I), en_s, zh_s)
@@ -400,6 +517,7 @@ def compute_work_plan(
     *,
     scope: str = SCOPE,
     reuse_drive_tm: bool = REUSE_DRIVE_TM,
+    auto_heal_drive_tm: bool | None = None,
     reuse_official_tm: bool = REUSE_OFFICIAL_TM,
     use_glossary_exact: bool = USE_GLOSSARY_EXACT,
     use_imported_paks: bool = USE_IMPORTED_PAKS,
@@ -410,6 +528,9 @@ def compute_work_plan(
     term_overrides: dict | None = None,
     repak_bin: Path | None = None,
 ):
+    if auto_heal_drive_tm is None:
+        auto_heal_drive_tm = bool(globals().get('AUTO_HEAL_DRIVE_TM', True))
+
     scope_filter = {'all': {'dlc', 'mod'}, 'dlc': {'dlc'}, 'mods': {'mod'}}[scope]
     selected_sids = [
         sid for sid, rec in strings.items()
@@ -453,6 +574,32 @@ def compute_work_plan(
             IMPORT_DIR, repak_bin, dlc_tables, mod_tables, strings
         )
 
+    def _tm_accepts(src_text: str, zh_text: str, mode: str) -> bool:
+        if auto_heal_drive_tm:
+            return is_acceptable_translation(src_text, zh_text, mode=mode)
+        return is_valid_translation(src_text, zh_text)
+
+    rejected_cache: list[dict] = []
+    rejected_by_key: dict[tuple[str, str], dict] = {}
+    rejected_counts = Counter()
+
+    def _record_rejected(kind: str, item_key: str, src_text: str, bad_zh: str, mode: str):
+        reasons = hard_rejection_reasons(src_text, bad_zh, mode=mode)
+        if not reasons:
+            reasons = ['template_invalid']
+        for tag in reasons:
+            rejected_counts[tag] += 1
+        info = {
+            'kind': kind,
+            'key': item_key,
+            'source': src_text,
+            'prev_bad': bad_zh,
+            'reasons': reasons,
+            'defect': describe_defects(src_text, bad_zh, reasons),
+        }
+        rejected_cache.append(info)
+        rejected_by_key[(kind, item_key)] = info
+
     resolved_strings: dict[str, str] = {}
     resolved_layers: dict[str, str] = {}
     layer_counts = Counter()
@@ -464,15 +611,23 @@ def compute_work_plan(
             resolved_strings[sid] = manual_map[src]
             resolved_layers[sid] = 'manual_override'
             layer_counts['manual_override'] += 1
-        elif sid in active_ai and is_valid_translation(src, active_ai[sid]):
-            resolved_strings[sid] = active_ai[sid]
-            resolved_layers[sid] = 'resume_current_run'
-            layer_counts['resume_current_run'] += 1
-        elif reuse_drive_tm and not forced and sid in hist_ai and is_valid_translation(src, hist_ai[sid]):
-            resolved_strings[sid] = hist_ai[sid]
-            resolved_layers[sid] = 'drive_tm'
-            layer_counts['drive_tm'] += 1
-        elif use_imported_paks and not forced and sid in imported_text_mem and is_valid_translation(src, imported_text_mem[sid]):
+            continue
+        if sid in active_ai:
+            if _tm_accepts(src, active_ai[sid], 'general'):
+                resolved_strings[sid] = active_ai[sid]
+                resolved_layers[sid] = 'resume_current_run'
+                layer_counts['resume_current_run'] += 1
+                continue
+            _record_rejected('ai', sid, src, active_ai[sid], 'general')
+        elif reuse_drive_tm and not forced and sid in hist_ai:
+            if _tm_accepts(src, hist_ai[sid], 'general'):
+                resolved_strings[sid] = hist_ai[sid]
+                resolved_layers[sid] = 'drive_tm'
+                layer_counts['drive_tm'] += 1
+                continue
+            _record_rejected('ai', sid, src, hist_ai[sid], 'general')
+
+        if use_imported_paks and not forced and sid in imported_text_mem and is_valid_translation(src, imported_text_mem[sid]):
             resolved_strings[sid] = imported_text_mem[sid]
             resolved_layers[sid] = 'imported_pak_mem'
             layer_counts['imported_pak_mem'] += 1
@@ -511,11 +666,19 @@ def compute_work_plan(
         forced = station_forced[ep_id]
         if ep in manual_map and is_valid_translation(ep, manual_map[ep]):
             station_resolved[ep_id] = manual_map[ep]
-        elif ep_id in active_sta and is_valid_translation(ep, active_sta[ep_id]):
-            station_resolved[ep_id] = active_sta[ep_id]
-        elif reuse_drive_tm and not forced and ep_id in hist_sta and is_valid_translation(ep, hist_sta[ep_id]):
-            station_resolved[ep_id] = hist_sta[ep_id]
-        elif use_imported_paks and not forced and ep_id in imported_text_mem and is_valid_translation(ep, imported_text_mem[ep_id]):
+            continue
+        if ep_id in active_sta:
+            if _tm_accepts(ep, active_sta[ep_id], 'station'):
+                station_resolved[ep_id] = active_sta[ep_id]
+                continue
+            _record_rejected('station', ep_id, ep, active_sta[ep_id], 'station')
+        elif reuse_drive_tm and not forced and ep_id in hist_sta:
+            if _tm_accepts(ep, hist_sta[ep_id], 'station'):
+                station_resolved[ep_id] = hist_sta[ep_id]
+                continue
+            _record_rejected('station', ep_id, ep, hist_sta[ep_id], 'station')
+
+        if use_imported_paks and not forced and ep_id in imported_text_mem and is_valid_translation(ep, imported_text_mem[ep_id]):
             station_resolved[ep_id] = imported_text_mem[ep_id]
         elif reuse_official_tm and not forced and ep_id in official_mem and is_valid_translation(ep, official_mem[ep_id]):
             station_resolved[ep_id] = official_mem[ep_id]
@@ -530,7 +693,7 @@ def compute_work_plan(
         d_zh = station_resolved.get(text_sha16(parts['destination']))
         if o_zh and d_zh:
             res = assemble_service(strings[sid]['s'], parts, o_zh, d_zh)
-            if res:
+            if res and _tm_accepts(strings[sid]['s'], res, 'general'):
                 resolved_strings[sid] = res
                 resolved_layers[sid] = 'service_assembled'
                 assembled_count += 1
@@ -554,13 +717,18 @@ def compute_work_plan(
     tpl_queue: list[str] = []
     for tkey, members in sorted(tpl_groups_all.items()):
         forced = any(is_forced_sid(sid) for sid in members)
-        if tkey in active_tpl:
-            tpl_resolved[tkey] = active_tpl[tkey]
-            tpl_groups[tkey] = members
-        elif reuse_drive_tm and not forced and tkey in hist_tpl:
-            tpl_resolved[tkey] = hist_tpl[tkey]
-            tpl_groups[tkey] = members
-        elif len(members) >= 2:
+        rep_sid = members[0]
+        cached_pat = active_tpl.get(tkey)
+        if cached_pat is None and reuse_drive_tm and not forced:
+            cached_pat = hist_tpl.get(tkey)
+        if cached_pat is not None:
+            rep_restored = restore_template(strings[rep_sid]['s'], tpl_plans[rep_sid]['literals'], cached_pat)
+            if rep_restored is not None:
+                tpl_resolved[tkey] = cached_pat
+                tpl_groups[tkey] = members
+                continue
+            _record_rejected('tpl', tkey, strings[rep_sid]['s'], cached_pat, 'general')
+        if len(members) >= 2:
             tpl_groups[tkey] = members
             tpl_queue.append(tkey)
 
@@ -585,6 +753,9 @@ def compute_work_plan(
         'resolved': resolved_strings,
         'resolved_layers': resolved_layers,
         'layer_counts': layer_counts,
+        'rejected_cache': rejected_cache,
+        'rejected_by_key': rejected_by_key,
+        'rejected_counts': rejected_counts,
         'imported_slot_key': imported_slot_key,
         'imported_raw_slot_key': imported_raw_slot_key,
         'imported_text_mem': imported_text_mem,
@@ -635,6 +806,7 @@ def llm_translate_batch(
     model_name: str,
     req_headers: dict,
     response_format_mode: str | None = None,
+    temperature: float = 0.2,
 ) -> dict[int, str]:
     fmt_mode = response_format_mode or globals().get('RESPONSE_FORMAT_MODE', 'llama.cpp')
     response_format = (
@@ -644,7 +816,7 @@ def llm_translate_batch(
     )
     payload = {
         'model': model_name,
-        'temperature': 0.2,
+        'temperature': temperature,
         'max_tokens': 2800,
         'chat_template_kwargs': {'enable_thinking': False},
         'response_format': response_format,
@@ -705,7 +877,18 @@ def make_batches(ids: list[str], build_row_fn, max_rows: int, max_chars: int = 1
         yield batch
 
 
-def translate_with_bisect(ids: list[str], build_row_fn, validate_fn, system_prompt: str, endpoint_url: str, model_name: str, req_headers: dict, retry: bool = True) -> dict[str, str]:
+def translate_with_bisect(
+    ids: list[str],
+    build_row_fn,
+    validate_fn,
+    system_prompt: str,
+    endpoint_url: str,
+    model_name: str,
+    req_headers: dict,
+    retry: bool = True,
+    temperature: float = 0.2,
+    prompt_extra: str = '',
+) -> dict[str, str]:
     payloads = []
     tokens_list = []
     for pos, item_id in enumerate(ids):
@@ -713,9 +896,10 @@ def translate_with_bisect(ids: list[str], build_row_fn, validate_fn, system_prom
         payloads.append(row)
         tokens_list.append(tok)
 
+    effective_prompt = system_prompt + prompt_extra if prompt_extra else system_prompt
     answers = {}
     try:
-        raw = llm_translate_batch(payloads, system_prompt, endpoint_url, model_name, req_headers)
+        raw = llm_translate_batch(payloads, effective_prompt, endpoint_url, model_name, req_headers, temperature=temperature)
         for pos, zh in raw.items():
             item_id = ids[pos]
             restored = validate_fn(item_id, zh, tokens_list[pos])
@@ -730,10 +914,20 @@ def translate_with_bisect(ids: list[str], build_row_fn, validate_fn, system_prom
     missing = [item_id for item_id in ids if item_id not in answers]
     if len(missing) > 1:
         mid = len(missing) // 2
-        answers.update(translate_with_bisect(missing[:mid], build_row_fn, validate_fn, system_prompt, endpoint_url, model_name, req_headers))
-        answers.update(translate_with_bisect(missing[mid:], build_row_fn, validate_fn, system_prompt, endpoint_url, model_name, req_headers))
+        answers.update(translate_with_bisect(
+            missing[:mid], build_row_fn, validate_fn, system_prompt, endpoint_url, model_name, req_headers,
+            temperature=temperature, prompt_extra=prompt_extra,
+        ))
+        answers.update(translate_with_bisect(
+            missing[mid:], build_row_fn, validate_fn, system_prompt, endpoint_url, model_name, req_headers,
+            temperature=temperature, prompt_extra=prompt_extra,
+        ))
     elif missing and (len(ids) > 1 or retry):
-        answers.update(translate_with_bisect(missing, build_row_fn, validate_fn, system_prompt, endpoint_url, model_name, req_headers, retry=False))
+        extra = '\n【纠错提醒】上次返回未通过完整度、数字或专名校验。请从头到尾完整翻译并保留全部数字，严禁使用英文半角双引号 "。'
+        answers.update(translate_with_bisect(
+            missing, build_row_fn, validate_fn, system_prompt, endpoint_url, model_name, req_headers,
+            retry=False, temperature=0.35, prompt_extra=extra,
+        ))
     return answers
 
 
@@ -758,6 +952,398 @@ def run_parallel_batches(batches_iter, worker_fn, total_items: int, slots: int, 
     finally:
         if pbar:
             pbar.close()
+
+
+def audit_current_state(
+    strings: dict,
+    dlc_tables: dict,
+    mod_tables: dict,
+    official_mem: dict,
+    glossary: dict,
+    *,
+    scope: str = SCOPE,
+    reuse_drive_tm: bool = REUSE_DRIVE_TM,
+    reuse_official_tm: bool = REUSE_OFFICIAL_TM,
+    use_glossary_exact: bool = USE_GLOSSARY_EXACT,
+    use_imported_paks: bool = USE_IMPORTED_PAKS,
+    force_retranslate_paks: list[str] = FORCE_RETRANSLATE_PAKS,
+    resume_current_run: bool = RESUME_CURRENT_RUN,
+    run_tag: str = RUN_TAG,
+    session_id: str = SESSION_ID,
+    term_overrides: dict | None = None,
+    repak_bin: Path | None = None,
+    csv_out: Path | None = None,
+) -> dict:
+    """Audit current TM + inputs, identifying rejected hard defects, unresolved items, and soft QA warnings."""
+    plan = compute_work_plan(
+        strings, dlc_tables, mod_tables, official_mem, glossary,
+        scope=scope,
+        reuse_drive_tm=reuse_drive_tm,
+        auto_heal_drive_tm=True,
+        reuse_official_tm=reuse_official_tm,
+        use_glossary_exact=use_glossary_exact,
+        use_imported_paks=use_imported_paks,
+        force_retranslate_paks=force_retranslate_paks,
+        resume_current_run=resume_current_run,
+        run_tag=run_tag,
+        session_id=session_id,
+        term_overrides=term_overrides,
+        repak_bin=repak_bin,
+    )
+    qa_warnings = []
+    warn_counts = Counter()
+    for sid in plan['selected_sids']:
+        if sid not in plan['resolved']:
+            continue
+        src = strings[sid]['s']
+        zh = plan['resolved'][sid]
+        issues = audit_translation(src, zh)
+        if issues:
+            for tag in issues:
+                warn_counts[tag] += 1
+            if len(qa_warnings) < 5000:
+                qa_warnings.append({
+                    'kind': 'resolved_warning',
+                    'key': sid,
+                    'issues': '|'.join(issues),
+                    'source': src,
+                    'zh': zh,
+                })
+
+    unresolved_sids = [sid for sid in plan['selected_sids'] if sid not in plan['resolved_layers']]
+    if csv_out is not None:
+        rows = [
+            {
+                'kind': f"rejected_{item['kind']}",
+                'key': item['key'],
+                'issues': '|'.join(item['reasons']),
+                'source': item['source'],
+                'zh': item['prev_bad'],
+            }
+            for item in plan['rejected_cache']
+        ]
+        for sid in unresolved_sids:
+            if ('ai', sid) not in plan['rejected_by_key']:
+                rows.append({'kind': 'untranslated', 'key': sid, 'issues': 'untranslated', 'source': strings[sid]['s'], 'zh': ''})
+        rows.extend(qa_warnings)
+        buf = io.StringIO(newline='')
+        w = csv.DictWriter(buf, ['kind', 'key', 'issues', 'source', 'zh'])
+        w.writeheader()
+        w.writerows(rows)
+        csv_out.parent.mkdir(parents=True, exist_ok=True)
+        csv_out.write_bytes(buf.getvalue().encode('utf-8-sig'))
+
+    return {
+        'plan': plan,
+        'hard_defects': plan['rejected_cache'],
+        'hard_counts': dict(plan['rejected_counts']),
+        'qa_warnings': qa_warnings,
+        'warning_counts': dict(warn_counts),
+        'unresolved_count': len(unresolved_sids),
+    }
+
+
+def execute_translation_plan(
+    strings: dict,
+    dlc_tables: dict,
+    mod_tables: dict,
+    official_mem: dict,
+    glossary: dict,
+    *,
+    endpoint_url: str,
+    model_name: str,
+    req_headers: dict,
+    active_slots: int = 1,
+    scope: str = SCOPE,
+    reuse_drive_tm: bool = REUSE_DRIVE_TM,
+    auto_heal_drive_tm: bool | None = None,
+    reuse_official_tm: bool = REUSE_OFFICIAL_TM,
+    use_glossary_exact: bool = USE_GLOSSARY_EXACT,
+    use_imported_paks: bool = USE_IMPORTED_PAKS,
+    force_retranslate_paks: list[str] = FORCE_RETRANSLATE_PAKS,
+    resume_current_run: bool = RESUME_CURRENT_RUN,
+    run_tag: str = RUN_TAG,
+    session_id: str = SESSION_ID,
+    term_overrides: dict | None = None,
+    repak_bin: Path | None = None,
+    tqdm_cls=None,
+) -> dict:
+    """Run Stage 1 (stations), Stage 2 (templates), Stage 3 (individual + error-feedback repairs)."""
+    if auto_heal_drive_tm is None:
+        auto_heal_drive_tm = bool(globals().get('AUTO_HEAL_DRIVE_TM', True))
+    batch_rows = int(globals().get('BATCH_ROWS', 32))
+    station_batch_rows = int(globals().get('STATION_BATCH_ROWS', 48))
+    max_batch_chars = int(globals().get('MAX_BATCH_CHARS', 3000))
+
+    plan = compute_work_plan(
+        strings, dlc_tables, mod_tables, official_mem, glossary,
+        scope=scope,
+        reuse_drive_tm=reuse_drive_tm,
+        auto_heal_drive_tm=auto_heal_drive_tm,
+        reuse_official_tm=reuse_official_tm,
+        use_glossary_exact=use_glossary_exact,
+        use_imported_paks=use_imported_paks,
+        force_retranslate_paks=force_retranslate_paks,
+        resume_current_run=resume_current_run,
+        run_tag=run_tag,
+        session_id=session_id,
+        term_overrides=term_overrides,
+        repak_bin=repak_bin,
+    )
+    prompt_terms = plan['prompt_terms']
+    rejected_by_key = plan['rejected_by_key']
+
+    def _gate(src_text: str, zh_text: str, mode: str) -> bool:
+        return is_acceptable_translation(src_text, zh_text, mode=mode)
+
+    # Stage 1: Stations / Endpoints
+    if plan['station_queue']:
+        def _sta_row(ep_id, pos):
+            ep = plan['station_texts'][ep_id]
+            masked, saved = mask_protected(ep)
+            row = {'id': pos, 'src': masked}
+            terms = {term: zh for pat, term, zh in prompt_terms if pat.search(ep)}
+            if terms:
+                row['terms'] = terms
+            rej = rejected_by_key.get(('station', ep_id))
+            if rej:
+                row['prev_bad'] = rej['prev_bad']
+                row['defect'] = rej['defect']
+            return row, saved
+
+        def _sta_val(ep_id, zh, saved):
+            ep = plan['station_texts'][ep_id]
+            unmasked = unmask_protected(zh, saved)
+            if not unmasked:
+                return None
+            return unmasked if _gate(ep, unmasked, 'station') else None
+
+        def _sta_worker(batch, sys_prompt):
+            ans = translate_with_bisect(batch, _sta_row, _sta_val, sys_prompt, endpoint_url, model_name, req_headers)
+            now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
+            append_jsonl_tm(
+                STATION_TM_PATH,
+                [{'k': ep_id, 's': plan['station_texts'][ep_id], 'zh': zh, 'run': run_tag, 'sess': session_id, 'model': model_name, 'ts': now_iso}
+                 for ep_id, zh in ans.items()],
+            )
+            with _TM_LOCK:
+                plan['station_resolved'].update(ans)
+
+        sta_repair = [k for k in plan['station_queue'] if ('station', k) in rejected_by_key]
+        sta_fresh = [k for k in plan['station_queue'] if ('station', k) not in rejected_by_key]
+        sta_repair_prompt = SYSTEM_STATION + '\n【缺陷返修】输入含 prev_bad 与 defect（上次出错原因），请彻底修补后输出完整、规范的站名/地名，严禁使用英文半角双引号 "。'
+        for q_ids, prompt_use, label in (
+            (sta_repair, sta_repair_prompt, '1/3 返修缺陷站名'),
+            (sta_fresh, SYSTEM_STATION, '1/3 翻译站名与端点'),
+        ):
+            if q_ids:
+                run_parallel_batches(
+                    make_batches(q_ids, _sta_row, station_batch_rows, max_chars=max_batch_chars),
+                    lambda b, _p=prompt_use: _sta_worker(b, _p),
+                    len(q_ids),
+                    active_slots,
+                    label,
+                    tqdm_cls=tqdm_cls,
+                )
+
+    for sid, parts in plan['decomposed'].items():
+        if sid in plan['resolved']:
+            continue
+        o_zh = plan['station_resolved'].get(text_sha16(parts['origin']))
+        d_zh = plan['station_resolved'].get(text_sha16(parts['destination']))
+        if o_zh and d_zh:
+            res = assemble_service(strings[sid]['s'], parts, o_zh, d_zh)
+            if res and _gate(strings[sid]['s'], res, 'general'):
+                plan['resolved'][sid] = res
+
+    # Stage 2: Template Representatives
+    tpl_fallback = []
+    if plan['tpl_queue']:
+        def _tpl_row(tkey, pos):
+            rep_sid = plan['tpl_groups'][tkey][0]
+            p = plan['tpl_plans'][rep_sid]
+            row = {'id': pos, 'src': p['src']}
+            if p['ref']:
+                row['ref'] = p['ref']
+            if p['terms']:
+                row['terms'] = p['terms']
+            return row, None
+
+        def _tpl_val(tkey, zh, _unused):
+            rep_sid = plan['tpl_groups'][tkey][0]
+            restored = restore_template(strings[rep_sid]['s'], plan['tpl_plans'][rep_sid]['literals'], zh)
+            return zh.strip() if restored is not None else None
+
+        def _tpl_worker(batch):
+            ans = translate_with_bisect(batch, _tpl_row, _tpl_val, SYSTEM_TEMPLATE, endpoint_url, model_name, req_headers)
+            now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
+            append_jsonl_tm(
+                TEMPLATE_TM_PATH,
+                [{'k': tkey, 'src': plan['tpl_plans'][plan['tpl_groups'][tkey][0]]['src'], 'zh': zh_pat, 'run': run_tag, 'sess': session_id, 'model': model_name, 'ts': now_iso}
+                 for tkey, zh_pat in ans.items()],
+            )
+            with _TM_LOCK:
+                for tkey, zh_pat in ans.items():
+                    for sid in plan['tpl_groups'][tkey]:
+                        restored = restore_template(strings[sid]['s'], plan['tpl_plans'][sid]['literals'], zh_pat)
+                        if restored:
+                            plan['resolved'][sid] = restored
+
+        run_parallel_batches(
+            make_batches(plan['tpl_queue'], _tpl_row, batch_rows, max_chars=max_batch_chars),
+            _tpl_worker,
+            len(plan['tpl_queue']),
+            active_slots,
+            '2/3 翻译数字模板',
+            tqdm_cls=tqdm_cls,
+        )
+        for tkey in plan['tpl_queue']:
+            for sid in plan['tpl_groups'][tkey]:
+                if sid not in plan['resolved']:
+                    tpl_fallback.append(sid)
+
+    # Stage 3: Individual Strings + Fallbacks + AI Repairs
+    stage3_queue = [sid for sid in (plan['individual_queue'] + tpl_fallback) if sid not in plan['resolved'] and sid not in plan['resolved_layers']]
+    for sid in plan['decomposed']:
+        if sid not in plan['resolved'] and sid not in plan['resolved_layers'] and sid not in stage3_queue:
+            stage3_queue.append(sid)
+
+    if stage3_queue:
+        def _ind_row(sid, pos):
+            rec = strings[sid]
+            masked, saved = mask_protected(rec['s'])
+            row = {'id': pos, 'src': masked}
+            if rec.get('de'):
+                row['ref'] = rec['de']
+            terms = {term: zh for pat, term, zh in prompt_terms if pat.search(rec['s'])}
+            if terms:
+                row['terms'] = terms
+            rej = rejected_by_key.get(('ai', sid))
+            if rej:
+                row['prev_bad'] = rej['prev_bad']
+                row['defect'] = rej['defect']
+            return row, saved
+
+        def _ind_val(sid, zh, saved):
+            unmasked = unmask_protected(zh, saved)
+            if not unmasked:
+                return None
+            return unmasked if _gate(strings[sid]['s'], unmasked, 'general') else None
+
+        def _ind_worker(batch, sys_prompt):
+            ans = translate_with_bisect(batch, _ind_row, _ind_val, sys_prompt, endpoint_url, model_name, req_headers)
+            now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
+            append_jsonl_tm(
+                AI_TM_PATH,
+                [{'k': sid, 's': strings[sid]['s'], 'zh': zh, 'run': run_tag, 'sess': session_id, 'model': model_name, 'ts': now_iso}
+                 for sid, zh in ans.items()],
+            )
+            with _TM_LOCK:
+                plan['resolved'].update(ans)
+
+        ind_repair = [sid for sid in stage3_queue if ('ai', sid) in rejected_by_key]
+        ind_fresh = [sid for sid in stage3_queue if ('ai', sid) not in rejected_by_key]
+        for q_ids, prompt_use, label in (
+            (ind_repair, SYSTEM_REPAIR, '3/3 返修缺陷译文'),
+            (ind_fresh, SYSTEM_GENERAL, '3/3 翻译剩余独立文本'),
+        ):
+            if q_ids:
+                run_parallel_batches(
+                    make_batches(q_ids, _ind_row, batch_rows, max_chars=max_batch_chars),
+                    lambda b, _p=prompt_use: _ind_worker(b, _p),
+                    len(q_ids),
+                    active_slots,
+                    label,
+                    tqdm_cls=tqdm_cls,
+                )
+
+    return compute_work_plan(
+        strings, dlc_tables, mod_tables, official_mem, glossary,
+        scope=scope,
+        reuse_drive_tm=reuse_drive_tm,
+        auto_heal_drive_tm=auto_heal_drive_tm,
+        reuse_official_tm=reuse_official_tm,
+        use_glossary_exact=use_glossary_exact,
+        use_imported_paks=use_imported_paks,
+        force_retranslate_paks=force_retranslate_paks,
+        resume_current_run=resume_current_run,
+        run_tag=run_tag,
+        session_id=session_id,
+        term_overrides=term_overrides,
+        repak_bin=repak_bin,
+    )
+
+
+def run_audit_and_repair(
+    strings: dict,
+    dlc_tables: dict,
+    mod_tables: dict,
+    official_mem: dict,
+    glossary: dict,
+    *,
+    endpoint_url: str,
+    model_name: str,
+    req_headers: dict,
+    active_slots: int = 1,
+    scope: str = SCOPE,
+    reuse_drive_tm: bool = True,
+    reuse_official_tm: bool = REUSE_OFFICIAL_TM,
+    use_glossary_exact: bool = USE_GLOSSARY_EXACT,
+    use_imported_paks: bool = USE_IMPORTED_PAKS,
+    force_retranslate_paks: list[str] = FORCE_RETRANSLATE_PAKS,
+    resume_current_run: bool = RESUME_CURRENT_RUN,
+    run_tag: str = RUN_TAG,
+    session_id: str = SESSION_ID,
+    prune_stale: bool = False,
+    term_overrides: dict | None = None,
+    repak_bin: Path | None = None,
+    tqdm_cls=None,
+) -> dict:
+    """Two-phase workflow: 1) Audit TM & report defects -> 2) Repair only defective/missing -> 3) Purge bad cache & re-audit."""
+    common_kw = dict(
+        scope=scope,
+        reuse_drive_tm=reuse_drive_tm,
+        reuse_official_tm=reuse_official_tm,
+        use_glossary_exact=use_glossary_exact,
+        use_imported_paks=use_imported_paks,
+        force_retranslate_paks=force_retranslate_paks,
+        resume_current_run=resume_current_run,
+        run_tag=run_tag,
+        session_id=session_id,
+        term_overrides=term_overrides,
+        repak_bin=repak_bin,
+    )
+    before = audit_current_state(strings, dlc_tables, mod_tables, official_mem, glossary, csv_out=OUTPUT_DIR / 'audit_before_repair.csv', **common_kw)
+    bp = before['plan']
+    print(
+        f'[核对阶段] 范围内 {len(bp["selected_sids"]):,} 条 | 已合格 {len(bp["resolved_layers"]):,} 条 | '
+        f'硬伤驳回 {len(before["hard_defects"]):,} 条 {before["hard_counts"]} | 待补总数 {before["unresolved_count"]:,} 条'
+    )
+
+    if bp['station_queue'] or bp['tpl_queue'] or bp['individual_queue'] or bp['decomposed']:
+        execute_translation_plan(
+            strings, dlc_tables, mod_tables, official_mem, glossary,
+            endpoint_url=endpoint_url,
+            model_name=model_name,
+            req_headers=req_headers,
+            active_slots=active_slots,
+            auto_heal_drive_tm=True,
+            tqdm_cls=tqdm_cls,
+            **common_kw,
+        )
+
+    compacted = compact_and_purge_tm(
+        strings,
+        valid_station_keys=set(bp['station_texts']),
+        prune_stale=prune_stale,
+    )
+    after = audit_current_state(strings, dlc_tables, mod_tables, official_mem, glossary, csv_out=OUTPUT_DIR / 'audit_after_repair.csv', **common_kw)
+    print(
+        f'[修补复核] 硬伤缺陷: {len(before["hard_defects"]):,} -> {len(after["hard_defects"]):,} | '
+        f'未完成: {before["unresolved_count"]:,} -> {after["unresolved_count"]:,} | '
+        f'清理缓存旧条: {compacted}'
+    )
+    return {'before': before, 'after': after, 'compacted': compacted}
 
 
 # %% backend
@@ -941,7 +1527,8 @@ import pandas as pd
 plan = compute_work_plan(STRINGS, DLC_TABLES, MOD_TABLES, OFFICIAL_MEM, GLOSSARY)
 print(
     f'范围内原文 {len(plan["selected_sids"]):,} 条:\n'
-    f'  已命中缓存/复用/规则: {len(plan["resolved_layers"]):,} 条 {dict(plan["layer_counts"])}\n'
+    f'  已命中合格缓存/复用/规则: {len(plan["resolved_layers"]):,} 条 {dict(plan["layer_counts"])}\n'
+    f'  自动核对检出并待返修的缓存坏条目: {len(plan["rejected_cache"]):,} 条 {dict(plan["rejected_counts"])}\n'
     f'  待译 1) 独立站名/地名: {len(plan["station_queue"]):,} 条 (驱动 {len(plan["decomposed"]):,} 条班次)\n'
     f'  待译 2) 数字模板代表: {len(plan["tpl_queue"]):,} 条\n'
     f'  待译 3) 独立长短句: {len(plan["individual_queue"]):,} 条'
@@ -969,13 +1556,17 @@ if sample_ids:
         terms = {term: zh for pat, term, zh in plan['prompt_terms'] if pat.search(rec['s'])}
         if terms:
             row['terms'] = terms
+        rej = plan['rejected_by_key'].get(('ai', sid))
+        if rej:
+            row['prev_bad'] = rej['prev_bad']
+            row['defect'] = rej['defect']
         return row, saved
 
     def _preview_val(sid, zh, saved):
         unmasked = unmask_protected(zh, saved)
-        if not unmasked or has_model_artifact(unmasked):
+        if not unmasked:
             return None
-        return unmasked if is_valid_translation(STRINGS[sid]['s'], unmasked) else None
+        return unmasked if is_acceptable_translation(STRINGS[sid]['s'], unmasked, mode='general') else None
 
     ans = translate_with_bisect(sample_ids, _preview_row, _preview_val, SYSTEM_GENERAL, base_url, chosen, headers)
     now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
@@ -993,153 +1584,18 @@ if sample_ids:
 # %% translate
 from tqdm.auto import tqdm
 
-plan = compute_work_plan(STRINGS, DLC_TABLES, MOD_TABLES, OFFICIAL_MEM, GLOSSARY)
-prompt_terms = plan['prompt_terms']
-
-# Stage 1: Stations / Endpoints
-if plan['station_queue']:
-    def _sta_row(ep_id, pos):
-        ep = plan['station_texts'][ep_id]
-        masked, saved = mask_protected(ep)
-        row = {'id': pos, 'src': masked}
-        terms = {term: zh for pat, term, zh in prompt_terms if pat.search(ep)}
-        if terms:
-            row['terms'] = terms
-        return row, saved
-
-    def _sta_val(ep_id, zh, saved):
-        ep = plan['station_texts'][ep_id]
-        unmasked = unmask_protected(zh, saved)
-        if not unmasked or has_model_artifact(unmasked):
-            return None
-        return unmasked if is_valid_translation(ep, unmasked) else None
-
-    def _sta_worker(batch):
-        ans = translate_with_bisect(batch, _sta_row, _sta_val, SYSTEM_STATION, base_url, chosen, headers)
-        now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
-        append_jsonl_tm(
-            STATION_TM_PATH,
-            [{'k': ep_id, 's': plan['station_texts'][ep_id], 'zh': zh, 'run': RUN_TAG, 'sess': SESSION_ID, 'model': chosen, 'ts': now_iso}
-             for ep_id, zh in ans.items()],
-        )
-        with _TM_LOCK:
-            plan['station_resolved'].update(ans)
-
-    run_parallel_batches(
-        make_batches(plan['station_queue'], _sta_row, STATION_BATCH_ROWS, max_chars=MAX_BATCH_CHARS),
-        _sta_worker,
-        len(plan['station_queue']),
-        active_slots,
-        '1/3 翻译站名与端点',
-        tqdm_cls=tqdm,
-    )
-
-# Assemble decomposed services after Stage 1
-for sid, parts in plan['decomposed'].items():
-    if sid in plan['resolved']:
-        continue
-    o_zh = plan['station_resolved'].get(text_sha16(parts['origin']))
-    d_zh = plan['station_resolved'].get(text_sha16(parts['destination']))
-    if o_zh and d_zh:
-        res = assemble_service(STRINGS[sid]['s'], parts, o_zh, d_zh)
-        if res:
-            plan['resolved'][sid] = res
-
-# Stage 2: Template Representatives
-tpl_fallback = []
-if plan['tpl_queue']:
-    def _tpl_row(tkey, pos):
-        rep_sid = plan['tpl_groups'][tkey][0]
-        p = plan['tpl_plans'][rep_sid]
-        row = {'id': pos, 'src': p['src']}
-        if p['ref']:
-            row['ref'] = p['ref']
-        if p['terms']:
-            row['terms'] = p['terms']
-        return row, None
-
-    def _tpl_val(tkey, zh, _unused):
-        if has_model_artifact(zh):
-            return None
-        rep_sid = plan['tpl_groups'][tkey][0]
-        restored = restore_template(STRINGS[rep_sid]['s'], plan['tpl_plans'][rep_sid]['literals'], zh)
-        return zh.strip() if restored is not None else None
-
-    def _tpl_worker(batch):
-        ans = translate_with_bisect(batch, _tpl_row, _tpl_val, SYSTEM_TEMPLATE, base_url, chosen, headers)
-        now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
-        append_jsonl_tm(
-            TEMPLATE_TM_PATH,
-            [{'k': tkey, 'src': plan['tpl_plans'][plan['tpl_groups'][tkey][0]]['src'], 'zh': zh_pat, 'run': RUN_TAG, 'sess': SESSION_ID, 'model': chosen, 'ts': now_iso}
-             for tkey, zh_pat in ans.items()],
-        )
-        with _TM_LOCK:
-            for tkey, zh_pat in ans.items():
-                for sid in plan['tpl_groups'][tkey]:
-                    restored = restore_template(STRINGS[sid]['s'], plan['tpl_plans'][sid]['literals'], zh_pat)
-                    if restored:
-                        plan['resolved'][sid] = restored
-
-    run_parallel_batches(
-        make_batches(plan['tpl_queue'], _tpl_row, BATCH_ROWS, max_chars=MAX_BATCH_CHARS),
-        _tpl_worker,
-        len(plan['tpl_queue']),
-        active_slots,
-        '2/3 翻译数字模板',
-        tqdm_cls=tqdm,
-    )
-    for tkey in plan['tpl_queue']:
-        for sid in plan['tpl_groups'][tkey]:
-            if sid not in plan['resolved']:
-                tpl_fallback.append(sid)
-
-# Stage 3: Individual Strings + Fallbacks
-stage3_queue = [sid for sid in (plan['individual_queue'] + tpl_fallback) if sid not in plan['resolved'] and sid not in plan['resolved_layers']]
-for sid in plan['decomposed']:
-    if sid not in plan['resolved'] and sid not in plan['resolved_layers'] and sid not in stage3_queue:
-        stage3_queue.append(sid)
-
-if stage3_queue:
-    def _ind_row(sid, pos):
-        rec = STRINGS[sid]
-        masked, saved = mask_protected(rec['s'])
-        row = {'id': pos, 'src': masked}
-        if rec.get('de'):
-            row['ref'] = rec['de']
-        terms = {term: zh for pat, term, zh in prompt_terms if pat.search(rec['s'])}
-        if terms:
-            row['terms'] = terms
-        return row, saved
-
-    def _ind_val(sid, zh, saved):
-        unmasked = unmask_protected(zh, saved)
-        if not unmasked or has_model_artifact(unmasked):
-            return None
-        return unmasked if is_valid_translation(STRINGS[sid]['s'], unmasked) else None
-
-    def _ind_worker(batch):
-        ans = translate_with_bisect(batch, _ind_row, _ind_val, SYSTEM_GENERAL, base_url, chosen, headers)
-        now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
-        append_jsonl_tm(
-            AI_TM_PATH,
-            [{'k': sid, 's': STRINGS[sid]['s'], 'zh': zh, 'run': RUN_TAG, 'sess': SESSION_ID, 'model': chosen, 'ts': now_iso}
-             for sid, zh in ans.items()],
-        )
-        with _TM_LOCK:
-            plan['resolved'].update(ans)
-
-    run_parallel_batches(
-        make_batches(stage3_queue, _ind_row, BATCH_ROWS, max_chars=MAX_BATCH_CHARS),
-        _ind_worker,
-        len(stage3_queue),
-        active_slots,
-        '3/3 翻译剩余独立文本',
-        tqdm_cls=tqdm,
-    )
-
-final_plan = compute_work_plan(STRINGS, DLC_TABLES, MOD_TABLES, OFFICIAL_MEM, GLOSSARY)
-remaining_count = sum(sid not in final_plan['resolved_layers'] for sid in final_plan['selected_sids'])
-print(f'本轮翻译统计: 已完成 {len(final_plan["selected_sids"]) - remaining_count:,}/{len(final_plan["selected_sids"]):,} 条 (待补 {remaining_count:,} 条)。')
+audit_repair_res = run_audit_and_repair(
+    STRINGS, DLC_TABLES, MOD_TABLES, OFFICIAL_MEM, GLOSSARY,
+    endpoint_url=base_url,
+    model_name=chosen,
+    req_headers=headers,
+    active_slots=active_slots,
+    prune_stale=bool(globals().get('PRUNE_LIBRARY_TO_CURRENT', False)),
+    tqdm_cls=tqdm,
+)
+final_plan = audit_repair_res['after']['plan']
+remaining_count = audit_repair_res['after']['unresolved_count']
+print(f'本轮核对与翻译统计: 已完成 {len(final_plan["selected_sids"]) - remaining_count:,}/{len(final_plan["selected_sids"]):,} 条 (待补 {remaining_count:,} 条)。')
 
 # %% pack_lib
 def build_pak_from_resources(name: str, resources: dict[str, dict[str, tuple[int, str]]], repak_bin: Path) -> Path:
@@ -1198,9 +1654,9 @@ def pack_outputs(
         repak_bin = ensure_repak()
     do_prune = globals().get('PRUNE_LIBRARY_TO_CURRENT', False) if prune_library is None else prune_library
     if do_prune:
-        pruned_n = prune_library_to_current(strings)
-        if pruned_n:
-            print(f'已清理 ai_tm.jsonl 中 {pruned_n} 条已失效旧条目（原文件已备份为 .jsonl.bak）。')
+        purged = compact_and_purge_tm(strings, prune_stale=True)
+        if any(purged.values()):
+            print(f'已清理历史库坏条目与过期条目（原文件已备份为 .jsonl.bak）: {purged}')
 
     cur_plan = compute_work_plan(
         strings, dlc_tables, mod_tables, official_mem, glossary,
@@ -1284,11 +1740,13 @@ def pack_outputs(
 
     def resolve_station_ep(ep: str, forced: bool) -> str | None:
         ep_id = text_sha16(ep)
+        auto_heal = bool(globals().get('AUTO_HEAL_DRIVE_TM', True))
+        ok_sta = (lambda s, t: is_acceptable_translation(s, t, mode='station')) if auto_heal else is_valid_translation
         if ep in manual_map and is_valid_translation(ep, manual_map[ep]):
             return manual_map[ep]
-        if ep_id in active_sta and is_valid_translation(ep, active_sta[ep_id]):
+        if ep_id in active_sta and ok_sta(ep, active_sta[ep_id]):
             return active_sta[ep_id]
-        if reuse_drive_tm and not forced and ep_id in hist_sta and is_valid_translation(ep, hist_sta[ep_id]):
+        if reuse_drive_tm and not forced and ep_id in hist_sta and ok_sta(ep, hist_sta[ep_id]):
             return hist_sta[ep_id]
         if use_imported_paks and not forced and ep_id in imported_text_mem and is_valid_translation(ep, imported_text_mem[ep_id]):
             return imported_text_mem[ep_id]
@@ -1304,12 +1762,14 @@ def pack_outputs(
             return entry
         key, h, sid, source, old_zh = entry[0], entry[1], entry[2], entry[3], entry[4]
         forced = pak_is_forced(mod_name)
+        auto_heal = bool(globals().get('AUTO_HEAL_DRIVE_TM', True))
+        ok_ai = (lambda s, t: is_acceptable_translation(s, t, mode='general')) if auto_heal else is_valid_translation
         new_zh = old_zh
         if source and source in manual_map and is_valid_translation(source, manual_map[source]):
             new_zh = manual_map[source]
-        elif sid and sid in active_ai and (not source or is_valid_translation(source, active_ai[sid])):
+        elif sid and sid in active_ai and (not source or ok_ai(source, active_ai[sid])):
             new_zh = active_ai[sid]
-        elif reuse_drive_tm and not forced and sid and sid in hist_ai and (not source or is_valid_translation(source, hist_ai[sid])):
+        elif reuse_drive_tm and not forced and sid and sid in hist_ai and (not source or ok_ai(source, hist_ai[sid])):
             new_zh = hist_ai[sid]
         elif use_imported_paks and not forced and (slot, key) in imported_raw_slot_key:
             hit_h, hit_zh = imported_raw_slot_key[(slot, key)]

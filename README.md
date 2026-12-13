@@ -61,15 +61,24 @@ python .\extract_pack.py --dlc-scope all-gaps
 3. 依次运行第 1–6 节；若仅需基于 `imports/*.pak` 或 `manual_overrides.csv` 重新拼装 PAK，运行第 1、2 节后直接运行第 6 节即可（无需启动 GPU）。
 4. 将生成的 `TSW7-ZH-DLC_P.pak` 和 `TSW7-ZH-Mods_P.pak` 放入游戏 `Documents\My Games\TrainSimWorld7\Saved\UserContent`。
 
-### 4. 本机离线 QA 校验与开发测试
+### 4. 先核对后修补与离线 QA 校验
 
 ```powershell
-# 对生成的 .pak 做全量语法/占位符/哈希/站名一致性离线校验
+# 对已生成的 DLC + Mods .pak 做“结构/截断/丢数字/夹杂英文/专名误译”全量核对并导出 CSV
+python .\audit_repair.py --input .\output\TSW7-Clean-Input.zip --dlc-pak ".\zhcn\TSW7-ZH-DLC_P (1).pak" --mods-pak ".\zhcn\TSW7-ZH-Mods_P (1).pak" --out .\output\audit_report.csv
+
+# 对生成的 .pak 做轻量 QA 校验
 python .\qa_check.py --input .\output\TSW7-Clean-Input.zip --pak C:\path\to\TSW7-ZH-DLC_P.pak
 
 # 运行单元测试并重建 Colab Notebook
 python .\test_studio.py
 python .\build_notebook.py
+```
+
+在 Colab 中，`AUTO_HEAL_DRIVE_TM = True` 已默认开启：第 5 节会自动**先核对** Google Drive 中已有的 `ai_tm.jsonl` / `station_tm.jsonl` / `template_tm.jsonl`，**仅将半截截断、漏数字、夹杂英文、专名误译等缺陷条目携带出错原因 (`prev_bad` + `defect`) 定向返修**，并自动备份清除旧坏条目，无需全部重译。也可以直接运行：
+
+```bash
+python audit_repair.py --repair --work-root /content/drive/MyDrive/TSW7-LocStudio --input TSW7-Clean-Input.zip --endpoint http://127.0.0.1:8080 --prune
 ```
 
 ---
@@ -81,6 +90,7 @@ python .\build_notebook.py
 - `text_ops.py`：噪声过滤、班次拆解、数字模板压缩与 `audit_translation` 语法 QA 引擎。
 - `colab_runtime.py` & `build_notebook.py`：Colab 运行时逻辑与 Notebook 构建器。
 - `qa_check.py`：独立离线 `.pak` 质量验收工具。
+- `audit_repair.py`：先核对后修补 CLI 工具（支持本机零 GPU 离线 PAK 缺陷审计与 Colab/Drive 缓存自动返修）。
 - `glossary.csv`：基础铁路术语表。
 - `test_studio.py`：端到端单元与集成测试套件。
 

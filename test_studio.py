@@ -55,6 +55,9 @@ def load_colab_engine(work_root: Path):
         'text_sha16': text_ops.text_sha16,
         'is_translatable': text_ops.is_translatable,
         'is_valid_translation': text_ops.is_valid_translation,
+        'hard_rejection_reasons': text_ops.hard_rejection_reasons,
+        'is_acceptable_translation': text_ops.is_acceptable_translation,
+        'describe_defects': text_ops.describe_defects,
         'decompose_service': text_ops.decompose_service,
         'assemble_service': text_ops.assemble_service,
         'mask_protected': text_ops.mask_protected,
@@ -67,7 +70,11 @@ def load_colab_engine(work_root: Path):
         'SCOPE': 'all',
         'BUNDLE_MODE': 'full',
         'REUSE_DRIVE_TM': False,
+        'AUTO_HEAL_DRIVE_TM': True,
         'REUSE_OFFICIAL_TM': True,
+        'BATCH_ROWS': 32,
+        'STATION_BATCH_ROWS': 48,
+        'PREVIEW_ROWS': 12,
         'USE_GLOSSARY_EXACT': True,
         'USE_IMPORTED_PAKS': False,
         'FORCE_RETRANSLATE_PAKS': [],
@@ -693,6 +700,213 @@ class StudioTests(unittest.TestCase):
             summary, qa_issues = qa_check.inspect_pak(low_only_zip, built[0], repak_bin=REPAK)
             self.assertEqual(summary['checked_entries'], 10)
             self.assertEqual(qa_issues, [])
+
+    def test_hard_rejection_reasons_and_domain_gates(self):
+        # 1. Quote-cut & dangling verb truncations
+        self.assertIn(
+            'truncated_dangling',
+            text_ops.hard_rejection_reasons('Next, navigate to the Switches page and enable the Driver Vigilance Device.', '接着，进入'),
+        )
+        self.assertIn(
+            'truncated_dangling',
+            text_ops.hard_rejection_reasons('Set the Signal Lights to HEADLIGHTS', '将信号灯设置为'),
+        )
+        self.assertIn(
+            'truncated_no_term',
+            text_ops.hard_rejection_reasons(
+                "The Class 805s consist of thirteen 5-car sets, replacing the older Class 221 'Super Voyager' units from 2002. These can be seen on services from London to Birmingham, Chester and North Wales. The units are maintained at Oxley depot near Wolverhampton.",
+                '805 型由十三列 5 节编组组成，用于替换 2002 年起使用的较旧的 221 型',
+            ),
+        )
+        # 2. Formation truncations
+        self.assertIn(
+            'truncated_formation',
+            text_ops.hard_rejection_reasons("GWR Class 43 '43002' + Mk3 Coaches x8 [Down Loaded]", 'GWR 43 型'),
+        )
+        self.assertIn(
+            'truncated_formation',
+            text_ops.hard_rejection_reasons("GWR Class 43 'The Welshman' + Mk3 Coaches x8 [Down Loaded]", '+ Mk3 客车 x8 [下行重载]'),
+        )
+        # 3. Spurious ellipsis & model artifact
+        self.assertIn(
+            'truncated_ellipsis',
+            text_ops.hard_rejection_reasons(
+                'Good morning, today You will be taking NEx from Česká Třebová to Hamburg.',
+                '早上好！今天您要驾驶 NEx 列车从捷克特热博瓦……',
+            ),
+        )
+        self.assertIn(
+            'model_artifact',
+            text_ops.hard_rejection_reasons('Take the loco at track 10b.', '取用 ⟦T10b⟧ 道的 ⟦Class 750⟧ 机车。'),
+        )
+        # 4. Number dropped vs allowed decades/currency/leading zero
+        self.assertIn(
+            'number_dropped',
+            text_ops.hard_rejection_reasons("Enter '9 15 24 20'", '输入'),
+        )
+        self.assertIn(
+            'number_dropped',
+            text_ops.hard_rejection_reasons('Built between 2009 and 2012.', '1990 至 2012 年间制造。'),
+        )
+        self.assertEqual(
+            text_ops.hard_rejection_reasons(
+                'Introduced in the 1950s and renovated at a cost of £100m on Track 03.',
+                '20 世纪 50 年代引入，并在 3 道耗资 1 亿英镑翻修。',
+            ),
+            [],
+        )
+        # 5. Embedded English & domain mistranslations
+        self.assertIn(
+            'inline_untranslated',
+            text_ops.hard_rejection_reasons(
+                'Operate on the West Coast Main Line near Watford Junction.',
+                '在西 coast 干线沃特福德 junction 附近运行。',
+            ),
+        )
+        self.assertIn(
+            'domain_mistranslation',
+            text_ops.hard_rejection_reasons('6O05 - Colnbrook to Grain Oil Terminal', '6O05 - 科恩布鲁克 — 谷物油脂终点站'),
+        )
+        self.assertIn(
+            'domain_mistranslation',
+            text_ops.hard_rejection_reasons('Class 70', '车型 70'),
+        )
+        self.assertIn(
+            'domain_mistranslation',
+            text_ops.hard_rejection_reasons('Press the left side door button.', '按下右侧车门按钮。'),
+        )
+        # 6. Untranslated stations rejected in station mode, livery codes tolerated in general mode
+        self.assertIn(
+            'untranslated_station',
+            text_ops.hard_rejection_reasons('Henley-on-Thames', 'Henley-on-Thames', mode='station'),
+        )
+        self.assertEqual(
+            text_ops.hard_rejection_reasons('VBRG ÖBB 4024 Cityjet', 'VBRG ÖBB 4024 Cityjet', mode='general'),
+            [],
+        )
+
+    def test_audit_and_repair_end_to_end(self):
+        import audit_repair
+        from zipfile import ZipFile
+
+        s_bad_cut = 'Next, navigate to the Switches page and enable the Driver Vigilance Device.'
+        s_bad_num = "Enter '9 15 24 20'"
+        s_good = 'Open Cab Door'
+        s_svc = '6O05 Carlisle N.Y. to Grain Oil Terminal'
+        s_dead = 'Obsolete Deleted Line'
+
+        calls = {'prompts': [], 'counts': {}}
+        lock = threading.Lock()
+
+        class RepairHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                body = json.loads(self.rfile.read(length))
+                sys_msg = body['messages'][0]['content']
+                items = json.loads(body['messages'][1]['content'])
+                rows = []
+                with lock:
+                    calls['prompts'].append(sys_msg)
+                    for it in items:
+                        src = it['src']
+                        n = calls['counts'].get(src, 0) + 1
+                        calls['counts'][src] = n
+                        if src == s_bad_cut:
+                            # First attempt simulates ASCII-quote truncation; retry repairs cleanly
+                            if n == 1:
+                                rows.append({'id': it['id'], 'zh': '接着，进入'})
+                            else:
+                                rows.append({'id': it['id'], 'zh': '接着，进入“Switches（开关）”页面并启用司机警惕装置。'})
+                        elif src == s_bad_num:
+                            rows.append({'id': it['id'], 'zh': '输入“9 15 24 20”'})
+                        else:
+                            rows.append({'id': it['id'], 'zh': f'已译_{src}'})
+                payload = json.dumps({'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps({'rows': rows})}}]})
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(payload.encode('utf-8'))
+
+            def log_message(self, *args):
+                pass
+
+        srv = ThreadingHTTPServer(('127.0.0.1', 0), RepairHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                ns = load_colab_engine(root)
+                ns['RUN_TAG'] = 'repair-test'
+
+                strings = {}
+                for s in (s_bad_cut, s_bad_num, s_good, s_svc):
+                    strings[text_ops.text_sha16(s)] = {'s': s, 'de': '', 'scopes': ['dlc'], 'paks': ['Class70']}
+
+                slot = 'TS2Prototype/Plugins/DLC/Class70/Content/Localization/Class70/zh/Class70.locres'
+                dlc_tables = {
+                    slot: {
+                        'pak': 'Class70',
+                        'entries': [
+                            ['NS/K1', locres.native_hash(s_bad_cut), None, text_ops.text_sha16(s_bad_cut)],
+                            ['NS/K2', locres.native_hash(s_bad_num), None, text_ops.text_sha16(s_bad_num)],
+                            ['NS/K3', locres.native_hash(s_good), None, text_ops.text_sha16(s_good)],
+                            ['NS/K4', locres.native_hash(s_svc), None, text_ops.text_sha16(s_svc)],
+                        ],
+                    }
+                }
+                core_path = 'TS2Prototype/Content/Localization/CSXHeavyHaul/zh/CSXHeavyHaul.locres'
+                mod_tables = {'core_path': core_path, 'stock_core': [], 'mods': {}}
+
+                # Seed dirty Drive TM (bad cut + bad num + bad station + stale line + 1 good line)
+                ns['append_jsonl_tm'](ns['AI_TM_PATH'], [
+                    {'k': text_ops.text_sha16(s_bad_cut), 's': s_bad_cut, 'zh': '接着，进入', 'run': 'old'},
+                    {'k': text_ops.text_sha16(s_bad_num), 's': s_bad_num, 'zh': '输入', 'run': 'old'},
+                    {'k': text_ops.text_sha16(s_good), 's': s_good, 'zh': '打开驾驶室门', 'run': 'old'},
+                    {'k': text_ops.text_sha16(s_dead), 's': s_dead, 'zh': '废旧条目', 'run': 'old'},
+                ])
+                ns['append_jsonl_tm'](ns['STATION_TM_PATH'], [
+                    {'k': text_ops.text_sha16('Carlisle N.Y.'), 's': 'Carlisle N.Y.', 'zh': '卡莱尔纽约站', 'run': 'old'},
+                ])
+
+                in_zip = root / 'inputs' / 'test_input.zip'
+                with ZipFile(in_zip, 'w') as zf:
+                    zf.writestr('meta.json', json.dumps({'schema': 2, 'bundle_mode': 'dlc'}))
+                    zf.writestr('glossary.json', json.dumps({'Class': '级'}))
+                    zf.writestr('official_memory.json', json.dumps({}))
+                    zf.writestr('strings.json', json.dumps(strings))
+                    zf.writestr('dlc_tables.json', json.dumps(dlc_tables))
+                    zf.writestr('mod_tables.json', json.dumps(mod_tables))
+
+                res = audit_repair.audit_and_repair_workspace(
+                    root,
+                    in_zip,
+                    endpoint_url=f'http://127.0.0.1:{srv.server_port}',
+                    slots=1,
+                    run_tag='repair-test',
+                    scope='dlc',
+                    prune_stale=True,
+                    pack=True,
+                    repak_bin=REPAK,
+                )
+
+                # Before had rejected items (2 AI bad + 1 station bad); After has 0 hard defects and 0 unresolved
+                self.assertEqual(len(res['before']['hard_defects']), 3)
+                self.assertEqual(res['after']['hard_defects'], [])
+                self.assertEqual(res['after']['unresolved_count'], 0)
+                # SYSTEM_REPAIR prompt was sent with prev_bad/defect feedback, and bad cache was purged
+                self.assertTrue(any('prev_bad' in p for p in calls['prompts']))
+                ai_text = (root / 'library' / 'ai_tm.jsonl').read_text(encoding='utf-8')
+                self.assertNotIn('接着，进入\n', ai_text)
+                self.assertNotIn(s_dead, ai_text)
+                self.assertIn('打开驾驶室门', ai_text)
+                # Built PAK passes offline audit_paks with 0 hard defects and repaired station override
+                rep = audit_repair.audit_paks(in_zip, dlc_pak=res['built_paks'][0], repak_bin=REPAK)
+                self.assertEqual(rep['hard_unique_count'], 0)
+                self.assertEqual(rep['struct_counts'], {})
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == '__main__':
