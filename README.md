@@ -21,7 +21,7 @@
    - 内容寻址持久化存储于 `MyDrive/TSW7-LocStudio/`（`inputs/`、`imports/`、`library/`、`outputs/`），彻底摆脱静态行号断点与静态目录限制。
    - **高质量高算力优化**：默认 `PARALLEL_SLOTS = 4`、`-c 12288`（显存不足自动梯级降载 `4→3→2→1`）、`BATCH_ROWS = 10`、`MAX_BATCH_CHARS = 1200` 与 `USE_TEMPLATE_COMPRESSION = False`（不做省钱式数字挖空压缩，保留精准去重与站名统一），配合线程本地 HTTP Keep-Alive 与 429/5xx/超时退避重试，输出细节更充分的完整译文。
    - **可插拔外部 `.pak` 拼装**：随时将他人或旧版 `.pak` 放入 `imports/` 并设 `USE_IMPORTED_PAKS = True`，自动按 `native_hash` 校验复用、剔除过期项；配合 `manual_overrides.csv` 与 `EXCLUDE_DLC_PAKS` / `PRUNE_LIBRARY_TO_CURRENT` 实现一键删减、纠偏与版本对比。
-   - 直接输出带 UE4 高优先级 `_P` 后缀的两个统一包：`TSW7-ZH-DLC_P.pak` 与 `TSW7-ZH-Mods_P.pak`。
+   - 直接输出适配 TSW7 `UserContent` 加载规则的两个统一包（**不带 `_P` 后缀**，避免被 `UserContent` 拒载）：`TSW7-ZH-DLC.pak` 与独立插件 `TSW7-ZH-Mods.pak`（内置 `TSW7_ZH_Mods.uplugin` + `.locmeta` + `en/zh.locres` 声明 Always 加载的 `LocalizationTargets`，彻底不碰本体 `CSXHeavyHaul.locres`，避免被本体加载顺序压死及更新冲突）。
 
 ---
 
@@ -59,16 +59,16 @@ python .\extract_pack.py --dlc-scope all-gaps
    - **指定 DLC 重译**：`FORCE_RETRANSLATE_PAKS = ['Neckartalbahn']`。
    - **排除/删除特定 DLC 或清理库**：`EXCLUDE_DLC_PAKS = [...]`、`PRUNE_LIBRARY_TO_CURRENT = True`。
 3. 依次运行第 1–6 节；若仅需基于 `imports/*.pak` 或 `manual_overrides.csv` 重新拼装 PAK，运行第 1、2 节后直接运行第 6 节即可（无需启动 GPU）。
-4. 将生成的 `TSW7-ZH-DLC_P.pak` 和 `TSW7-ZH-Mods_P.pak` 放入游戏 `Documents\My Games\TrainSimWorld7\Saved\UserContent`。
+4. 将生成的 `TSW7-ZH-DLC.pak` 和 `TSW7-ZH-Mods.pak` 放入游戏 `Documents\My Games\TrainSimWorld7\Saved\UserContent`（注意文件名不要带 `_P` 或 `(1)` 后缀）。
 
 ### 4. 先核对后修补与离线 QA 校验
 
 ```powershell
 # 对已生成的 DLC + Mods .pak 做“结构/截断/丢数字/夹杂英文/专名误译”全量核对并导出 CSV
-python .\audit_repair.py --input .\output\TSW7-Clean-Input.zip --dlc-pak ".\zhcn\TSW7-ZH-DLC_P (1).pak" --mods-pak ".\zhcn\TSW7-ZH-Mods_P (1).pak" --out .\output\audit_report.csv
+python .\audit_repair.py --input .\output\TSW7-Clean-Input.zip --dlc-pak ".\zhcn\TSW7-ZH-DLC.pak" --mods-pak ".\zhcn\TSW7-ZH-Mods.pak" --out .\output\audit_report.csv
 
 # 对生成的 .pak 做轻量 QA 校验
-python .\qa_check.py --input .\output\TSW7-Clean-Input.zip --pak C:\path\to\TSW7-ZH-DLC_P.pak
+python .\qa_check.py --input .\output\TSW7-Clean-Input.zip --pak C:\path\to\TSW7-ZH-DLC.pak
 
 # 运行单元测试并重建 Colab Notebook
 python .\test_studio.py

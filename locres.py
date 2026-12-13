@@ -5,6 +5,7 @@ import zlib
 from pathlib import Path
 
 MAGIC = bytes.fromhex('0e147475674a03fc4a15909dc3377f1b')
+LOCMETA_MAGIC = bytes.fromhex('4fee4ca1684855836c4c46bd70da507c')
 GUID = re.compile(rb'\x21\0\0\0([0-9A-Fa-f]{32})\0|\xdf\xff\xff\xff((?:[0-9A-Fa-f]\0){32})\0\0')
 
 
@@ -110,6 +111,22 @@ def save(path, rows: dict[str, tuple[int, str]]) -> None:
     target.write_bytes(header + body + strings)
     if read(target) != rows:
         raise ValueError(f'locres round-trip mismatch: {target}')
+
+
+def build_locmeta_bytes(target_name: str, native_culture: str = 'en') -> bytes:
+    """Serialize a version-0 UE4 .locmeta header pointing at `<native_culture>/<target_name>.locres`."""
+    return (
+        LOCMETA_MAGIC
+        + b'\x00'
+        + serialize_string(native_culture)
+        + serialize_string(f'{native_culture}/{target_name}.locres')
+    )
+
+
+def save_locmeta(path, target_name: str, native_culture: str = 'en') -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(build_locmeta_bytes(target_name, native_culture))
 
 
 def asset_text(data: bytes):

@@ -50,6 +50,9 @@ def load_colab_engine(work_root: Path):
         'read': locres.read,
         'save': locres.save,
         'native_hash': locres.native_hash,
+        'LOCMETA_MAGIC': locres.LOCMETA_MAGIC,
+        'build_locmeta_bytes': locres.build_locmeta_bytes,
+        'save_locmeta': locres.save_locmeta,
         'HAN': text_ops.HAN,
         'TOKEN': text_ops.TOKEN,
         'text_sha16': text_ops.text_sha16,
@@ -337,7 +340,7 @@ class StudioTests(unittest.TestCase):
                 strings, dlc_tables, mod_tables, official_mem, glossary,
                 bundle_mode='mods', scope='mods', allow_partial=True, reuse_drive_tm=True, repak_bin=REPAK,
             )
-            self.assertEqual([p.name for p in built1], ['TSW7-ZH-Mods_P.pak'])
+            self.assertEqual([p.name for p in built1], ['TSW7-ZH-Mods.pak'])
 
             # Edit manual_overrides.csv for ModA (untouched in delta) & uninstall ModUnused
             ns['MANUAL_CSV'].write_text(f'source,zh\n{s_m1},唐卡斯特遗产专列_人工修正\n', encoding='utf-8-sig')
@@ -366,12 +369,19 @@ class StudioTests(unittest.TestCase):
             )
             unpack_dir = root / 'verify_mods'
             subprocess.run([str(REPAK), 'unpack', str(built2[0]), '-o', str(unpack_dir), '-q'], check=True)
-            core_res = locres.read(unpack_dir / core_path)
-            self.assertEqual(core_res['CORE/K0'][1], '核心')
-            self.assertEqual(core_res['MOD/A1'][1], '唐卡斯特遗产专列_人工修正')  # live re-resolved from manual_overrides!
-            self.assertEqual(core_res['MOD/B1'][1], '谢菲尔德快车新版')
-            self.assertEqual(core_res['MOD/C1'][1], '利兹特快')
-            self.assertNotIn('MOD/U1', core_res)  # uninstalled ModUnused pruned!
+            self.assertFalse((unpack_dir / core_path).exists())  # Never overwrite base CSXHeavyHaul.locres!
+            uplugin_data = json.loads((unpack_dir / ns['MOD_UPLUGIN']).read_text(encoding='utf-8'))
+            self.assertEqual(uplugin_data['LocalizationTargets'][0]['Name'], 'TSW7_ZH_Mods')
+            self.assertEqual(uplugin_data['LocalizationTargets'][0]['LoadingPolicy'], 'Always')
+            self.assertTrue((unpack_dir / ns['MOD_LOCMETA']).read_bytes().startswith(locres.LOCMETA_MAGIC))
+            mod_zh_res = locres.read(unpack_dir / ns['MOD_LOCRES_ZH'])
+            mod_en_res = locres.read(unpack_dir / ns['MOD_LOCRES_EN'])
+            self.assertNotIn('CORE/K0', mod_zh_res)
+            self.assertEqual(mod_zh_res['MOD/A1'][1], '唐卡斯特遗产专列_人工修正')  # live re-resolved from manual_overrides!
+            self.assertEqual(mod_en_res['MOD/A1'][1], s_m1)
+            self.assertEqual(mod_zh_res['MOD/B1'][1], '谢菲尔德快车新版')
+            self.assertEqual(mod_zh_res['MOD/C1'][1], '利兹特快')
+            self.assertNotIn('MOD/U1', mod_zh_res)  # uninstalled ModUnused pruned!
 
     def test_delta_preserved_import_station_refresh_and_uninstall_only(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -443,7 +453,7 @@ class StudioTests(unittest.TestCase):
             )
             unpack_dir = root / 'verify_delta_prune'
             subprocess.run([str(REPAK), 'unpack', str(built[0]), '-o', str(unpack_dir), '-q'], check=True)
-            core_res = locres.read(unpack_dir / core_path)
+            core_res = locres.read(unpack_dir / ns['MOD_LOCRES_ZH'])
             self.assertEqual(core_res['MOD/A_IMP'][1], '外部包新译ModA')  # P1-2A refreshed from imports/*.pak!
             self.assertEqual(core_res['MOD/A_STALE'][1], '旧译过期')  # stale hash rejected!
             self.assertEqual(core_res['MOD/A_SVC'][1], '1H15: 布莱顿 — 贝德福德新译')  # P1-2B station refresh!
@@ -1011,6 +1021,12 @@ class StudioTests(unittest.TestCase):
             self.assertNotIn('Switches', term_keys)
             self.assertNotIn('Switch', term_keys)
             self.assertIn('Door', term_keys)
+            # 5) Builtin curated vehicle & route-title terms resolve exactly
+            exact_map, _ = ns['resolve_glossary_and_terms']({}, {})
+            self.assertEqual(exact_map['Manchester Airport Commuter'], '曼彻斯特机场通勤线')
+            self.assertEqual(exact_map['Class 70 FL'], 'Class 70 FL')
+            self.assertEqual(exact_map['Class 90 DB Blue'], '德铁 90 型机车（蓝色）')
+            self.assertEqual(exact_map['Class 90 DB Blue Light Engine'], '德铁 90 型机车（蓝色·单机）')
 
     def test_ai_review_opt_in_critic_safety_and_checkpoint(self):
         from zipfile import ZipFile

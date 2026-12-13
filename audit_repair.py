@@ -161,13 +161,15 @@ def audit_paks(
                 inspect_entry('DLC', tbl_meta['pak'], dlc_map, slot, key, h, sid, literal)
 
     if mods_pak:
+        mod_plugin_slot = 'TS2Prototype/Plugins/DLC/TSW7_ZH_Mods/Content/Localization/TSW7_ZH_Mods/zh/TSW7_ZH_Mods.locres'
         core_path = mod_tables.get('core_path', '')
+        additions_slot = mod_plugin_slot if mod_plugin_slot in mod_map else core_path
         for mod_name, mod_data in mod_tables.get('mods', {}).items():
             for slot, rows in mod_data.get('native_tables', {}).items():
                 for key, h, literal, sid in rows:
                     inspect_entry('MOD', mod_name, mod_map, slot, key, h, sid, literal)
             for key, h, sid in mod_data.get('core_additions', []):
-                inspect_entry('MOD', mod_name, mod_map, core_path, key, h, sid, None)
+                inspect_entry('MOD', mod_name, mod_map, additions_slot, key, h, sid, None)
 
     inconsistent = {st: sorted(vs) for st, vs in station_variants.items() if len(vs) > 1}
     if inconsistent:
@@ -263,6 +265,9 @@ def _load_colab_namespace(
         'read': locres.read,
         'save': locres.save,
         'native_hash': locres.native_hash,
+        'LOCMETA_MAGIC': locres.LOCMETA_MAGIC,
+        'build_locmeta_bytes': locres.build_locmeta_bytes,
+        'save_locmeta': locres.save_locmeta,
         'HAN': text_ops.HAN,
         'TOKEN': text_ops.TOKEN,
         'text_sha16': text_ops.text_sha16,

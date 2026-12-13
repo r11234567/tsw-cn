@@ -16,7 +16,7 @@ RUN_TAG = 'fresh-20261213'  # 每次想从零强制重译时改个新名字；�
 EXCLUDE_DLC_PAKS = []  # 打包时排除指定 DLC，例如 ['RivieraLine']
 EXCLUDE_MOD_PAKS = []  # 打包时排除指定 Mod
 PRUNE_LIBRARY_TO_CURRENT = False  # True: 打包前自动备份并清理 ai_tm.jsonl 中已不在当前输入包里的旧条目
-MERGE_PREVIOUS_MODS = True  # mods_delta 模式下保留未更新 Mod 的已有汉化，合并出完整 TSW7-ZH-Mods_P.pak
+MERGE_PREVIOUS_MODS = True  # mods_delta 模式下保留未更新 Mod 的已有汉化，合并出完整 TSW7-ZH-Mods.pak
 ALLOW_PARTIAL_PACK = True  # True: 允许在未 100% 翻完时先打包已翻译部分进游戏试玩
 
 # --- 模型、质量策略与并发（L4 吃满算力・高质量优先配置） ---
@@ -203,7 +203,44 @@ BUILTIN_TERM_OVERRIDES = {
     'Strood': '斯特鲁德',
     'Marlow': '马洛',
     'Headlights': '前照灯',
+    'Manchester Airport Commuter': '曼彻斯特机场通勤线',
+    'Class 70 FL': 'Class 70 FL',
+    'Class 90 DB Blue': '德铁 90 型机车（蓝色）',
+    'Class 90 DB Blue Light Engine': '德铁 90 型机车（蓝色·单机）',
 }
+
+MOD_PLUGIN_NAME = 'TSW7_ZH_Mods'
+MOD_PLUGIN_ROOT = f'TS2Prototype/Plugins/DLC/{MOD_PLUGIN_NAME}'
+MOD_LOCRES_ZH = f'{MOD_PLUGIN_ROOT}/Content/Localization/{MOD_PLUGIN_NAME}/zh/{MOD_PLUGIN_NAME}.locres'
+MOD_LOCRES_EN = f'{MOD_PLUGIN_ROOT}/Content/Localization/{MOD_PLUGIN_NAME}/en/{MOD_PLUGIN_NAME}.locres'
+MOD_LOCMETA = f'{MOD_PLUGIN_ROOT}/Content/Localization/{MOD_PLUGIN_NAME}/{MOD_PLUGIN_NAME}.locmeta'
+MOD_UPLUGIN = f'{MOD_PLUGIN_ROOT}/{MOD_PLUGIN_NAME}.uplugin'
+
+
+def build_mod_uplugin_bytes() -> bytes:
+    """Build a standalone UE4 .uplugin descriptor declaring Always-loaded LocalizationTargets."""
+    meta = {
+        'FileVersion': 3,
+        'Version': 1,
+        'VersionName': '1.0',
+        'FriendlyName': MOD_PLUGIN_NAME,
+        'Description': 'Community Simplified Chinese localization for Train Sim World 7 mods',
+        'Category': 'UGC',
+        'CreatedBy': 'tsw-cn',
+        'CreatedByURL': '',
+        'DocsURL': '',
+        'MarketplaceURL': '',
+        'SupportURL': '',
+        'EnabledByDefault': True,
+        'CanContainContent': True,
+        'IsBetaVersion': False,
+        'IsExperimentalVersion': False,
+        'Installed': False,
+        'LocalizationTargets': [
+            {'Name': MOD_PLUGIN_NAME, 'LoadingPolicy': 'Always'},
+        ],
+    }
+    return (json.dumps(meta, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
 
 _TM_LOCK = threading.Lock()
 _THREAD_LOCAL = threading.local()
@@ -468,10 +505,11 @@ def load_imported_paks(import_dir: Path, repak_bin: Path, dlc_tables: dict, mod_
                             sid_covered_occ[sid] += 1
         for key, h, sid in mod_data.get('core_additions', []):
             sid_total_occ[sid] += 1
-            hit = by_slot_key.get((core_path, key))
+            hit = by_slot_key.get((MOD_LOCRES_ZH, key)) or by_slot_key.get((core_path, key))
             if hit and hit[0] == h:
                 src = strings[sid]['s']
                 if is_valid_translation(src, hit[1]):
+                    imported_slot_key[(MOD_LOCRES_ZH, key)] = hit[1]
                     imported_slot_key[(core_path, key)] = hit[1]
                     mem_candidates[sid].add(hit[1])
                     sid_covered_occ[sid] += 1
@@ -1998,7 +2036,12 @@ else:
 print(f'本轮核对与翻译统计: 已完成 {len(final_plan["selected_sids"]) - remaining_count:,}/{len(final_plan["selected_sids"]):,} 条 (待补 {remaining_count:,} 条)。')
 
 # %% pack_lib
-def build_pak_from_resources(name: str, resources: dict[str, dict[str, tuple[int, str]]], repak_bin: Path) -> Path:
+def build_pak_from_resources(
+    name: str,
+    resources: dict[str, dict[str, tuple[int, str]]],
+    repak_bin: Path,
+    extra_files: dict[str, bytes] | None = None,
+) -> Path:
     with tempfile.TemporaryDirectory(dir=LOCAL_CACHE) as tmp:
         tmp_path = Path(tmp)
         stage_dir = tmp_path / name.removesuffix('.pak')
@@ -2007,10 +2050,18 @@ def build_pak_from_resources(name: str, resources: dict[str, dict[str, tuple[int
             if rel.is_absolute() or '..' in rel.parts or rel.suffix != '.locres':
                 raise ValueError(f'非法资源路径: {rel_str}')
             save(stage_dir.joinpath(*rel.parts), rows)
+        for rel_str, raw_bytes in sorted((extra_files or {}).items()):
+            rel = PurePosixPath(rel_str)
+            if rel.is_absolute() or '..' in rel.parts or rel.suffix not in ('.uplugin', '.locmeta'):
+                raise ValueError(f'非法附加资源路径: {rel_str}')
+            target = stage_dir.joinpath(*rel.parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(raw_bytes)
         pak_tmp = tmp_path / name
         subprocess.run([str(repak_bin), 'pack', str(stage_dir), str(pak_tmp), '--version', 'V11', '--compression', 'Zlib', '-q'], check=True)
         listed = set(subprocess.check_output([str(repak_bin), 'list', str(pak_tmp)], text=True, encoding='utf-8').splitlines())
-        if listed != set(resources.keys()):
+        expected_paths = set(resources.keys()) | set((extra_files or {}).keys())
+        if listed != expected_paths:
             raise RuntimeError(f'{name} 内部路径校验失败')
         verify_dir = tmp_path / 'verify'
         subprocess.run([str(repak_bin), 'unpack', str(pak_tmp), '-o', str(verify_dir), '-q'], check=True)
@@ -2176,8 +2227,10 @@ def pack_outputs(
             new_zh = active_ai[sid]
         elif reuse_drive_tm and not forced and sid and sid in hist_ai and (not source or ok_ai(source, hist_ai[sid])):
             new_zh = hist_ai[sid]
-        elif use_imported_paks and not forced and (slot, key) in imported_raw_slot_key:
-            hit_h, hit_zh = imported_raw_slot_key[(slot, key)]
+        elif use_imported_paks and not forced and (
+            (slot, key) in imported_raw_slot_key or (MOD_LOCRES_ZH, key) in imported_raw_slot_key
+        ):
+            hit_h, hit_zh = imported_raw_slot_key.get((slot, key)) or imported_raw_slot_key[(MOD_LOCRES_ZH, key)]
             if hit_h == h and (not source or is_valid_translation(source, hit_zh)):
                 new_zh = hit_zh
         elif use_imported_paks and not forced and sid and sid in imported_text_mem and (not source or is_valid_translation(source, imported_text_mem[sid])):
@@ -2217,7 +2270,7 @@ def pack_outputs(
             dlc_resources[slot] = entries
         if missing_total and not allow_partial:
             raise RuntimeError(f'DLC 仍有 {missing_total} 条未翻译，且 ALLOW_PARTIAL_PACK=False。请重跑第 5 节。')
-        prev_dlc_pak = next((p for p in (OUTPUT_DIR / 'TSW7-ZH-DLC_P.pak', OUTPUT_DIR / 'TSW7-ZH-DLC.pak') if p.is_file()), None)
+        prev_dlc_pak = next((p for p in (OUTPUT_DIR / 'TSW7-ZH-DLC.pak', OUTPUT_DIR / 'TSW7-ZH-DLC_P.pak') if p.is_file()), None)
         if prev_dlc_pak is not None:
             old_paths = {
                 line.strip() for line in subprocess.check_output(
@@ -2230,10 +2283,10 @@ def pack_outputs(
                 f'保留 {len(old_paths & new_paths)} 张，新增 {len(new_paths - old_paths)} 张，'
                 f'自动移除 {len(old_paths - new_paths)} 张旧包多余表'
             )
-        built.append(build_pak_from_resources('TSW7-ZH-DLC_P.pak', dlc_resources, repak_bin))
+        built.append(build_pak_from_resources('TSW7-ZH-DLC.pak', dlc_resources, repak_bin))
 
-    # 2. Mods PAK (with persistent mod_state.json merging, dynamic re-resolution & uninstalled pruning)
-    if scope in ('all', 'mods') and bundle_mode in ('full', 'mods', 'mods_delta') and mod_tables.get('stock_core'):
+    # 2. Mods PAK (standalone TSW7_ZH_Mods .uplugin/.locmeta/.locres package — never touches CSXHeavyHaul.locres)
+    if scope in ('all', 'mods') and bundle_mode in ('full', 'mods', 'mods_delta') and (mod_tables.get('mods') or mod_tables.get('stock_core') or MOD_STATE_PATH.is_file()):
         prev_missing = missing_total
         state_mods = {}
         if bundle_mode == 'mods_delta' and merge_previous_mods and MOD_STATE_PATH.is_file():
@@ -2286,17 +2339,27 @@ def pack_outputs(
         )
         tmp_state.replace(MOD_STATE_PATH)
 
-        core_entries = {k: (h, text) for k, h, text in mod_tables['stock_core']}
+        stock_core_keys = {k for k, _, _ in mod_tables.get('stock_core', [])}
+        mod_zh_entries: dict[str, tuple[int, str]] = {}
+        mod_en_entries: dict[str, tuple[int, str]] = {}
         mod_resources = {}
         for mod_name, mstate in sorted(state_mods.items()):
             for slot, rows in mstate.get('native_tables', {}).items():
                 mod_resources.setdefault(slot, {}).update({r[0]: (r[1], r[-1]) for r in rows})
             for r in mstate.get('core_additions', []):
-                k, h, text = r[0], r[1], r[-1]
-                if k not in core_entries:
-                    core_entries[k] = (h, text)
-        mod_resources[core_path] = core_entries
-        built.append(build_pak_from_resources('TSW7-ZH-Mods_P.pak', mod_resources, repak_bin))
+                k, h = r[0], r[1]
+                zh_text = r[-1]
+                src_text = r[3] if len(r) >= 5 and r[3] else zh_text
+                if k not in stock_core_keys:
+                    mod_zh_entries[k] = (h, zh_text)
+                    mod_en_entries[k] = (h, src_text)
+        mod_resources[MOD_LOCRES_ZH] = mod_zh_entries
+        mod_resources[MOD_LOCRES_EN] = mod_en_entries
+        extra_files = {
+            MOD_UPLUGIN: build_mod_uplugin_bytes(),
+            MOD_LOCMETA: build_locmeta_bytes(MOD_PLUGIN_NAME, 'en'),
+        }
+        built.append(build_pak_from_resources('TSW7-ZH-Mods.pak', mod_resources, repak_bin, extra_files=extra_files))
 
     review_path = OUTPUT_DIR / 'review_report.csv'
     buf = io.StringIO(newline='')
