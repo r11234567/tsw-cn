@@ -762,14 +762,24 @@ def run_parallel_batches(batches_iter, worker_fn, total_items: int, slots: int, 
 
 # %% backend
 def stop_server():
-    if 'server' not in globals() or server.poll() is not None:
-        return
-    os.killpg(server.pid, __import__('signal').SIGTERM)
-    try:
-        server.wait(timeout=25)
-    except subprocess.TimeoutExpired:
-        os.killpg(server.pid, __import__('signal').SIGKILL)
-        server.wait()
+    if 'server' in globals() and server.poll() is None:
+        os.killpg(server.pid, __import__('signal').SIGTERM)
+        try:
+            server.wait(timeout=25)
+        except subprocess.TimeoutExpired:
+            os.killpg(server.pid, __import__('signal').SIGKILL)
+            server.wait()
+    if os.name == 'posix':
+        # Also reap orphan llama-server processes that survive a Colab "Restart session"
+        if subprocess.run(['pgrep', '-f', 'llama-server'], capture_output=True).returncode == 0:
+            subprocess.run(['pkill', '-TERM', '-f', 'llama-server'], capture_output=True)
+            for _ in range(10):
+                if subprocess.run(['pgrep', '-f', 'llama-server'], capture_output=True).returncode != 0:
+                    break
+                time.sleep(0.5)
+            else:
+                subprocess.run(['pkill', '-KILL', '-f', 'llama-server'], capture_output=True)
+            time.sleep(1.5)
 
 
 stop_server()
