@@ -82,6 +82,8 @@ def audit_paks(
     hard_counts = Counter()
     soft_counts = Counter()
     station_variants: dict[str, set[str]] = defaultdict(set)
+    resolved_by_sid: dict[str, str] = {}
+    sid_meta: dict[str, tuple[str, str, str, str]] = {}
     seen_hard_sids: set[str] = set()
     hard_rows: list[dict] = []
     soft_rows: list[dict] = []
@@ -109,6 +111,8 @@ def audit_paks(
         if sid is None:
             return
         src = strings[sid]['s']
+        resolved_by_sid[sid] = zh
+        sid_meta.setdefault(sid, (kind, pak_name, slot, key))
         parts = text_ops.decompose_service(src)
         if parts and ' — ' in zh:
             prefix = parts.get('lead_ws', '') + parts['prefix']
@@ -174,6 +178,21 @@ def audit_paks(
                 'issues': 'inconsistent_station', 'source': st, 'zh': ' | '.join(vs), 'hint': '站名译法不一致',
             })
 
+    canonical_stations = {st: next(iter(vs)) for st, vs in station_variants.items() if len(vs) == 1}
+    canonical_stations.setdefault('Strood', '斯特鲁德')
+    canonical_stations.setdefault('Marlow', '马洛')
+    drift_map = text_ops.find_station_consistency_issues(resolved_by_sid, strings, canonical_stations)
+    if drift_map:
+        soft_counts['station_drift'] += len(drift_map)
+        for sid, hints in drift_map.items():
+            if len(soft_rows) < 5000:
+                kind, pak_name, slot, key = sid_meta[sid]
+                soft_rows.append({
+                    'severity': 'WARN', 'kind': kind, 'pak': pak_name, 'slot': slot, 'key': key,
+                    'issues': 'station_drift', 'source': strings[sid]['s'], 'zh': resolved_by_sid[sid],
+                    'hint': '；'.join(hints),
+                })
+
     all_rows = struct_rows + hard_rows + soft_rows
     if out_csv is not None:
         out_csv.parent.mkdir(parents=True, exist_ok=True)
@@ -201,6 +220,9 @@ def _load_colab_namespace(
     scope: str = 'all',
     reuse_drive_tm: bool = True,
     prune_stale: bool = False,
+    ai_review: bool = False,
+    ai_review_scope: str = 'prose',
+    ai_review_min_chars: int = 35,
 ) -> dict:
     src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
     sections = {}
@@ -257,6 +279,8 @@ def _load_colab_namespace(
         'restore_template': text_ops.restore_template,
         'has_model_artifact': text_ops.has_model_artifact,
         'audit_translation': text_ops.audit_translation,
+        'check_sentence_drop': text_ops.check_sentence_drop,
+        'find_station_consistency_issues': text_ops.find_station_consistency_issues,
         'SCOPE': scope,
         'BUNDLE_MODE': 'full',
         'INPUT_ZIP': input_zip_name,
@@ -279,6 +303,11 @@ def _load_colab_namespace(
         'STATION_BATCH_ROWS': 20,
         'MAX_BATCH_CHARS': 1200,
         'USE_TEMPLATE_COMPRESSION': False,
+        'AI_REVIEW_ENABLED': ai_review,
+        'AI_REVIEW_SCOPE': ai_review_scope,
+        'AI_REVIEW_MIN_CHARS': ai_review_min_chars,
+        'AI_REVIEW_BATCH_ROWS': 8,
+        'AI_REVIEW_SKIP_DONE': True,
         'RESPONSE_FORMAT_MODE': 'llama.cpp',
         'TERM_OVERRIDES': {},
         'LOCAL_CACHE': local_cache,
@@ -292,6 +321,7 @@ def _load_colab_namespace(
         'STATION_TM_PATH': work_root / 'library' / 'station_tm.jsonl',
         'TEMPLATE_TM_PATH': work_root / 'library' / 'template_tm.jsonl',
         'MOD_STATE_PATH': work_root / 'library' / 'mod_state.json',
+        'AI_REVIEW_DONE_PATH': work_root / 'library' / 'ai_review_done.jsonl',
     }
     exec(sections['engine'], ns)
     exec(sections['pack_lib'], ns)
@@ -308,11 +338,17 @@ def audit_and_repair_workspace(
     run_tag: str = 'repair-auto',
     scope: str = 'all',
     prune_stale: bool = False,
+    ai_review: bool = False,
+    ai_review_scope: str = 'prose',
+    ai_review_min_chars: int = 35,
     pack: bool = True,
     repak_bin: Path | None = None,
 ) -> dict:
     """Audit Drive/workspace TM, repair defective/missing items if endpoint_url is given, purge bad TM lines, and optionally repack."""
-    ns = _load_colab_namespace(work_root, input_zip.name, run_tag, scope=scope, prune_stale=prune_stale)
+    ns = _load_colab_namespace(
+        work_root, input_zip.name, run_tag, scope=scope, prune_stale=prune_stale,
+        ai_review=ai_review, ai_review_scope=ai_review_scope, ai_review_min_chars=ai_review_min_chars,
+    )
     with ZipFile(input_zip) as zf:
         meta = json.loads(zf.read('meta.json'))
         glossary = json.loads(zf.read('glossary.json'))
@@ -335,6 +371,18 @@ def audit_and_repair_workspace(
             prune_stale=prune_stale,
             repak_bin=repak_bin,
         )
+        if ai_review:
+            res['ai_review'] = ns['run_ai_review'](
+                strings, dlc_tables, mod_tables, official_mem, glossary,
+                endpoint_url=endpoint_url.rstrip('/'),
+                model_name=model_name,
+                req_headers={},
+                active_slots=slots,
+                scope=scope,
+                review_scope=ai_review_scope,
+                min_chars=ai_review_min_chars,
+                repak_bin=repak_bin,
+            )
     else:
         before = ns['audit_current_state'](
             strings, dlc_tables, mod_tables, official_mem, glossary,
@@ -373,6 +421,9 @@ def main(argv=None):
     parser.add_argument('--run-tag', default='repair-20261213', help='本次返修记录的 RUN_TAG')
     parser.add_argument('--scope', default='all', choices=['all', 'dlc', 'mods'], help='核对/修补范围')
     parser.add_argument('--prune', action='store_true', help='修补后清理失效旧条目与坏缓存条目')
+    parser.add_argument('--ai-review', action='store_true', help='可选开启 AI 二审校对（需配合 --endpoint，查漏译/语境错译/地名漂移）')
+    parser.add_argument('--ai-review-scope', default='prose', choices=['prose', 'flagged', 'all'], help='AI 二审范围（默认 prose）')
+    parser.add_argument('--ai-review-min-chars', type=int, default=35, help='prose 模式下进入 AI 二审的最短英文字符数（默认 35）')
     parser.add_argument('--no-pack', action='store_true', help='仅核对修补 TM，不重打 .pak')
     args = parser.parse_args(argv)
 
@@ -399,6 +450,9 @@ def main(argv=None):
         run_tag=args.run_tag,
         scope=args.scope,
         prune_stale=args.prune,
+        ai_review=args.ai_review,
+        ai_review_scope=args.ai_review_scope,
+        ai_review_min_chars=args.ai_review_min_chars,
         pack=not args.no_pack,
     )
     print(f"输出文件: {[str(p) for p in res['built_paks']]}")

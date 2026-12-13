@@ -305,9 +305,73 @@ _REASON_HINTS = {
     'truncated_formation': '编组名称在“+”或括号处截断，丢失车厢或编组状态后缀',
     'number_dropped': '丢失了原文中的关键数字/年份/车号（如年代、编号、速度或指令数字）',
     'inline_untranslated': '中文句子中夹杂未翻译的普通英文单词',
+    'sentence_dropped': '英文包含多句但中文译文明显漏翻整句',
     'untranslated_station': '站名/地名原文原样未翻译',
     'untranslated_prose': '英文句子原样未翻译',
 }
+
+_SENT_ABBREV_RE = re.compile(
+    r'(?:F\.L\.T|C\.S|P\.S|T\.M\.D|M\.D|N\.Y|hl\.\s*n)\.|'
+    r'\b(?:No|St|Mr|Mrs|Dr|Hbf|Bf|Jn|Dep|Arr|Plt|Stn|Rd|Ave|Inc|Ltd|Co|Ft|Mt)\.',
+    re.I,
+)
+_DECIMAL_RE = re.compile(r'\d+\.\d+')
+_ELLIPSIS_RE = re.compile(r'\.{2,}|…+')
+_EN_SENT_END_RE = re.compile(r'[.!?]+(?:\s+|$)')
+_ZH_SENT_END_RE = re.compile(r'[。！？.!?]+')
+_CANON_STATION_NAME_RE = re.compile(r"^[A-Za-zÀ-ÖØ-öø-ÿ][A-Za-zÀ-ÖØ-öø-ÿ\s'’.-]{3,}$")
+
+
+def check_sentence_drop(source: str, target: str, *, max_ratio: float = 0.28) -> bool:
+    """Detect multi-sentence English sources where whole sentences appear omitted in Chinese."""
+    if not source or not target:
+        return False
+    ss = source.strip()
+    zs = target.strip()
+    if len(ss) < 60:
+        return False
+    src_clean = _ELLIPSIS_RE.sub(' ', _DECIMAL_RE.sub('0', _SENT_ABBREV_RE.sub('ABBR', TOKEN.sub(' ', ss))))
+    tgt_clean = _ELLIPSIS_RE.sub(' ', _DECIMAL_RE.sub('0', TOKEN.sub(' ', zs)))
+    en_sents = len(_EN_SENT_END_RE.findall(src_clean))
+    zh_sents = len(_ZH_SENT_END_RE.findall(tgt_clean))
+    return en_sents >= 3 and zh_sents <= en_sents - 2 and (len(zs) / max(len(ss), 1)) < max_ratio
+
+
+def find_station_consistency_issues(
+    resolved_map: dict[str, str],
+    strings: dict,
+    canonical_stations: dict[str, str],
+) -> dict[str, list[str]]:
+    """Find prose translations that mention a canonical English station/place without using its standard Chinese name."""
+    compiled: list[tuple[re.Pattern, str, str, str]] = []
+    for en, zh in canonical_stations.items():
+        en_s = en.strip()
+        zh_s = zh.strip()
+        if len(en_s) < 5 or len(zh_s) < 2 or not _CANON_STATION_NAME_RE.fullmatch(en_s):
+            continue
+        if not HAN.search(zh_s):
+            continue
+        zh_core = zh_s[:-1] if zh_s.endswith('站') and len(zh_s) >= 3 else zh_s
+        compiled.append((re.compile(r'(?<!\w)' + re.escape(en_s) + r'(?!\w)'), en_s, zh_s, zh_core))
+
+    if not compiled:
+        return {}
+
+    issues: dict[str, list[str]] = {}
+    for sid, zh in resolved_map.items():
+        rec = strings.get(sid)
+        if not rec or not zh:
+            continue
+        src = rec['s']
+        if len(src) < 35 or decompose_service(src) is not None:
+            continue
+        hints: list[str] = []
+        for pat, en_s, zh_s, zh_core in compiled:
+            if pat.search(src) and zh_core not in zh and en_s not in zh:
+                hints.append(f'{en_s} 建议统一为“{zh_s}”')
+        if hints:
+            issues[sid] = hints[:5]
+    return issues
 
 
 def has_model_artifact(target: str) -> bool:
@@ -384,6 +448,9 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
             reasons.append('domain_mistranslation')
             break
 
+    if check_sentence_drop(ss, zs, max_ratio=0.22):
+        reasons.append('sentence_dropped')
+
     return reasons
 
 
@@ -434,4 +501,6 @@ def audit_translation(source: str, target: str) -> list[str]:
     for tag in hard_rejection_reasons(source, target):
         if tag not in issues and tag != 'invalid_basic':
             issues.append(tag)
+    if 'sentence_dropped' not in issues and check_sentence_drop(source, target, max_ratio=0.28):
+        issues.append('sentence_dropped')
     return issues

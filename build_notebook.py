@@ -52,6 +52,7 @@ def build():
     3. **只更新了几个 Mod**：在本机运行 `python extract_pack.py --only-mods <Mod名>` 或 `--changed-mods`，上传生成的 Delta ZIP 并保持 `MERGE_PREVIOUS_MODS = True`，即可只翻新 Mod、自动同步清理已卸载 Mod 与纠偏，并合并输出完整 `TSW7-ZH-Mods_P.pak`。
     4. **指定 DLC 强制重译 / 删除排除 / 库清理**：设置 `FORCE_RETRANSLATE_PAKS = ['Neckartalbahn']`、`EXCLUDE_DLC_PAKS = [...]`、`PRUNE_LIBRARY_TO_CURRENT = True`（清理前自动备份 `.jsonl.bak`）。
     5. **只拼装 `imports/*.pak` 或手工修改 `manual_overrides.csv`**：运行第 1、2 节后**直接跳到第 6 节**即可无 GPU 秒级重打 PAK 并输出变动表对比与 QA 复核表。
+    6. **可选开启 AI 二审校对（语义级核对 `HEADLIGHTS`/`Switches` 等上下文错译与漏句）**：默认 `AI_REVIEW_ENABLED = False`；设 `AI_REVIEW_ENABLED = True` 并选 `AI_REVIEW_SCOPE = 'prose'`（推荐：长句/教程/简介+告警项）或 `'flagged'`（仅审告警/地名漂移项）或 `'all'`，支持 `library/ai_review_done.jsonl` 断点续审且修改明细写入 `outputs/ai_review_changes.csv`。
     ''')
 
     cell_specs = [

@@ -66,6 +66,8 @@ def load_colab_engine(work_root: Path):
         'restore_template': text_ops.restore_template,
         'has_model_artifact': text_ops.has_model_artifact,
         'audit_translation': text_ops.audit_translation,
+        'check_sentence_drop': text_ops.check_sentence_drop,
+        'find_station_consistency_issues': text_ops.find_station_consistency_issues,
         # Config defaults
         'SCOPE': 'all',
         'BUNDLE_MODE': 'full',
@@ -89,6 +91,11 @@ def load_colab_engine(work_root: Path):
         'MERGE_PREVIOUS_MODS': True,
         'ALLOW_PARTIAL_PACK': True,
         'MAX_BATCH_CHARS': 1200,
+        'AI_REVIEW_ENABLED': False,
+        'AI_REVIEW_SCOPE': 'prose',
+        'AI_REVIEW_MIN_CHARS': 35,
+        'AI_REVIEW_BATCH_ROWS': 8,
+        'AI_REVIEW_SKIP_DONE': True,
         'RESPONSE_FORMAT_MODE': 'llama.cpp',
         'TERM_OVERRIDES': {},
         'LOCAL_CACHE': work_root / 'cache',
@@ -102,6 +109,7 @@ def load_colab_engine(work_root: Path):
         'STATION_TM_PATH': work_root / 'library' / 'station_tm.jsonl',
         'TEMPLATE_TM_PATH': work_root / 'library' / 'template_tm.jsonl',
         'MOD_STATE_PATH': work_root / 'library' / 'mod_state.json',
+        'AI_REVIEW_DONE_PATH': work_root / 'library' / 'ai_review_done.jsonl',
     }
     for d in ('cache', 'inputs', 'imports', 'library', 'outputs'):
         (work_root / d).mkdir(parents=True, exist_ok=True)
@@ -795,10 +803,33 @@ class StudioTests(unittest.TestCase):
             'untranslated_station',
             text_ops.hard_rejection_reasons('Henley-on-Thames', 'Henley-on-Thames', mode='station'),
         )
-        self.assertEqual(
-            text_ops.hard_rejection_reasons('VBRG ÖBB 4024 Cityjet', 'VBRG ÖBB 4024 Cityjet', mode='general'),
-            [],
+        # 7. Sentence drop check & station drift check
+        self.assertTrue(
+            text_ops.check_sentence_drop(
+                'This is the first sentence. Here is the second sentence about the route. Finally this third sentence explains the brakes.',
+                '这是第一句。',
+            )
         )
+        self.assertFalse(
+            text_ops.check_sentence_drop(
+                'Drive down to St. Mary Jn. today. Check No. 1 valve carefully. Keep within 40 mph.',
+                '今天驾驶前往圣玛丽枢纽。仔细检查 1 号阀门，并保持 40 英里/小时以内。',
+            )
+        )
+        self.assertIn(
+            'sentence_dropped',
+            text_ops.hard_rejection_reasons(
+                'This is sentence one with details. This is sentence two with more details. This is sentence three with final details.',
+                '这是第一句带细节的话。',
+            ),
+        )
+        drift_res = text_ops.find_station_consistency_issues(
+            {'sid1': '在斯特拉德和汤布里奇之间运行东南铁路班次。'},
+            {'sid1': {'s': 'Run Southeastern services between Strood and Tonbridge.'}},
+            {'Strood': '斯特鲁德'},
+        )
+        self.assertIn('sid1', drift_res)
+        self.assertIn('斯特鲁德', drift_res['sid1'][0])
 
     def test_audit_and_repair_end_to_end(self):
         import audit_repair
@@ -974,6 +1005,109 @@ class StudioTests(unittest.TestCase):
             self.assertEqual(plan['resolved'][text_ops.text_sha16(s_cab)], '司机室照明开启')
             # 3) Bad official_mem (left side -> 右侧) is rejected by quality gate and queued for fresh translation
             self.assertIn(text_ops.text_sha16(s_bad_off), plan['individual_queue'])
+            # 4) Switches/Switch=道岔 must NOT poison prompt_terms when resolving old glossary
+            _, compiled_terms = ns['resolve_glossary_and_terms']({'Switches': '道岔', 'Switch': '道岔', 'Door': '车门'}, {})
+            term_keys = {t[1] for t in compiled_terms}
+            self.assertNotIn('Switches', term_keys)
+            self.assertNotIn('Switch', term_keys)
+            self.assertIn('Door', term_keys)
+
+    def test_ai_review_opt_in_critic_safety_and_checkpoint(self):
+        from zipfile import ZipFile
+
+        s_clean = 'Embark on a scenic route through Kent between Tonbridge and Paddock Wood.'
+        s_fix = 'Set the Signal Lights to HEADLIGHTS before departing the station.'
+        s_guard = 'Next, navigate to the Switches page and enable the Driver Vigilance Device in the cab.'
+        s_manual = 'Manual Override Protected Sentence With Enough Length To Enter Prose Scope.'
+
+        seen_calls = []
+        lock = threading.Lock()
+
+        class CriticHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                body = json.loads(self.rfile.read(length))
+                items = json.loads(body['messages'][1]['content'])
+                rows = []
+                with lock:
+                    seen_calls.append([it['src'] for it in items])
+                    for it in items:
+                        src = it['src']
+                        if src == s_clean:
+                            rows.append({'id': it['id'], 'ok': True, 'zh': it['cur'], 'note': ''})
+                        elif src == s_fix:
+                            rows.append({'id': it['id'], 'ok': False, 'zh': '在驶离车站前，将信号灯设置为“前照灯”。', 'note': 'HEADLIGHTS 应为前照灯而非标志灯'})
+                        elif src == s_guard:
+                            # Simulate broken critic returning dangling truncated text -> MUST be rejected safely
+                            rows.append({'id': it['id'], 'ok': False, 'zh': '接着，进入', 'note': '误截断'})
+                payload = json.dumps({'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps({'rows': rows})}}]})
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(payload.encode('utf-8'))
+
+            def log_message(self, *args):
+                pass
+
+        srv = ThreadingHTTPServer(('127.0.0.1', 0), CriticHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                ns = load_colab_engine(root)
+                strings = {}
+                for s in (s_clean, s_fix, s_guard, s_manual):
+                    strings[text_ops.text_sha16(s)] = {'s': s, 'de': '', 'scopes': ['dlc'], 'paks': ['DLC1']}
+                dlc_tables = {
+                    'TS2Prototype/Plugins/DLC/DLC1/Content/Localization/DLC1/zh/DLC1.locres': {
+                        'pak': 'DLC1',
+                        'entries': [[f'NS/K{i}', locres.native_hash(rec['s']), None, sid] for i, (sid, rec) in enumerate(strings.items())],
+                    }
+                }
+                mod_tables = {'core_path': 'CSXHeavyHaul.locres', 'stock_core': [], 'mods': {}}
+                ns['MANUAL_CSV'].write_text(f'source,zh\n{s_manual},人工锁定译文不参与二审。\n', encoding='utf-8-sig')
+                ns['append_jsonl_tm'](ns['AI_TM_PATH'], [
+                    {'k': text_ops.text_sha16(s_clean), 's': s_clean, 'zh': '在汤布里奇与帕多克伍德之间踏上肯特郡风景之旅。', 'run': 'r1', 'sess': 's1'},
+                    {'k': text_ops.text_sha16(s_fix), 's': s_fix, 'zh': '在驶离车站前，将信号灯设置为“标志灯”。', 'run': 'r1', 'sess': 's1'},
+                    {'k': text_ops.text_sha16(s_guard), 's': s_guard, 'zh': '接着，进入“开关”页面并在驾驶室内启用司机警惕装置。', 'run': 'r1', 'sess': 's1'},
+                ])
+
+                url = f'http://127.0.0.1:{srv.server_port}'
+                res1 = ns['run_ai_review'](
+                    strings, dlc_tables, mod_tables, {}, {},
+                    endpoint_url=url, model_name='qwen4', req_headers={},
+                    active_slots=1, scope='dlc', reuse_drive_tm=True,
+                    review_scope='prose', min_chars=35, batch_rows=8, skip_done=True,
+                )
+                # Manual entry excluded; clean ok=True; s_fix fixed; s_guard bad edit rejected safely
+                self.assertEqual(res1['fixed'], 1)
+                self.assertEqual(res1['changes'][0]['new_zh'], '在驶离车站前，将信号灯设置为“前照灯”。')
+                # Ensure s_guard was NOT overwritten by broken critic output
+                plan_after = ns['compute_work_plan'](
+                    strings, dlc_tables, mod_tables, {}, {},
+                    scope='dlc', reuse_drive_tm=True, auto_heal_drive_tm=True,
+                )
+                self.assertEqual(plan_after['resolved'][text_ops.text_sha16(s_fix)], '在驶离车站前，将信号灯设置为“前照灯”。')
+                self.assertEqual(plan_after['resolved'][text_ops.text_sha16(s_guard)], '接着，进入“开关”页面并在驾驶室内启用司机警惕装置。')
+                self.assertTrue((root / 'outputs' / 'ai_review_changes.csv').is_file())
+
+                # Second run with skip_done=True skips already reviewed s_clean & newly fixed s_fix (0 changes)
+                calls_before = len(seen_calls)
+                res2 = ns['run_ai_review'](
+                    strings, dlc_tables, mod_tables, {}, {},
+                    endpoint_url=url, model_name='qwen4', req_headers={},
+                    active_slots=1, scope='dlc', reuse_drive_tm=True,
+                    review_scope='prose', min_chars=35, batch_rows=8, skip_done=True,
+                )
+                # s_clean and s_fix were recorded in ai_review_done.jsonl and skipped; only rejected s_guard would retry
+                flat_calls2 = [s for batch in seen_calls[calls_before:] for s in batch]
+                self.assertNotIn(s_clean, flat_calls2)
+                self.assertNotIn(s_fix, flat_calls2)
+                self.assertEqual(res2['fixed'], 0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == '__main__':

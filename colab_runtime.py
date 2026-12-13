@@ -28,6 +28,14 @@ BATCH_ROWS = 10
 STATION_BATCH_ROWS = 20
 MAX_BATCH_CHARS = 1200
 PREVIEW_ROWS = 12
+
+# --- AI 二审校对（可选触发，默认关闭；Colab 算力充裕时开启做语境级深度核对与纠错） ---
+AI_REVIEW_ENABLED = False      # True: 开启 Qwen4 独立审校员二次核对；False(默认): 跳过二审，仅跑硬伤自动返修
+AI_REVIEW_SCOPE = 'prose'      # 'prose'(推荐: 长句/教程/简介/故障提示+告警项, L4约5~8分钟) | 'flagged'(仅审告警/地名漂移项, 约1分钟) | 'all'(全量非班次文本)
+AI_REVIEW_MIN_CHARS = 35       # 'prose' 模式下进入二审的最短英文字符数（自动跳过纯站名班次）
+AI_REVIEW_BATCH_ROWS = 8       # 二审每批条数（小批量保证审校精度）
+AI_REVIEW_SKIP_DONE = True     # True: 跳过 library/ai_review_done.jsonl 中已审过的条目（支持断线续审）
+
 TERM_OVERRIDES = {}  # 例如 {'Strood': '斯特鲁德'}
 SAVE_TO_DRIVE = True
 LOCAL_WORK_DIR = '.'
@@ -87,6 +95,7 @@ AI_TM_PATH = LIB_DIR / 'ai_tm.jsonl'
 STATION_TM_PATH = LIB_DIR / 'station_tm.jsonl'
 TEMPLATE_TM_PATH = LIB_DIR / 'template_tm.jsonl'
 MOD_STATE_PATH = LIB_DIR / 'mod_state.json'
+AI_REVIEW_DONE_PATH = LIB_DIR / 'ai_review_done.jsonl'
 
 if SCOPE not in ('all', 'dlc', 'mods'):
     raise ValueError('SCOPE 请选择 all、dlc 或 mods。')
@@ -191,6 +200,9 @@ BUILTIN_TERM_OVERRIDES = {
     'West Coast Main Line': '西海岸干线',
     'Henley-on-Thames': '泰晤士河畔亨利',
     'Stockport': '斯托克波特',
+    'Strood': '斯特鲁德',
+    'Marlow': '马洛',
+    'Headlights': '前照灯',
 }
 
 _TM_LOCK = threading.Lock()
@@ -489,6 +501,8 @@ def resolve_glossary_and_terms(
     for en, zh in glossary.items():
         en_s, zh_s = en.strip(), zh.strip()
         if not en_s or not zh_s or en_s == 'Class':
+            continue
+        if en_s in ('Switch', 'Switches') and zh_s == '道岔':
             continue
         off_zh = official_mem.get(text_sha16(en_s)) if (reuse_official_tm and official_mem) else None
         if off_zh and en_s not in override_keys:
@@ -1360,6 +1374,365 @@ def run_audit_and_repair(
     return {'before': before, 'after': after, 'compacted': compacted}
 
 
+SYSTEM_CRITIC = (
+    '你是《模拟火车世界 7》资深铁路本地化审校员。请逐条对照原文 src（参考德文 ref）与当前简体中文译文 cur：\n'
+    '检查是否存在：1) 漏译整句或重要定语/数字；2) 语境级误译（如 HEADLIGHTS 错译为标志灯而非前照灯、车载屏幕 Switches 页面错译为道岔而非开关、MU 错译为动车组而非重联、左右方位翻反）；\n'
+    '3) 中文句中夹杂未翻译英文单词、人名地名与 hint 提示不统一、或明显生硬机翻。\n'
+    '若 cur 已经准确、完整、自然：设 ok=true，zh 原样返回 cur，note 留空。\n'
+    '仅当 cur 确实存在上述错误或明显可改善缺陷时：设 ok=false，在 zh 输出修正后的完整简体中文（严禁使用英文半角双引号 "，改用“”或《》，所有 ⟦T数字⟧ 原样按顺序保留），并在 note 用一句简短中文说明修改原因。'
+)
+
+REVIEW_SCHEMA = {
+    'type': 'object',
+    'properties': {
+        'rows': {
+            'type': 'array',
+            'items': {
+                'type': 'object',
+                'properties': {
+                    'id': {'type': 'integer'},
+                    'ok': {'type': 'boolean'},
+                    'zh': {'type': 'string'},
+                    'note': {'type': 'string'},
+                },
+                'required': ['id', 'ok', 'zh', 'note'],
+                'additionalProperties': False,
+            },
+        }
+    },
+    'required': ['rows'],
+    'additionalProperties': False,
+}
+
+
+def llm_review_batch(
+    items: list[dict],
+    system_prompt: str,
+    endpoint_url: str,
+    model_name: str,
+    req_headers: dict,
+    response_format_mode: str | None = None,
+    temperature: float = 0.15,
+) -> dict[int, dict]:
+    fmt_mode = response_format_mode or globals().get('RESPONSE_FORMAT_MODE', 'llama.cpp')
+    response_format = (
+        {'type': 'json_schema', 'json_schema': {'name': 'tsw_critic_review', 'schema': REVIEW_SCHEMA, 'strict': True}}
+        if fmt_mode == 'openai'
+        else {'type': 'json_schema', 'schema': REVIEW_SCHEMA}
+    )
+    payload = {
+        'model': model_name,
+        'temperature': temperature,
+        'max_tokens': 3200,
+        'chat_template_kwargs': {'enable_thinking': False},
+        'response_format': response_format,
+        'messages': [
+            {'role': 'system', 'content': system_prompt},
+            {'role': 'user', 'content': json.dumps(items, ensure_ascii=False)},
+        ],
+    }
+
+    backoffs = (2, 5, 10)
+    resp = None
+    for attempt in range(len(backoffs) + 1):
+        if 'server' in globals() and globals()['server'].poll() is not None:
+            raise RuntimeError('推理服务进程已意外退出，请重跑第 3 节后继续。')
+        try:
+            resp = _get_http_session().post(
+                endpoint_url + '/v1/chat/completions', headers=req_headers, timeout=(10, 600), json=payload
+            )
+            if resp.status_code in (429, 500, 502, 503, 504) and attempt < len(backoffs):
+                time.sleep(backoffs[attempt])
+                continue
+            break
+        except (requests.Timeout, requests.ConnectionError):
+            if 'server' in globals() and globals()['server'].poll() is not None:
+                raise RuntimeError('推理服务进程已意外退出，请重跑第 3 节后继续。')
+            if attempt >= len(backoffs):
+                raise
+            time.sleep(backoffs[attempt])
+
+    assert resp is not None
+    if resp.status_code in (400, 422) and not re.search(r'context|maximum|length|tokens|max_tokens', resp.text, re.I):
+        raise RuntimeError(f'审校接口拒绝请求 ({resp.status_code}): {resp.text[-1200:]}')
+    resp.raise_for_status()
+    choice = resp.json()['choices'][0]
+    if choice.get('finish_reason') == 'length':
+        return {}
+    data = json.loads(choice['message']['content'])
+    out = {}
+    for row in data.get('rows', []):
+        pos = row.get('id')
+        ok = row.get('ok')
+        zh = row.get('zh')
+        note = row.get('note', '')
+        if type(pos) is int and 0 <= pos < len(items) and isinstance(ok, bool) and isinstance(zh, str):
+            out[pos] = {'ok': ok, 'zh': zh.strip(), 'note': note.strip() if isinstance(note, str) else ''}
+    return out
+
+
+def load_review_done(path: Path | None = None) -> set[tuple[str, str]]:
+    """Return set of (sid, cur_zh_sha16) pairs already verified by AI pass-2 review."""
+    p = path or AI_REVIEW_DONE_PATH
+    done: set[tuple[str, str]] = set()
+    if not p.is_file():
+        return done
+    for line in p.read_text(encoding='utf-8').splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            rec = json.loads(s)
+            k, h = rec.get('k'), rec.get('h')
+            if isinstance(k, str) and isinstance(h, str):
+                done.add((k, h))
+        except Exception:
+            continue
+    return done
+
+
+def append_review_done(records: list[dict], path: Path | None = None) -> None:
+    if not records:
+        return
+    append_jsonl_tm(path or AI_REVIEW_DONE_PATH, records)
+
+
+def select_ai_review_candidates(
+    plan: dict,
+    strings: dict,
+    *,
+    scope: str = 'prose',
+    min_chars: int = 35,
+    skip_done: bool = True,
+    done_path: Path | None = None,
+) -> tuple[list[str], dict[str, list[str]], dict[str, list[str]]]:
+    """Select candidate sids for pass-2 AI Critic Review and gather per-sid QA/station-drift hints."""
+    canonical_stations = {}
+    for en, zh in BUILTIN_TERM_OVERRIDES.items():
+        if en in ('Strood', 'Marlow', 'Stockport', 'Henley-on-Thames', 'Carlisle N.Y.', 'Carlisle New Yard', 'Grain Oil Terminal', 'West Coast Main Line'):
+            canonical_stations[en] = zh
+    for ep_id, ep in plan['station_texts'].items():
+        if ep_id in plan['station_resolved']:
+            canonical_stations[ep] = plan['station_resolved'][ep_id]
+
+    drift_map = find_station_consistency_issues(plan['resolved'], strings, canonical_stations)
+    done_set = load_review_done(done_path) if skip_done else set()
+
+    candidates: list[str] = []
+    hints_by_sid: dict[str, list[str]] = {}
+    for sid in plan['selected_sids']:
+        if sid not in plan['resolved']:
+            continue
+        if plan['resolved_layers'].get(sid) == 'manual_override':
+            continue
+        src = strings[sid]['s']
+        cur = plan['resolved'][sid]
+        if skip_done and (sid, text_sha16(cur)) in done_set:
+            continue
+
+        soft = audit_translation(src, cur)
+        drifts = drift_map.get(sid, [])
+        is_flagged = bool(soft or drifts)
+        is_service = decompose_service(src) is not None
+
+        if scope == 'flagged':
+            include = is_flagged
+        elif scope == 'prose':
+            include = is_flagged or (not is_service and len(src.strip()) >= min_chars)
+        elif scope == 'all':
+            include = is_flagged or (not is_service)
+        else:
+            raise ValueError(f'无效的 AI_REVIEW_SCOPE: {scope!r} (可选 prose / flagged / all)')
+
+        if not include:
+            continue
+        candidates.append(sid)
+        hints = list(drifts)
+        if soft:
+            hints.append('规则告警: ' + '|'.join(soft))
+        if hints:
+            hints_by_sid[sid] = hints
+    return candidates, hints_by_sid, drift_map
+
+
+def _review_with_bisect(
+    ids: list[str],
+    build_row_fn,
+    validate_fn,
+    endpoint_url: str,
+    model_name: str,
+    req_headers: dict,
+    retry: bool = True,
+) -> dict[str, dict]:
+    payloads = []
+    tokens_list = []
+    for pos, item_id in enumerate(ids):
+        row, tok = build_row_fn(item_id, pos)
+        payloads.append(row)
+        tokens_list.append(tok)
+
+    answers: dict[str, dict] = {}
+    try:
+        raw = llm_review_batch(payloads, SYSTEM_CRITIC, endpoint_url, model_name, req_headers)
+        for pos, res in raw.items():
+            item_id = ids[pos]
+            checked = validate_fn(item_id, res, tokens_list[pos])
+            if checked is not None:
+                answers[item_id] = checked
+    except requests.HTTPError as err:
+        if err.response is not None and err.response.status_code not in (400, 413, 422):
+            raise
+    except (ValueError, KeyError, TypeError, IndexError):
+        pass
+
+    missing = [item_id for item_id in ids if item_id not in answers]
+    if len(missing) > 1:
+        mid = len(missing) // 2
+        answers.update(_review_with_bisect(missing[:mid], build_row_fn, validate_fn, endpoint_url, model_name, req_headers))
+        answers.update(_review_with_bisect(missing[mid:], build_row_fn, validate_fn, endpoint_url, model_name, req_headers))
+    elif missing and (len(ids) > 1 or retry):
+        answers.update(_review_with_bisect(missing, build_row_fn, validate_fn, endpoint_url, model_name, req_headers, retry=False))
+    return answers
+
+
+def run_ai_review(
+    strings: dict,
+    dlc_tables: dict,
+    mod_tables: dict,
+    official_mem: dict,
+    glossary: dict,
+    *,
+    endpoint_url: str,
+    model_name: str,
+    req_headers: dict,
+    active_slots: int = 1,
+    review_scope: str | None = None,
+    min_chars: int | None = None,
+    batch_rows: int | None = None,
+    skip_done: bool | None = None,
+    scope: str = SCOPE,
+    reuse_drive_tm: bool = True,
+    reuse_official_tm: bool = REUSE_OFFICIAL_TM,
+    use_glossary_exact: bool = USE_GLOSSARY_EXACT,
+    use_imported_paks: bool = USE_IMPORTED_PAKS,
+    force_retranslate_paks: list[str] = FORCE_RETRANSLATE_PAKS,
+    resume_current_run: bool = RESUME_CURRENT_RUN,
+    run_tag: str = RUN_TAG,
+    session_id: str = SESSION_ID,
+    term_overrides: dict | None = None,
+    repak_bin: Path | None = None,
+    tqdm_cls=None,
+) -> dict:
+    """Opt-in Pass-2 AI Critic Review: inspects existing translations in context and fixes semantic/contextual errors safely."""
+    r_scope = review_scope or globals().get('AI_REVIEW_SCOPE', 'prose')
+    r_min_chars = int(globals().get('AI_REVIEW_MIN_CHARS', 35) if min_chars is None else min_chars)
+    r_batch = int(globals().get('AI_REVIEW_BATCH_ROWS', 8) if batch_rows is None else batch_rows)
+    r_skip = bool(globals().get('AI_REVIEW_SKIP_DONE', True) if skip_done is None else skip_done)
+
+    plan = compute_work_plan(
+        strings, dlc_tables, mod_tables, official_mem, glossary,
+        scope=scope,
+        reuse_drive_tm=reuse_drive_tm,
+        auto_heal_drive_tm=True,
+        reuse_official_tm=reuse_official_tm,
+        use_glossary_exact=use_glossary_exact,
+        use_imported_paks=use_imported_paks,
+        force_retranslate_paks=force_retranslate_paks,
+        resume_current_run=resume_current_run,
+        run_tag=run_tag,
+        session_id=session_id,
+        term_overrides=term_overrides,
+        repak_bin=repak_bin,
+    )
+    candidates, hints_by_sid, drift_map = select_ai_review_candidates(
+        plan, strings, scope=r_scope, min_chars=r_min_chars, skip_done=r_skip
+    )
+    print(f'[AI二审启动] scope={r_scope} | 待审校 {len(candidates):,} 条 (地名统一提醒 {len(drift_map):,} 条)...')
+
+    changes: list[dict] = []
+    reviewed_total = 0
+
+    if candidates:
+        prompt_terms = plan['prompt_terms']
+
+        def _rev_row(sid, pos):
+            rec = strings[sid]
+            src_masked, src_saved = mask_protected(rec['s'])
+            cur_raw = plan['resolved'][sid]
+            cur_masked, _ = mask_protected(cur_raw)
+            row = {'id': pos, 'src': src_masked, 'cur': cur_masked}
+            if rec.get('de'):
+                row['ref'] = rec['de']
+            terms = {term: zh for pat, term, zh in prompt_terms if pat.search(rec['s'])}
+            if terms:
+                row['terms'] = terms
+            if sid in hints_by_sid:
+                row['hint'] = '；'.join(hints_by_sid[sid])
+            return row, (src_saved, cur_raw)
+
+        def _rev_val(sid, res, tok):
+            src_saved, cur_raw = tok
+            src = strings[sid]['s']
+            if res['ok']:
+                return {'ok': True, 'zh': cur_raw, 'note': ''}
+            fixed = unmask_protected(res['zh'], src_saved)
+            if not fixed:
+                return None
+            if fixed.strip() == cur_raw.strip():
+                return {'ok': True, 'zh': cur_raw, 'note': ''}
+            if not is_acceptable_translation(src, fixed, mode='general'):
+                return None
+            return {'ok': False, 'zh': fixed, 'note': res['note'] or 'AI二审修正'}
+
+        def _rev_worker(batch):
+            nonlocal reviewed_total
+            ans = _review_with_bisect(batch, _rev_row, _rev_val, endpoint_url, model_name, req_headers)
+            now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
+            tm_updates = []
+            done_records = []
+            local_changes = []
+            for sid, res in ans.items():
+                final_zh = res['zh']
+                done_records.append({'k': sid, 'h': text_sha16(final_zh), 'ok': res['ok'], 'run': run_tag, 'ts': now_iso})
+                if not res['ok']:
+                    old_zh = plan['resolved'][sid]
+                    tm_updates.append({
+                        'k': sid, 's': strings[sid]['s'], 'zh': final_zh,
+                        'stage': 'ai_review', 'note': res['note'],
+                        'run': run_tag, 'sess': session_id, 'model': model_name, 'ts': now_iso,
+                    })
+                    local_changes.append({
+                        'sid': sid, 'note': res['note'],
+                        'source': strings[sid]['s'], 'old_zh': old_zh, 'new_zh': final_zh,
+                    })
+            if tm_updates:
+                append_jsonl_tm(AI_TM_PATH, tm_updates)
+            if done_records:
+                append_review_done(done_records)
+            with _TM_LOCK:
+                reviewed_total += len(ans)
+                changes.extend(local_changes)
+
+        run_parallel_batches(
+            make_batches(candidates, _rev_row, r_batch, max_chars=1400),
+            _rev_worker,
+            len(candidates),
+            active_slots,
+            'AI 二审校对',
+            tqdm_cls=tqdm_cls,
+        )
+
+    changes_csv = OUTPUT_DIR / 'ai_review_changes.csv'
+    buf = io.StringIO(newline='')
+    w = csv.DictWriter(buf, ['sid', 'note', 'source', 'old_zh', 'new_zh'])
+    w.writeheader()
+    w.writerows(changes)
+    changes_csv.parent.mkdir(parents=True, exist_ok=True)
+    changes_csv.write_bytes(buf.getvalue().encode('utf-8-sig'))
+    print(f'[AI二审完成] 共审校 {reviewed_total:,} 条 | 修正 {len(changes):,} 条 | 地名漂移提示 {len(drift_map):,} 条 | 变更明细: {changes_csv}')
+    return {'reviewed': reviewed_total, 'fixed': len(changes), 'changes': changes, 'station_drift_count': len(drift_map), 'changes_csv': changes_csv}
+
+
 # %% backend
 def stop_server():
     if 'server' in globals() and server.poll() is None:
@@ -1607,8 +1980,21 @@ audit_repair_res = run_audit_and_repair(
     prune_stale=bool(globals().get('PRUNE_LIBRARY_TO_CURRENT', False)),
     tqdm_cls=tqdm,
 )
-final_plan = audit_repair_res['after']['plan']
-remaining_count = audit_repair_res['after']['unresolved_count']
+ai_review_res = None
+if globals().get('AI_REVIEW_ENABLED', False):
+    ai_review_res = run_ai_review(
+        STRINGS, DLC_TABLES, MOD_TABLES, OFFICIAL_MEM, GLOSSARY,
+        endpoint_url=base_url,
+        model_name=chosen,
+        req_headers=headers,
+        active_slots=active_slots,
+        tqdm_cls=tqdm,
+    )
+    final_plan = compute_work_plan(STRINGS, DLC_TABLES, MOD_TABLES, OFFICIAL_MEM, GLOSSARY)
+    remaining_count = sum(sid not in final_plan['resolved_layers'] for sid in final_plan['selected_sids'])
+else:
+    final_plan = audit_repair_res['after']['plan']
+    remaining_count = audit_repair_res['after']['unresolved_count']
 print(f'本轮核对与翻译统计: 已完成 {len(final_plan["selected_sids"]) - remaining_count:,}/{len(final_plan["selected_sids"]):,} 条 (待补 {remaining_count:,} 条)。')
 
 # %% pack_lib

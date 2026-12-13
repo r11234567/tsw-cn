@@ -75,11 +75,23 @@ python .\test_studio.py
 python .\build_notebook.py
 ```
 
-在 Colab 中，`AUTO_HEAL_DRIVE_TM = True` 已默认开启：第 5 节会自动**先核对** Google Drive 中已有的 `ai_tm.jsonl` / `station_tm.jsonl` / `template_tm.jsonl`，**仅将半截截断、漏数字、夹杂英文、专名误译等缺陷条目携带出错原因 (`prev_bad` + `defect`) 定向返修**，并自动备份清除旧坏条目，无需全部重译。也可以直接运行：
+在 Colab 中，`AUTO_HEAL_DRIVE_TM = True` 已默认开启：第 5 节会自动**先核对** Google Drive 中已有的 `ai_tm.jsonl` / `station_tm.jsonl` / `template_tm.jsonl`，**仅将半截截断、漏数字、漏整句、夹杂英文、专名误译等缺陷条目携带出错原因 (`prev_bad` + `defect`) 定向返修**，并自动备份清除旧坏条目，无需全部重译。也可以直接运行：
 
 ```bash
 python audit_repair.py --repair --work-root /content/drive/MyDrive/TSW7-LocStudio --input TSW7-Clean-Input.zip --endpoint http://127.0.0.1:8080 --prune
 ```
+
+### 5. 可选开启：AI 二审校对模式（深度语境核对，默认关闭）
+
+纯规则检查无法识别“没截断也没丢数字、但语境翻偏”的错误（例如把信号灯 `HEADLIGHTS` 错译为“标志灯”、把车载屏幕 `Switches page` 错译为“道岔页面”，或长文里人名地名 `Strood`/`Marlow` 与时刻表不一致）。如在 Colab L4 上希望做深度校对，可选择性开启 **AI 二审模块**（由独立审校 Prompt `SYSTEM_CRITIC` 对照原文、德文参考与当前译文复核）：
+
+* `AI_REVIEW_ENABLED = True`（默认 `False` 不触发，零额外耗时）
+* `AI_REVIEW_SCOPE`：
+  * `'flagged'`：最快（~1 分钟），仅审校命中规则告警或跨文本地名漂移（`station_drift`）的条目。
+  * `'prose'`（**推荐**，L4 约 5–8 分钟）：审校全部 `len(src) >= AI_REVIEW_MIN_CHARS`（默认 `35`）的非班次可读长句、教程操作与简介 + 所有告警项。
+  * `'all'`：全量审校所有非班次文本。
+* `AI_REVIEW_SKIP_DONE = True`：已核验条目按 `(sid, text_sha16(zh))` 写入 `library/ai_review_done.jsonl`，断线续跑不重复审校；所有修正写入 `ai_tm.jsonl` 并导出 `outputs/ai_review_changes.csv` 供对照，且每条修正均强制通过质量硬闸门防改坏。
+* CLI 用法：在 `--repair` 后追加 `--ai-review --ai-review-scope prose`。
 
 ---
 
