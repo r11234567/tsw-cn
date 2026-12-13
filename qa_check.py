@@ -1,0 +1,131 @@
+import argparse
+import csv
+import io
+import json
+import subprocess
+import tempfile
+from collections import Counter, defaultdict
+from pathlib import Path, PurePosixPath
+from zipfile import ZipFile
+
+from locres import read
+from text_ops import audit_translation, decompose_service
+
+ROOT = Path(__file__).resolve().parent
+REPAK = ROOT / 'tools' / 'repak.exe'
+
+
+def inspect_pak(input_zip: Path, pak_path: Path, repak_bin: Path = REPAK) -> tuple[Counter, list[dict]]:
+    if not repak_bin.is_file():
+        raise FileNotFoundError(f'Missing repak.exe at {repak_bin}')
+    with ZipFile(input_zip) as zf:
+        strings = json.loads(zf.read('strings.json'))
+        dlc_tables = json.loads(zf.read('dlc_tables.json'))
+        mod_tables = json.loads(zf.read('mod_tables.json'))
+
+    listing = [
+        line.strip()
+        for line in subprocess.check_output([str(repak_bin), 'list', str(pak_path)], text=True, encoding='utf-8', errors='replace').splitlines()
+        if line.strip().endswith('.locres')
+    ]
+    unpacked_tables: dict[str, dict[str, tuple[int, str]]] = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        subprocess.run([str(repak_bin), 'unpack', str(pak_path), '-o', str(tmp_dir), '-q'], check=True)
+        for rel_str in listing:
+            unpacked_tables[rel_str] = read(tmp_dir.joinpath(*PurePosixPath(rel_str).parts))
+
+    summary = Counter()
+    issues_out: list[dict] = []
+    station_variants: dict[str, set[str]] = defaultdict(set)
+
+    def check_entry(pak_name: str, slot: str, key: str, expected_hash: int, sid: str | None, literal: str | None):
+        summary['checked_entries'] += 1
+        tbl = unpacked_tables.get(slot)
+        if tbl is None or key not in tbl:
+            summary['missing_key'] += 1
+            issues_out.append({
+                'pak': pak_name, 'slot': slot, 'key': key, 'issues': 'missing_key',
+                'source': strings[sid]['s'] if sid else (literal or ''), 'zh': '',
+            })
+            return
+        actual_hash, zh = tbl[key]
+        if actual_hash != expected_hash:
+            summary['hash_mismatch'] += 1
+            issues_out.append({
+                'pak': pak_name, 'slot': slot, 'key': key, 'issues': 'hash_mismatch',
+                'source': strings[sid]['s'] if sid else (literal or ''), 'zh': zh,
+            })
+        if sid is None:
+            return
+        src = strings[sid]['s']
+        tags = audit_translation(src, zh)
+        if tags:
+            for t in tags:
+                summary[f'qa:{t}'] += 1
+            issues_out.append({
+                'pak': pak_name, 'slot': slot, 'key': key, 'issues': '|'.join(tags),
+                'source': src, 'zh': zh,
+            })
+        parts = decompose_service(src)
+        if parts and ' — ' in zh:
+            prefix = parts.get('lead_ws', '') + parts['prefix']
+            suffix_zh = parts['suffix_zh'] + parts.get('trail_ws', '')
+            body_zh = zh[len(prefix):] if zh.startswith(prefix) else zh
+            if suffix_zh and body_zh.endswith(suffix_zh):
+                body_zh = body_zh[:-len(suffix_zh)]
+            segs = body_zh.split(' — ')
+            if len(segs) == 2:
+                station_variants[parts['origin']].add(segs[0].strip())
+                station_variants[parts['destination']].add(segs[1].strip())
+
+    # Detect whether this PAK is DLC or Mods based on internal paths
+    core_path = mod_tables.get('core_path', '')
+    if core_path and core_path in unpacked_tables:
+        summary['pak_kind_mods'] = 1
+        for mod_name, mod_data in mod_tables.get('mods', {}).items():
+            for slot, rows in mod_data.get('native_tables', {}).items():
+                for key, h, literal, sid in rows:
+                    check_entry(mod_name, slot, key, h, sid, literal)
+            for key, h, sid in mod_data.get('core_additions', []):
+                check_entry(mod_name, core_path, key, h, sid, None)
+    else:
+        summary['pak_kind_dlc'] = 1
+        for slot, tbl_meta in dlc_tables.items():
+            if slot not in unpacked_tables:
+                summary['missing_table'] += 1
+                issues_out.append({'pak': tbl_meta['pak'], 'slot': slot, 'key': '', 'issues': 'missing_table', 'source': '', 'zh': ''})
+                continue
+            for key, h, literal, sid in tbl_meta['entries']:
+                check_entry(tbl_meta['pak'], slot, key, h, sid, literal)
+
+    inconsistent = {st: sorted(vars_set) for st, vars_set in station_variants.items() if len(vars_set) > 1}
+    summary['inconsistent_stations'] = len(inconsistent)
+    for st, variants in sorted(inconsistent.items()):
+        issues_out.append({
+            'pak': 'STATION_CONSISTENCY', 'slot': '', 'key': '',
+            'issues': 'inconsistent_station', 'source': st, 'zh': ' | '.join(variants),
+        })
+    return summary, issues_out
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='Verify a built TSW7 Chinese .pak against its input ZIP.')
+    parser.add_argument('--input', required=True, type=Path, help='Input ZIP generated by extract_pack.py')
+    parser.add_argument('--pak', required=True, type=Path, help='Built .pak file (e.g. TSW7-ZH-DLC_P.pak)')
+    parser.add_argument('--out', type=Path, default=ROOT / 'output' / 'qa-report.csv', help='CSV output path')
+    args = parser.parse_args(argv)
+
+    summary, issues = inspect_pak(args.input, args.pak)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    buf = io.StringIO(newline='')
+    w = csv.DictWriter(buf, ['pak', 'slot', 'key', 'issues', 'source', 'zh'])
+    w.writeheader()
+    w.writerows(issues)
+    args.out.write_bytes(buf.getvalue().encode('utf-8-sig'))
+    print(f'QA finished for {args.pak.name}: {dict(summary)}')
+    print(f'Flagged rows: {len(issues)} -> {args.out}')
+
+
+if __name__ == '__main__':
+    main()

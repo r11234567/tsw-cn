@@ -1,0 +1,830 @@
+import argparse
+import csv
+import ctypes
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+
+from locres import asset_text, native_hash, read
+from text_ops import HAN, TOKEN, is_translatable, text_sha16
+
+ROOT = Path(__file__).resolve().parent
+REPAK = ROOT / 'tools' / 'repak.exe'
+GLOSSARY_CSV = ROOT / 'glossary.csv'
+CACHE_DIR = ROOT / 'cache'
+INDEX_CACHE_PATH = CACHE_DIR / 'pak_index_cache.json'
+MOD_SNAPSHOT_PATH = CACHE_DIR / 'last_mod_snapshot.json'
+MOD_KEY_REGISTRY_PATH = CACHE_DIR / 'mod_key_registry.json'
+OUTPUT_DIR = ROOT / 'output'
+
+DEFAULT_DLC_DIR = Path(r'E:\SteamLibrary\steamapps\common\Train Sim World 7\WindowsNoEditor\TS2Prototype\Content\DLC')
+DEFAULT_CORE_DIR = Path(r'E:\SteamLibrary\steamapps\common\Train Sim World 7\WindowsNoEditor\TS2Prototype\Content\Paks')
+CORE_PATH = 'TS2Prototype/Content/Localization/CSXHeavyHaul/zh/CSXHeavyHaul.locres'
+
+LOCALES = ('en-GB', 'en', 'de', 'zh', 'zh-CN', 'zh-Hans')
+LOC_PATCH_PREFIXES = ('zhloc', 'tsw7-zh-', 'tsw7-fresh-', 'tsw7-dlc-zh-')
+
+MOD_TEXT = re.compile(
+    r'/(?:Timetables?|TempTimetables|Scenarios?|RouteDefinitions?|Gameplay|Themes?|Stations?|Objectives?|'
+    r'RailVehicleDefinitions?|RVD|RollingStock|Formations?|FormationDesigner|VehicleDefinitions?|Liveries|'
+    r'Substitution|DataAssets|PIS|FrontEnd|Rewards?|Tutorials?|Training)/'
+    r'|/(?:RVD|TT|DLC|RV|RD|LIV|Livery|RFD|RVV|FRM|Formation|Scenario|SD|Obj)_'
+    r'|(?:Definition|DisplayName|Destination|Timetable|Formation|DataTrack|ContentManifest|Manifest)\.uexp$',
+    re.I,
+)
+DLC_UNLISTED_TEXT = re.compile(
+    r'/(?:Timetables?|Rewards?|RouteDefinitions?|Themes?)/.*\.uexp$'
+    r'|/(?:Scenarios?|Tutorials?|Training)/.*(?:Dialogue|Objective|Definition|Scenario_[A-Z])[^/]*\.uexp$',
+    re.I,
+)
+EXCLUDE_ASSET = re.compile(
+    r'/(?:Maps?|Tiles|Materials?|Textures?|Audio|Sound|Characters|Meshes|Animations?|Lighting|Foliage|Props|Decals|VFX)/|_BuiltData\.',
+    re.I,
+)
+
+
+def discover_steam_tsw7() -> tuple[Path, Path]:
+    """Probe Steam registry + libraryfolders.vdf for Train Sim World 7 Content dirs."""
+    steam_roots: list[Path] = []
+    if os.name == 'nt':
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r'Software\Valve\Steam') as key:
+                val, _ = winreg.QueryValueEx(key, 'SteamPath')
+                if val:
+                    steam_roots.append(Path(val))
+        except OSError:
+            pass
+    for candidate in (Path(r'C:\Program Files (x86)\Steam'), Path(r'E:\SteamLibrary')):
+        if candidate not in steam_roots and candidate.is_dir():
+            steam_roots.append(candidate)
+
+    libraries: list[Path] = []
+    for root in steam_roots:
+        if root not in libraries:
+            libraries.append(root)
+        vdf = root / 'steamapps' / 'libraryfolders.vdf'
+        if vdf.is_file():
+            try:
+                text = vdf.read_text(encoding='utf-8', errors='replace')
+                for match in re.finditer(r'"path"\s+"([^"]+)"', text):
+                    lib = Path(match.group(1).replace('\\\\', '\\'))
+                    if lib not in libraries:
+                        libraries.append(lib)
+            except OSError:
+                pass
+
+    for lib in libraries:
+        content = lib / 'steamapps' / 'common' / 'Train Sim World 7' / 'WindowsNoEditor' / 'TS2Prototype' / 'Content'
+        dlc = content / 'DLC'
+        core = content / 'Paks'
+        if dlc.is_dir() and core.is_dir():
+            return dlc, core
+    return DEFAULT_DLC_DIR, DEFAULT_CORE_DIR
+
+
+def default_mod_dir() -> Path:
+    docs = None
+    if os.name == 'nt':
+        try:
+            buf = ctypes.create_unicode_buffer(260)
+            if ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, buf) == 0 and buf.value:
+                docs = Path(buf.value)
+        except Exception:
+            docs = None
+    if docs is None:
+        docs = Path.home() / 'Documents'
+    return docs / 'My Games' / 'TrainSimWorld7' / 'Saved' / 'UserContent'
+
+
+def load_glossary() -> dict[str, str]:
+    if not GLOSSARY_CSV.is_file():
+        return {}
+    rows = {}
+    with GLOSSARY_CSV.open(encoding='utf-8-sig', newline='') as f:
+        for row in csv.reader(f):
+            if len(row) >= 2 and row[0].strip() and row[1].strip():
+                rows[row[0].strip()] = row[1].strip()
+    return rows
+
+
+def pak_stat(path: Path) -> tuple[int, int]:
+    st = path.stat()
+    return st.st_size, st.st_mtime_ns
+
+
+def list_pak(pak: Path, index_cache: dict, force: bool = False) -> list[str]:
+    key = str(pak.resolve())
+    size, mtime_ns = pak_stat(pak)
+    cached = index_cache.get(key)
+    if not force and cached and cached.get('size') == size and cached.get('mtime_ns') == mtime_ns:
+        return cached['paths']
+    res = subprocess.run([str(REPAK), 'list', str(pak)], capture_output=True, text=True, encoding='utf-8', errors='replace')
+    if res.returncode != 0:
+        raise RuntimeError(f'repak list failed for {pak.name}: {res.stderr.strip()}')
+    paths = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    index_cache[key] = {'size': size, 'mtime_ns': mtime_ns, 'paths': paths}
+    return paths
+
+
+def unpack_selected(pak: Path, kind: str, wanted: list[str], force: bool = False) -> Path:
+    target = CACHE_DIR / 'extracted' / kind / pak.stem
+    stamp_path = target / '.cache_stamp.json'
+    size, mtime_ns = pak_stat(pak)
+
+    if force or stamp_path.is_file():
+        if stamp_path.is_file():
+            try:
+                stamp = json.loads(stamp_path.read_text(encoding='utf-8'))
+            except Exception:
+                stamp = {}
+        else:
+            stamp = {}
+        if force or stamp.get('size') != size or stamp.get('mtime_ns') != mtime_ns:
+            if target.exists():
+                shutil.rmtree(target)
+
+    target.mkdir(parents=True, exist_ok=True)
+    missing = [p for p in sorted(set(wanted)) if not (target / p).is_file()]
+    for start in range(0, len(missing), 80):
+        cmd = [str(REPAK), 'unpack', str(pak), '-o', str(target), '-f']
+        for item in missing[start:start + 80]:
+            cmd.extend(['--include', item])
+        res = subprocess.run(cmd, capture_output=True)
+        if res.returncode != 0:
+            err = res.stderr.decode('utf-8', 'replace').strip()
+            raise RuntimeError(f'repak unpack failed for {pak.name}: {err}')
+
+    stamp_path.write_text(json.dumps({'size': size, 'mtime_ns': mtime_ns}), encoding='utf-8')
+    return target
+
+
+def select_locales(tables: dict[str, dict[str, tuple[int, str]]], locales: tuple[str, ...]) -> dict[str, tuple[int, str]]:
+    merged: dict[str, tuple[int, str]] = {}
+    for loc in reversed(locales):
+        merged.update(tables.get(loc, {}))
+    return merged
+
+
+def is_loc_patch_pak(pak: Path, paths: list[str]) -> bool:
+    stem_low = pak.stem.lower()
+    if any(stem_low.startswith(prefix) for prefix in LOC_PATCH_PREFIXES):
+        return True
+    has_locres = any(p.endswith('.locres') for p in paths)
+    has_uexp = any(p.endswith('.uexp') for p in paths)
+    return has_locres and not has_uexp
+
+
+def locres_paths_from_list(paths: list[str], dlc_only: bool = False) -> list[str]:
+    out = []
+    for p in paths:
+        if not p.endswith('.locres'):
+            continue
+        parts = p.split('/')
+        if len(parts) < 2 or parts[-2] not in LOCALES:
+            continue
+        if dlc_only and not p.startswith('TS2Prototype/Plugins/DLC/'):
+            continue
+        out.append(p)
+    return out
+
+
+def zip_write_json(archive: ZipFile, name: str, data) -> None:
+    raw = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    archive.writestr(ZipInfo(name), raw, compress_type=ZIP_DEFLATED)
+
+
+def csv_bytes(fields: list[str], rows: list[dict]) -> bytes:
+    buf = io.StringIO(newline='')
+    w = csv.DictWriter(buf, fields)
+    w.writeheader()
+    w.writerows(rows)
+    return buf.getvalue().encode('utf-8-sig')
+
+
+def main(argv=None):
+    discovered_dlc, discovered_core = discover_steam_tsw7()
+    parser = argparse.ArgumentParser(description='Extract untranslated TSW7 DLC and Mod strings into a content-addressed Colab input ZIP.')
+    parser.add_argument('--mode', choices=('all', 'dlc', 'mods'), default='all', help='Extraction scope (default: all)')
+    parser.add_argument('--dlc-scope', choices=('missing-and-fixes', 'all-gaps'), default='missing-and-fixes',
+                        help='DLC selection scope: unlocalized tables + official-fix/stale keys, or all official gaps')
+    parser.add_argument('--fix-ref-dir', type=Path, default=ROOT.parent / 'tswloc' / 'dist',
+                        help='Optional reference .locres tree used strictly to locate known-bad official keys')
+    parser.add_argument('--no-fix-ref', action='store_true', help='Disable locating official-fix keys from --fix-ref-dir')
+    parser.add_argument('--diff-against', type=Path, default=None, help='Optional prior input ZIP to compute removed/added tables')
+    parser.add_argument('--only-mods', nargs='+', metavar='MOD', help='Extract only matching Mod PAKs (implies mods_delta)')
+    parser.add_argument('--changed-mods', action='store_true', help='Extract only newly added or modified Mod PAKs since last snapshot')
+    parser.add_argument('--dlc-dir', type=Path, default=discovered_dlc)
+    parser.add_argument('--core-dir', type=Path, default=discovered_core)
+    parser.add_argument('--mod-dir', type=Path, default=None)
+    parser.add_argument('--out', type=Path, default=None)
+    parser.add_argument('--force-rescan', action='store_true', help='Ignore local PAK index & unpack cache')
+    args = parser.parse_args(argv)
+
+    if args.only_mods and args.changed_mods:
+        parser.error('Use either --only-mods or --changed-mods, not both.')
+
+    if args.only_mods or args.changed_mods:
+        bundle_mode = 'mods_delta'
+    elif args.mode == 'dlc':
+        bundle_mode = 'dlc'
+    elif args.mode == 'mods':
+        bundle_mode = 'mods'
+    else:
+        bundle_mode = 'full'
+
+    include_dlc = bundle_mode in ('full', 'dlc')
+    include_mods = bundle_mode in ('full', 'mods', 'mods_delta')
+
+    mod_dir = args.mod_dir or default_mod_dir()
+    if args.out:
+        out_zip = args.out
+    else:
+        default_name = {
+            'full': 'TSW7-Full-Input.zip',
+            'dlc': 'TSW7-DLC-Input.zip',
+            'mods': 'TSW7-Mods-Input.zip',
+            'mods_delta': 'TSW7-Mods-Delta-Input.zip',
+        }[bundle_mode]
+        out_zip = OUTPUT_DIR / default_name
+    out_zip.parent.mkdir(parents=True, exist_ok=True)
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+    if not REPAK.is_file():
+        raise FileNotFoundError(f'Missing repak.exe at {REPAK}')
+
+    index_cache = {} if args.force_rescan or not INDEX_CACHE_PATH.is_file() else json.loads(
+        INDEX_CACHE_PATH.read_text(encoding='utf-8')
+    )
+
+    core_paks = sorted(args.core_dir.glob('*.pak')) if args.core_dir.is_dir() else []
+    dlc_paks = sorted(args.dlc_dir.glob('*.pak')) if args.dlc_dir.is_dir() else []
+    mod_paks_all = sorted(mod_dir.glob('*.pak')) if mod_dir.is_dir() else []
+
+    if not core_paks:
+        raise FileNotFoundError(f'No core .pak files found in {args.core_dir}')
+    if include_dlc and not dlc_paks:
+        raise FileNotFoundError(f'No DLC .pak files found in {args.dlc_dir}')
+
+    # 1. Index PAKs concurrently (list_pak uses cache for unchanged files)
+    all_to_index = [('core', p) for p in core_paks]
+    if include_dlc or include_mods:
+        all_to_index.extend(('DLC', p) for p in dlc_paks)
+    if include_mods:
+        all_to_index.extend(('user-mod', p) for p in mod_paks_all)
+
+    pak_paths_map: dict[Path, list[str]] = {}
+    need_list = []
+    for kind, pak in all_to_index:
+        key = str(pak.resolve())
+        size, mtime_ns = pak_stat(pak)
+        cached = index_cache.get(key)
+        if not args.force_rescan and cached and cached.get('size') == size and cached.get('mtime_ns') == mtime_ns:
+            pak_paths_map[pak] = cached['paths']
+        else:
+            need_list.append(pak)
+
+    if need_list:
+        print(f'Indexing {len(need_list)} new/updated PAKs...', flush=True)
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for pak, paths in zip(need_list, pool.map(lambda p: list_pak(p, {}, force=True), need_list)):
+                size, mtime_ns = pak_stat(pak)
+                index_cache[str(pak.resolve())] = {'size': size, 'mtime_ns': mtime_ns, 'paths': paths}
+                pak_paths_map[pak] = paths
+
+    INDEX_CACHE_PATH.write_text(json.dumps(index_cache, ensure_ascii=False), encoding='utf-8')
+
+    # 2. Extract Core locres + coredata DLC locres
+    core_tables = defaultdict(dict)
+    dlc_catalog = defaultdict(dict)
+    dlc_owners = defaultdict(set)
+    official_keys: set[str] = set()
+
+    def process_core_pak(pak: Path):
+        paths = pak_paths_map[pak]
+        wanted = []
+        for p in paths:
+            if p.endswith('.locres') and p.split('/')[-2] in LOCALES:
+                if 'Localization/CSXHeavyHaul/' in p or p.startswith('TS2Prototype/Plugins/DLC/'):
+                    wanted.append(p)
+        if not wanted:
+            return pak, None, []
+        root = unpack_selected(pak, 'core', wanted, force=args.force_rescan)
+        return pak, root, wanted
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for pak, root, wanted in pool.map(process_core_pak, core_paks):
+            if not root:
+                continue
+            for rel_str in wanted:
+                rel = Path(rel_str)
+                locale = rel.parent.name
+                slot = (rel.parent.parent / 'zh' / rel.name).as_posix()
+                entries = read(root / rel_str)
+                official_keys.update(entries.keys())
+                if rel_str.startswith('TS2Prototype/Plugins/DLC/'):
+                    dlc_owners[slot].add(pak.stem)
+                    dlc_catalog[slot].setdefault(locale, {}).update(entries)
+                else:
+                    core_tables[slot].setdefault(locale, {}).update(entries)
+
+    # 3. Extract all DLC locres
+    dlc_locres_wanted: dict[Path, list[str]] = {}
+    for pak in dlc_paks:
+        wanted = locres_paths_from_list(pak_paths_map[pak], dlc_only=False)
+        if wanted:
+            dlc_locres_wanted[pak] = wanted
+
+    def unpack_dlc_locres(pak: Path):
+        wanted = dlc_locres_wanted[pak]
+        return pak, unpack_selected(pak, 'DLC', wanted, force=args.force_rescan), wanted
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for pak, root, wanted in pool.map(unpack_dlc_locres, list(dlc_locres_wanted)):
+            for rel_str in wanted:
+                rel = Path(rel_str)
+                locale = rel.parent.name
+                slot = (rel.parent.parent / 'zh' / rel.name).as_posix()
+                entries = read(root / rel_str)
+                official_keys.update(entries.keys())
+                dlc_owners[slot].add(pak.stem)
+                dlc_catalog[slot].setdefault(locale, {}).update(entries)
+
+    # 4. Classify DLC tables (unlocalized vs healthy official) & locate known-bad official fix keys
+    fix_ref_tables: dict[str, dict[str, tuple[int, str]]] = {}
+    if not args.no_fix_ref and args.fix_ref_dir and args.fix_ref_dir.is_dir():
+        for ref_file in sorted(args.fix_ref_dir.rglob('*.locres')):
+            fix_ref_tables[ref_file.relative_to(args.fix_ref_dir).as_posix()] = read(ref_file)
+
+    slot_classification: dict[str, tuple[bool, set[str]]] = {}
+    bad_official_pairs: set[tuple[str, str]] = set()
+    for slot, tables in sorted(dlc_catalog.items()):
+        en = select_locales(tables, LOCALES[:3])
+        zh = select_locales(tables, LOCALES[3:])
+        translatable_total = sum(1 for _, (_, src) in en.items() if is_translatable(src))
+        official_valid_han = sum(
+            1 for k, (h, src) in en.items()
+            if is_translatable(src) and k in zh and zh[k][0] == h and HAN.search(zh[k][1])
+        )
+        is_unlocalized = (translatable_total > 0) and (official_valid_han / translatable_total < 0.70)
+        fix_keys: set[str] = set()
+        if not is_unlocalized and slot in fix_ref_tables:
+            up = fix_ref_tables[slot]
+            for k, (h, src) in en.items():
+                if not is_translatable(src):
+                    continue
+                if k in up and up[k][0] == h and k in zh and zh[k][0] == h:
+                    old_t, new_t = zh[k][1], up[k][1]
+                    if (
+                        old_t != new_t
+                        and HAN.search(new_t)
+                        and old_t.replace('\xa0', ' ').strip() != new_t.replace('\xa0', ' ').strip()
+                    ):
+                        fix_keys.add(k)
+                        bad_official_pairs.add((text_sha16(src), old_t))
+        slot_classification[slot] = (is_unlocalized, fix_keys)
+
+    # Build Official TSW7 Exact-Text Memory (zero third-party reuse; exclude known-bad fix_keys)
+    official_mem_candidates: dict[str, set[str]] = defaultdict(set)
+    for cat in (dlc_catalog, core_tables):
+        for slot, tables in cat.items():
+            en = select_locales(tables, LOCALES[:3])
+            zh = select_locales(tables, LOCALES[3:])
+            fix_k = slot_classification.get(slot, (False, set()))[1]
+            for k, (h, src) in en.items():
+                if k in fix_k:
+                    continue
+                oz = zh.get(k)
+                if oz and oz[0] == h and HAN.search(oz[1]) and TOKEN.findall(src) == TOKEN.findall(oz[1]):
+                    if (text_sha16(src), oz[1]) in bad_official_pairs:
+                        continue
+                    official_mem_candidates[src].add(oz[1])
+
+    official_memory = {
+        text_sha16(src): next(iter(choices))
+        for src, choices in official_mem_candidates.items()
+        if len(choices) == 1
+    }
+
+    strings_map: dict[str, dict] = {}
+
+    def register_string(source: str, scope: str, pak_name: str, german: str = '') -> str:
+        sid = text_sha16(source)
+        rec = strings_map.get(sid)
+        if rec is None:
+            rec = {'s': source, 'de': german if german and german != source else '', 'scopes': [scope], 'paks': [pak_name]}
+            strings_map[sid] = rec
+        else:
+            if not rec['de'] and german and german != source:
+                rec['de'] = german
+            if scope not in rec['scopes']:
+                rec['scopes'].append(scope)
+            if pak_name not in rec['paks']:
+                rec['paks'].append(pak_name)
+        return sid
+
+    # 5. Process DLC tables + unlisted_key recovery
+    dlc_tables_out: dict[str, dict] = {}
+    dlc_report: list[dict] = []
+
+    if include_dlc:
+        no_zh_paks: set[str] = set()
+        pak_to_slots: dict[str, list[str]] = defaultdict(list)
+        for slot, tables in sorted(dlc_catalog.items()):
+            pak_stem = sorted(dlc_owners[slot])[-1]
+            pak_to_slots[pak_stem].append(slot)
+            if slot_classification[slot][0]:
+                no_zh_paks.add(pak_stem)
+
+        unlisted_by_slot: dict[str, list[tuple[str, int, str]]] = defaultdict(list)
+        unlisted_tasks = []
+        dlc_pak_by_stem = {p.stem: p for p in dlc_paks}
+        for pak_stem in sorted(no_zh_paks):
+            pak = dlc_pak_by_stem.get(pak_stem)
+            if not pak:
+                continue
+            uexps = [
+                p for p in pak_paths_map[pak]
+                if p.endswith('.uexp') and DLC_UNLISTED_TEXT.search(p) and not EXCLUDE_ASSET.search(p)
+            ]
+            if uexps:
+                unlisted_tasks.append((pak, uexps))
+
+        def scan_dlc_unlisted(task):
+            pak, uexps = task
+            root = unpack_selected(pak, 'DLC', uexps, force=args.force_rescan)
+            found = []
+            for rel_str in uexps:
+                data = (root / rel_str).read_bytes()
+                for key, source in sorted(set(asset_text(data))):
+                    if key not in official_keys and is_translatable(source):
+                        found.append((rel_str, key, source))
+            return pak.stem, found
+
+        if unlisted_tasks:
+            print(f'Scanning {len(unlisted_tasks)} no-zh DLC PAKs for unlisted Timetable/Reward/Scenario keys...', flush=True)
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                for pak_stem, found in pool.map(scan_dlc_unlisted, unlisted_tasks):
+                    slots = pak_to_slots.get(pak_stem, [])
+                    if not slots or not found:
+                        continue
+                    gameplay_slot = next((s for s in slots if s.endswith('_Gameplay.locres')), None)
+                    default_slot = next((s for s in slots if not s.endswith('_Gameplay.locres')), slots[0])
+                    seen_keys = set()
+                    for rel_str, key, source in found:
+                        if key in seen_keys:
+                            continue
+                        seen_keys.add(key)
+                        target_slot = gameplay_slot if (gameplay_slot and any(t in rel_str for t in ('/Timetable', '/Scenario', '/Tutorial', '/Training'))) else default_slot
+                        unlisted_by_slot[target_slot].append((key, native_hash(source), source))
+
+        for slot, tables in sorted(dlc_catalog.items()):
+            pak_name = sorted(dlc_owners[slot])[-1].removeprefix('TS2Prototype-WindowsNoEditor-')
+            en = select_locales(tables, LOCALES[:3])
+            zh = select_locales(tables, LOCALES[3:])
+            de_tbl = tables.get('de', {})
+            is_unlocalized, fix_keys = slot_classification[slot]
+            counts = Counter()
+            entries_out = []
+
+            for key, (h, source) in en.items():
+                oz = zh.get(key)
+                if key in fix_keys:
+                    german = de_tbl.get(key, (0, ''))[1]
+                    sid = register_string(source, 'dlc', pak_name, german)
+                    entries_out.append([key, h, None, sid])
+                    counts['fix_keys'] += 1
+                    counts['pending'] += 1
+                elif oz and oz[0] == h:
+                    entries_out.append([key, h, oz[1], None])
+                    counts['official_zh'] += 1
+                elif not is_translatable(source):
+                    entries_out.append([key, h, source, None])
+                    counts['literal'] += 1
+                elif is_unlocalized or args.dlc_scope == 'all-gaps' or (oz is not None and oz[0] != h):
+                    german = de_tbl.get(key, (0, ''))[1]
+                    sid = register_string(source, 'dlc', pak_name, german)
+                    entries_out.append([key, h, None, sid])
+                    counts['pending'] += 1
+                else:
+                    entries_out.append([key, h, source, None])
+                    counts['official_skipped_gap'] += 1
+
+            for key, (h, text) in zh.items():
+                if key not in en and text:
+                    entries_out.append([key, h, text, None])
+                    counts['official_extra'] += 1
+
+            existing_slot_keys = set(en.keys()) | set(zh.keys())
+            for key, h, source in unlisted_by_slot.get(slot, ()):
+                if key in existing_slot_keys:
+                    continue
+                existing_slot_keys.add(key)
+                sid = register_string(source, 'dlc', pak_name, '')
+                entries_out.append([key, h, None, sid])
+                counts['unlisted_recovered'] += 1
+                counts['pending'] += 1
+
+            if counts['pending'] > 0:
+                dlc_tables_out[slot] = {'pak': pak_name, 'entries': entries_out}
+
+            table_type = (
+                'unlocalized' if is_unlocalized
+                else 'official_fix' if counts['fix_keys'] > 0
+                else 'official_stale' if counts['pending'] > 0
+                else 'official_ok'
+            )
+            dlc_report.append({
+                'pak': pak_name,
+                'locres_path': slot,
+                'table_type': table_type,
+                'source_keys': len(en),
+                'official_zh': counts['official_zh'],
+                'literal': counts['literal'],
+                'fix_keys': counts['fix_keys'],
+                'unlisted_recovered': counts['unlisted_recovered'],
+                'pending': counts['pending'],
+            })
+
+    # 6. Process Mods (full or delta)
+    mod_tables_out = {
+        'core_path': CORE_PATH,
+        'stock_core': [],
+        'mods': {},
+    }
+    mod_report: list[dict] = []
+    selected_mod_paks: list[Path] = []
+    active_mod_names: list[str] = []
+    prev_snapshot = {}
+    if MOD_SNAPSHOT_PATH.is_file():
+        try:
+            prev_snapshot = json.loads(MOD_SNAPSHOT_PATH.read_text(encoding='utf-8'))
+        except Exception:
+            prev_snapshot = {}
+
+    if include_mods:
+        stock_zh = core_tables.get(CORE_PATH, {}).get('zh', {})
+        mod_tables_out['stock_core'] = [[k, h, text] for k, (h, text) in stock_zh.items()]
+
+        genuine_mods: list[Path] = []
+        skipped_loc_paks: list[str] = []
+        for pak in mod_paks_all:
+            if is_loc_patch_pak(pak, pak_paths_map[pak]):
+                skipped_loc_paks.append(pak.name)
+            else:
+                genuine_mods.append(pak)
+        active_mod_names = [p.stem for p in genuine_mods]
+
+        if skipped_loc_paks:
+            print(f'Skipped {len(skipped_loc_paks)} localization patch PAK(s) in UserContent: {", ".join(skipped_loc_paks)}', flush=True)
+
+        if args.only_mods:
+            needles = [m.lower() for m in args.only_mods]
+            selected_mod_paks = [
+                p for p in genuine_mods
+                if any(n == p.stem.lower() or n in p.stem.lower() or n == p.name.lower() for n in needles)
+            ]
+            if not selected_mod_paks:
+                raise ValueError(f'No Mod PAKs matched --only-mods {args.only_mods} in {mod_dir}')
+        elif args.changed_mods:
+            for p in genuine_mods:
+                size, mtime_ns = pak_stat(p)
+                prev = prev_snapshot.get(p.name)
+                if not prev or prev.get('size') != size or prev.get('mtime_ns') != mtime_ns:
+                    selected_mod_paks.append(p)
+            removed_mod_files = sorted(set(prev_snapshot.keys()) - {p.name for p in genuine_mods})
+            if not selected_mod_paks and not removed_mod_files:
+                print('No new, modified, or removed Mod PAKs found since last snapshot. Nothing to extract.', flush=True)
+                return
+            if not selected_mod_paks and removed_mod_files:
+                print(
+                    f'Detected {len(removed_mod_files)} removed Mod PAK(s): {", ".join(removed_mod_files)} '
+                    '(generating prune-only delta ZIP)',
+                    flush=True,
+                )
+        else:
+            selected_mod_paks = genuine_mods
+
+        def extract_mod_pak(pak: Path):
+            paths = pak_paths_map[pak]
+            locres_wanted = locres_paths_from_list(paths, dlc_only=False)
+            uexps = [
+                p for p in paths
+                if p.endswith('.uexp') and MOD_TEXT.search(p) and not EXCLUDE_ASSET.search(p)
+            ]
+            wanted = sorted(set(locres_wanted) | set(uexps))
+            if not wanted:
+                return pak, None, [], []
+            root = unpack_selected(pak, 'user-mod', wanted, force=args.force_rescan)
+            return pak, root, locres_wanted, uexps
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            raw_mod_results = list(pool.map(extract_mod_pak, selected_mod_paks))
+
+        # Load historical mod key registry so cross-mod & intra-mod ambiguity checks work in mods_delta mode too
+        mod_key_registry: dict[str, dict[str, list[str] | str]] = {}
+        if not args.force_rescan and MOD_KEY_REGISTRY_PATH.is_file():
+            try:
+                mod_key_registry = json.loads(MOD_KEY_REGISTRY_PATH.read_text(encoding='utf-8'))
+            except Exception:
+                mod_key_registry = {}
+
+        mod_native_catalog: dict[str, dict[str, dict]] = {}
+        mod_uexp_assets: dict[str, list[tuple[str, str]]] = {}
+        mod_locres_keys: dict[str, set[str]] = defaultdict(set)
+
+        for pak, root, locres_wanted, uexps in raw_mod_results:
+            mod_name = pak.stem
+            if not root:
+                mod_native_catalog[mod_name] = {}
+                mod_uexp_assets[mod_name] = []
+                mod_key_registry[mod_name] = {}
+                continue
+
+            slot_tables = defaultdict(dict)
+            for rel_str in locres_wanted:
+                rel = Path(rel_str)
+                locale = rel.parent.name
+                slot = (rel.parent.parent / 'zh' / rel.name).as_posix()
+                entries = read(root / rel_str)
+                mod_locres_keys[mod_name].update(entries.keys())
+                slot_tables[slot].setdefault(locale, {}).update(entries)
+            mod_native_catalog[mod_name] = slot_tables
+
+            found_assets = []
+            seen_k = set()
+            reg_sets: dict[str, set[str]] = defaultdict(set)
+            for rel_str in uexps:
+                data = (root / rel_str).read_bytes()
+                for key, source in sorted(set(asset_text(data))):
+                    reg_sets[key].add(source)
+                    if key not in seen_k:
+                        seen_k.add(key)
+                        found_assets.append((key, source))
+            mod_uexp_assets[mod_name] = sorted(found_assets)
+            mod_key_registry[mod_name] = {k: sorted(vals) for k, vals in reg_sets.items()}
+
+        # Prune uninstalled mods from registry and build ambiguity set across ALL active mods
+        active_set = set(active_mod_names)
+        mod_key_registry = {m: kmap for m, kmap in mod_key_registry.items() if m in active_set}
+        MOD_KEY_REGISTRY_PATH.write_text(json.dumps(mod_key_registry, ensure_ascii=False), encoding='utf-8')
+
+        key_sources_across_mods: dict[str, set[str]] = defaultdict(set)
+        for mname, kmap in mod_key_registry.items():
+            for key, vals in kmap.items():
+                if isinstance(vals, str):
+                    key_sources_across_mods[key].add(vals)
+                else:
+                    key_sources_across_mods[key].update(vals)
+
+        for pak in selected_mod_paks:
+            mod_name = pak.stem
+            native_out = {}
+            core_additions = []
+            counts = Counter()
+
+            for slot, tables in sorted(mod_native_catalog.get(mod_name, {}).items()):
+                en = select_locales(tables, LOCALES[:3])
+                zh = select_locales(tables, LOCALES[3:])
+                de_tbl = tables.get('de', {})
+                rows = []
+                pending_here = 0
+                for key, (h, source) in en.items():
+                    oz = zh.get(key)
+                    if oz and oz[0] == h and (HAN.search(oz[1]) or not is_translatable(source, is_mod=True)):
+                        rows.append([key, h, oz[1], None])
+                        counts['native_zh'] += 1
+                    elif not is_translatable(source, is_mod=True):
+                        rows.append([key, h, source, None])
+                        counts['literal'] += 1
+                    else:
+                        german = de_tbl.get(key, (0, ''))[1]
+                        sid = register_string(source, 'mod', mod_name, german)
+                        rows.append([key, h, None, sid])
+                        pending_here += 1
+                        counts['native_pending'] += 1
+                for key, (h, text) in zh.items():
+                    if key not in en and text:
+                        rows.append([key, h, text, None])
+                if pending_here > 0:
+                    native_out[slot] = rows
+
+            own_locres = mod_locres_keys[mod_name]
+            for key, source in mod_uexp_assets.get(mod_name, ()):
+                if key in official_keys or key in own_locres:
+                    counts['shared_official'] += 1
+                    continue
+                if len(key_sources_across_mods[key]) != 1:
+                    counts['ambiguous'] += 1
+                    continue
+                if not is_translatable(source, is_mod=True):
+                    counts['literal'] += 1
+                    continue
+                sid = register_string(source, 'mod', mod_name, '')
+                core_additions.append([key, native_hash(source), sid])
+                counts['core_pending'] += 1
+
+            mod_tables_out['mods'][mod_name] = {
+                'native_tables': native_out,
+                'core_additions': core_additions,
+            }
+            mod_report.append({
+                'mod': mod_name,
+                'native_tables': len(native_out),
+                'native_pending': counts['native_pending'],
+                'core_additions': len(core_additions),
+                'shared_official': counts['shared_official'],
+                'ambiguous': counts['ambiguous'],
+                'literal': counts['literal'],
+            })
+
+    # 7. Write reports and content-addressed ZIP
+    glossary = load_glossary()
+    diff_summary = None
+    if args.diff_against and args.diff_against.is_file():
+        with ZipFile(args.diff_against) as old_zf:
+            old_dlc = json.loads(old_zf.read('dlc_tables.json'))
+        old_slots, new_slots = set(old_dlc.keys()), set(dlc_tables_out.keys())
+        diff_summary = {
+            'against': args.diff_against.name,
+            'kept_dlc_tables': len(old_slots & new_slots),
+            'added_dlc_tables': sorted(new_slots - old_slots),
+            'removed_dlc_tables': sorted(old_slots - new_slots),
+        }
+
+    meta = {
+        'schema': 2,
+        'bundle_mode': bundle_mode,
+        'dlc_scope': args.dlc_scope,
+        'created_at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+        'dlc_paks': len(dlc_paks) if include_dlc else 0,
+        'mod_paks': len(selected_mod_paks) if include_mods else 0,
+        'active_mod_paks': active_mod_names if include_mods else None,
+        'stats': {
+            'unique_strings': len(strings_map),
+            'dlc_strings': sum('dlc' in r['scopes'] for r in strings_map.values()),
+            'mod_strings': sum('mod' in r['scopes'] for r in strings_map.values()),
+            'dlc_tables': len(dlc_tables_out),
+            'dlc_unlocalized_tables': sum(1 for r in dlc_report if r['table_type'] == 'unlocalized' and r['pending'] > 0),
+            'dlc_fix_tables': sum(1 for r in dlc_report if r['table_type'] == 'official_fix'),
+            'dlc_fix_keys': sum(r['fix_keys'] for r in dlc_report),
+            'mods_count': len(mod_tables_out['mods']),
+            'official_memory': len(official_memory),
+        },
+    }
+    if diff_summary is not None:
+        meta['diff_summary'] = diff_summary
+
+    with ZipFile(out_zip, 'w', compression=ZIP_DEFLATED) as archive:
+        zip_write_json(archive, 'meta.json', meta)
+        zip_write_json(archive, 'glossary.json', glossary)
+        zip_write_json(archive, 'official_memory.json', official_memory)
+        zip_write_json(archive, 'strings.json', strings_map)
+        zip_write_json(archive, 'dlc_tables.json', dlc_tables_out)
+        zip_write_json(archive, 'mod_tables.json', mod_tables_out)
+
+    if dlc_report:
+        (OUTPUT_DIR / 'DLC-report.csv').write_bytes(
+            csv_bytes(list(dlc_report[0].keys()), dlc_report)
+        )
+    if mod_report:
+        (OUTPUT_DIR / 'Mod-report.csv').write_bytes(
+            csv_bytes(list(mod_report[0].keys()), mod_report)
+        )
+
+    if include_mods and not args.only_mods:
+        snap = {}
+        for p in mod_paks_all:
+            if not is_loc_patch_pak(p, pak_paths_map[p]):
+                size, mtime_ns = pak_stat(p)
+                snap[p.name] = {'size': size, 'mtime_ns': mtime_ns}
+        MOD_SNAPSHOT_PATH.write_text(json.dumps(snap, indent=2), encoding='utf-8')
+
+    print(
+        f'Done [{bundle_mode} | dlc_scope={args.dlc_scope}] -> {out_zip}\n'
+        f'  DLC tables with pending text: {len(dlc_tables_out)} '
+        f'(unlocalized={meta["stats"]["dlc_unlocalized_tables"]}, official_fix={meta["stats"]["dlc_fix_tables"]}, '
+        f'fix_keys={meta["stats"]["dlc_fix_keys"]}) from {meta["dlc_paks"]} PAKs\n'
+        f'  Mods scanned: {meta["mod_paks"]}, unique pending strings: {meta["stats"]["unique_strings"]:,} '
+        f'(DLC={meta["stats"]["dlc_strings"]:,}, Mod={meta["stats"]["mod_strings"]:,})\n'
+        f'  Official exact-text memory entries: {len(official_memory):,}',
+        flush=True,
+    )
+    if diff_summary is not None:
+        print(
+            f'  Diff vs {diff_summary["against"]}: kept={diff_summary["kept_dlc_tables"]}, '
+            f'added={len(diff_summary["added_dlc_tables"])}, removed={len(diff_summary["removed_dlc_tables"])}',
+            flush=True,
+        )
+
+
+if __name__ == '__main__':
+    main()

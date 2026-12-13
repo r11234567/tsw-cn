@@ -1,0 +1,85 @@
+# TSW7 简体中文动态本地化工作台 (`tsw-cn`)
+
+面向 **Train Sim World 7（模拟火车世界 7）** 的全自动简体中文本地化提取、Colab L4 + Qwen4-35B-A3B 并发翻译与动态打包工作台。
+
+---
+
+## 核心特性
+
+1. **零白名单全自动提取（[extract_pack.py](extract_pack.py)）**
+   - 自动探测 Steam 库路径（读取注册表与 `libraryfolders.vdf`）与 Windows 文档下的 `UserContent` 社区模组目录，支持跨磁盘安装。
+   - 全量扫描所有 DLC（含第三方缺失简中的 DLC 与 `coredata` 内容包），并自动从 `.uexp` 恢复官方漏打包的 `unlisted_key`（如时刻表/里程奖励文本），无需暴力修改 `.uasset`。
+   - **精准筛选（`--dlc-scope missing-and-fixes`）**：默认仅导出真正缺乏中文（覆盖率 `< 70%`）的 DLC 表、存在官方错译/质量缺陷的定位条目（对照可选 `--fix-ref-dir` 仅定位 key 而不复用旧文，且防止不良官翻混入记忆库），以及官方更新导致哈希过期的条目；不污染健康的官方中文表。
+   - **增量 Mod 提取**：支持 `--only-mods` 指定更新 Mod 与 `--changed-mods` 自动对比快照（含卸载清理同步）。
+
+2. **安全文本拆解与数字模板压缩（[text_ops.py](text_ops.py)）**
+   - **班次拆解**：严格要求车次/时刻前缀，安全拆分 `A to B` 始发终到站名并支持 `, Part N` / `- Part N` / `(Part N)` / 季节月份后缀，杜绝误拆英文教程句。
+   - **模板压缩**：合并同构数字/时间/车次变体，支持中文自然语序调换与型号残余数字保留（如 `S3`、`Mk2D`），严格校验占位符与数字集合一致。
+   - **内置语法与格式 QA**：`audit_translation()` 检测未译回退、占位符不一致、数字增删、模型废话/标记泄露（`⟦T`、```` ``` ```` 等）、长度异常与拉丁字符占比过高。
+
+3. **动态 Google Drive 库 + 高吞吐 Colab L4 翻译（[TSW7-Colab-L4-Studio.ipynb](TSW7-Colab-L4-Studio.ipynb)）**
+   - 内容寻址持久化存储于 `MyDrive/TSW7-LocStudio/`（`inputs/`、`imports/`、`library/`、`outputs/`），彻底摆脱静态行号断点与静态目录限制。
+   - **L4 高吞吐优化**：默认 `PARALLEL_SLOTS = 4`、`BATCH_ROWS = 32`、`-c 12288`（显存不足自动梯级降载 `4→3→2→1`），配合线程本地 HTTP Keep-Alive 与 429/5xx/超时退避重试。
+   - **可插拔外部 `.pak` 拼装**：随时将他人或旧版 `.pak` 放入 `imports/` 并设 `USE_IMPORTED_PAKS = True`，自动按 `native_hash` 校验复用、剔除过期项；配合 `manual_overrides.csv` 与 `EXCLUDE_DLC_PAKS` / `PRUNE_LIBRARY_TO_CURRENT` 实现一键删减、纠偏与版本对比。
+   - 直接输出带 UE4 高优先级 `_P` 后缀的两个统一包：`TSW7-ZH-DLC_P.pak` 与 `TSW7-ZH-Mods_P.pak`。
+
+---
+
+## 快速使用
+
+### 1. Windows 前置准备
+- 安装 Python 3.11+ 与 `requests`（`pip install requests`）。
+- 将 [repak](https://github.com/trumank/repak/releases) 的 `repak.exe` 放入 `tools/repak.exe`。
+
+### 2. 本机提取待译包
+
+```powershell
+# 默认全量精准提取（缺失中文的 DLC + 官翻问题键 + 全部 UserContent Mod）
+python .\extract_pack.py
+
+# 与上一版输入包做差异对比，并输出干净的补充/精简包
+python .\extract_pack.py --diff-against .\output\TSW7-Full-Input.zip --out .\output\TSW7-Clean-Input.zip
+
+# 仅提取指定的几个更新 Mod（秒级完成）
+python .\extract_pack.py --only-mods Flukey_WCMLCP_2026_TT TSW7-SY-SouthYorkshireCommuter
+
+# 自动检测自上次快照后新增、修改或卸载的 Mod
+python .\extract_pack.py --changed-mods
+
+# 额外选项：不借助参考库定位官翻问题键 / 强制补全所有官方表零碎英文缩写
+python .\extract_pack.py --no-fix-ref
+python .\extract_pack.py --dlc-scope all-gaps
+```
+
+### 3. Colab L4 云端翻译与打包
+1. 将 [TSW7-Colab-L4-Studio.ipynb](TSW7-Colab-L4-Studio.ipynb) 上传至 Google Colab，运行时选择 **L4 GPU**（或更高显存 GPU）。
+2. 第 1 节常用参数：
+   - **首次全量从零重译**：`REUSE_DRIVE_TM = False`、`RUN_TAG = 'fresh-20261213'`。
+   - **日常增量/续跑/导入精简包**：`REUSE_DRIVE_TM = True`（默认）。
+   - **指定 DLC 重译**：`FORCE_RETRANSLATE_PAKS = ['Neckartalbahn']`。
+   - **排除/删除特定 DLC 或清理库**：`EXCLUDE_DLC_PAKS = [...]`、`PRUNE_LIBRARY_TO_CURRENT = True`。
+3. 依次运行第 1–6 节；若仅需基于 `imports/*.pak` 或 `manual_overrides.csv` 重新拼装 PAK，运行第 1、2 节后直接运行第 6 节即可（无需启动 GPU）。
+4. 将生成的 `TSW7-ZH-DLC_P.pak` 和 `TSW7-ZH-Mods_P.pak` 放入游戏 `Documents\My Games\TrainSimWorld7\Saved\UserContent`。
+
+### 4. 本机离线 QA 校验与开发测试
+
+```powershell
+# 对生成的 .pak 做全量语法/占位符/哈希/站名一致性离线校验
+python .\qa_check.py --input .\output\TSW7-Clean-Input.zip --pak C:\path\to\TSW7-ZH-DLC_P.pak
+
+# 运行单元测试并重建 Colab Notebook
+python .\test_studio.py
+python .\build_notebook.py
+```
+
+---
+
+## 目录说明
+
+- `extract_pack.py`：Windows 端全自动 PAK 扫描、增量缓存与内容寻址 ZIP 提取器。
+- `locres.py`：Unreal `.locres`（v0–v3 读、v1 写）、`FCrc::StrCrc32` 哈希与 `.uexp` GUID `FText` 解析器。
+- `text_ops.py`：噪声过滤、班次拆解、数字模板压缩与 `audit_translation` 语法 QA 引擎。
+- `colab_runtime.py` & `build_notebook.py`：Colab 运行时逻辑与 Notebook 构建器。
+- `qa_check.py`：独立离线 `.pak` 质量验收工具。
+- `glossary.csv`：基础铁路术语表。
+- `test_studio.py`：端到端单元与集成测试套件。

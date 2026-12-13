@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+cache/
+output/
+tools/repak.exe
+*.pak
+*.zip
+*.locres
+*.uexp
+*.uasset
+*.jsonl
+*.jsonl.bak
+*.log
+.DS_Store
+Thumbs.db

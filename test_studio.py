@@ -1,0 +1,699 @@
+import hashlib
+import json
+import subprocess
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import locres
+import text_ops
+
+ROOT = Path(__file__).resolve().parent
+REPAK = ROOT / 'tools' / 'repak.exe'
+
+
+def load_colab_engine(work_root: Path):
+    """Load pure engine + pack_lib sections from colab_runtime.py into an isolated namespace."""
+    src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
+    sections = {}
+    for part in src.split('# %% ')[1:]:
+        name, body = part.split('\n', 1)
+        sections[name.strip()] = body
+
+    ns = {
+        '__builtins__': __builtins__,
+        'csv': __import__('csv'),
+        'hashlib': hashlib,
+        'io': __import__('io'),
+        'json': json,
+        'os': __import__('os'),
+        'platform': __import__('platform'),
+        're': __import__('re'),
+        'shutil': __import__('shutil'),
+        'subprocess': subprocess,
+        'tarfile': __import__('tarfile'),
+        'tempfile': tempfile,
+        'threading': threading,
+        'time': __import__('time'),
+        'Counter': __import__('collections').Counter,
+        'defaultdict': __import__('collections').defaultdict,
+        'ThreadPoolExecutor': __import__('concurrent.futures', fromlist=['ThreadPoolExecutor']).ThreadPoolExecutor,
+        'as_completed': __import__('concurrent.futures', fromlist=['as_completed']).as_completed,
+        'datetime': __import__('datetime', fromlist=['datetime']).datetime,
+        'timezone': __import__('datetime', fromlist=['timezone']).timezone,
+        'Path': Path,
+        'PurePosixPath': __import__('pathlib').PurePosixPath,
+        'requests': __import__('requests'),
+        # locres & text_ops symbols
+        'read': locres.read,
+        'save': locres.save,
+        'native_hash': locres.native_hash,
+        'HAN': text_ops.HAN,
+        'TOKEN': text_ops.TOKEN,
+        'text_sha16': text_ops.text_sha16,
+        'is_translatable': text_ops.is_translatable,
+        'is_valid_translation': text_ops.is_valid_translation,
+        'decompose_service': text_ops.decompose_service,
+        'assemble_service': text_ops.assemble_service,
+        'mask_protected': text_ops.mask_protected,
+        'unmask_protected': text_ops.unmask_protected,
+        'make_template': text_ops.make_template,
+        'restore_template': text_ops.restore_template,
+        'has_model_artifact': text_ops.has_model_artifact,
+        'audit_translation': text_ops.audit_translation,
+        # Config defaults
+        'SCOPE': 'all',
+        'BUNDLE_MODE': 'full',
+        'REUSE_DRIVE_TM': False,
+        'REUSE_OFFICIAL_TM': True,
+        'USE_GLOSSARY_EXACT': True,
+        'USE_IMPORTED_PAKS': False,
+        'FORCE_RETRANSLATE_PAKS': [],
+        'EXCLUDE_DLC_PAKS': [],
+        'EXCLUDE_MOD_PAKS': [],
+        'PRUNE_LIBRARY_TO_CURRENT': False,
+        'RESUME_CURRENT_RUN': True,
+        'RUN_TAG': 'run-1',
+        'SESSION_ID': 'sess-1',
+        'ACTIVE_MOD_PAKS': None,
+        'MERGE_PREVIOUS_MODS': True,
+        'ALLOW_PARTIAL_PACK': True,
+        'MAX_BATCH_CHARS': 3000,
+        'RESPONSE_FORMAT_MODE': 'llama.cpp',
+        'TERM_OVERRIDES': {},
+        'LOCAL_CACHE': work_root / 'cache',
+        'WORK_ROOT': work_root,
+        'INPUT_DIR': work_root / 'inputs',
+        'IMPORT_DIR': work_root / 'imports',
+        'LIB_DIR': work_root / 'library',
+        'OUTPUT_DIR': work_root / 'outputs',
+        'MANUAL_CSV': work_root / 'library' / 'manual_overrides.csv',
+        'AI_TM_PATH': work_root / 'library' / 'ai_tm.jsonl',
+        'STATION_TM_PATH': work_root / 'library' / 'station_tm.jsonl',
+        'TEMPLATE_TM_PATH': work_root / 'library' / 'template_tm.jsonl',
+        'MOD_STATE_PATH': work_root / 'library' / 'mod_state.json',
+    }
+    for d in ('cache', 'inputs', 'imports', 'library', 'outputs'):
+        (work_root / d).mkdir(parents=True, exist_ok=True)
+    exec(sections['engine'], ns)
+    exec(sections['pack_lib'], ns)
+    return ns
+
+
+class StudioTests(unittest.TestCase):
+    def test_locres_roundtrip_and_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'Sample.locres'
+            rows = {
+                'NS/Key1': (locres.native_hash('London Euston'), '伦敦尤斯顿'),
+                'NS/Key2': (locres.native_hash('Open Doors'), '打开车门'),
+                '/EmptyKey': (0, ''),
+            }
+            locres.save(p, rows)
+            self.assertEqual(locres.read(p), rows)
+
+    def test_text_ops_noise_service_and_template_regressions(self):
+        # P1-2: genuine uppercase slash/hyphen labels & temperatures must NOT be rejected
+        for good in (
+            'THROTTLE/BRAKE', 'DOORS/COMM', 'DOORS/HATCHES', 'TRANS-PENNINE', 'RE-RECORD',
+            '18c', '27c', 'London Euston', 'Open the Cab Door', 'Drive {TrainName} to Crewe',
+        ):
+            self.assertTrue(text_ops.is_translatable(good, is_mod=True), f'should accept {good!r}')
+
+        # Genuine technical codes & fragments MUST still be rejected
+        for bad in ('', 'r', 's', 'T-', 'b.', 'REX 58', '1A23', 'R 1234', '377/3', '86/2', 'A/B', '/Game/Route/Test', 'A_B_C'):
+            self.assertFalse(text_ops.is_translatable(bad, is_mod=True), f'should reject {bad!r}')
+
+        # P0-1: prefixless prose & UI prompts MUST NOT be split by decompose_service
+        for non_service in (
+            'Begin by setting the headlights to the tail position.',
+            'Click the Right Mouse button to switch between Look and Control modes.',
+            'Continue to walk the length of the train, checking as you go',
+            'Drive this Avanti West Coast service from London Euston to Milton Keynes Central.',
+            'Move to Guard Panel',
+            'Set the DRA to OFF',
+            'Pantograph Selector to AUTO',
+            'A - B to C',
+        ):
+            self.assertIsNone(text_ops.decompose_service(non_service), f'must not decompose {non_service!r}')
+
+        # P0-1: tight-dash headcodes, alphanumeric pairs, parenthesized trains, and trailing spaces MUST work
+        svc_tight = text_ops.decompose_service('1Y28- Birmingham New Street to London Euston')
+        self.assertIsNotNone(svc_tight)
+        self.assertEqual(svc_tight['origin'], 'Birmingham New Street')
+        self.assertEqual(svc_tight['destination'], 'London Euston')
+
+        svc_s3 = text_ops.decompose_service('S3 (5731) Bregenz to St. Margrethen ')
+        self.assertIsNotNone(svc_s3)
+        self.assertEqual(svc_s3['origin'], 'Bregenz')
+        self.assertEqual(svc_s3['destination'], 'St. Margrethen')
+        self.assertEqual(
+            text_ops.assemble_service('S3 (5731) Bregenz to St. Margrethen ', svc_s3, '布雷根茨', '圣马格雷滕'),
+            'S3 (5731) 布雷根茨 — 圣马格雷滕 ',
+        )
+
+        svc_201 = text_ops.decompose_service('201D-01 - Harrow & Wealdstone to Elephant & Castle')
+        self.assertIsNotNone(svc_201)
+        self.assertEqual(svc_201['origin'], 'Harrow & Wealdstone')
+
+        # P2-3: comma-separated Part suffix
+        svc_comma = text_ops.decompose_service('1W00 Brighton to Bedford, Part 1')
+        self.assertIsNotNone(svc_comma)
+        self.assertEqual(svc_comma['origin'], 'Brighton')
+        self.assertEqual(svc_comma['destination'], 'Bedford')
+        self.assertEqual(
+            text_ops.assemble_service('1W00 Brighton to Bedford, Part 1', svc_comma, '布莱顿', '贝德福德'),
+            '1W00 布莱顿 — 贝德福德，第 1 部分',
+        )
+
+        # P0-2: template with residual alphanumeric digits (S3, Mk2D, 201D) + natural Chinese reordering
+        s_mk2d = 'Class 86/2 Intercity 12 + 4 Mk2D Coaches'
+        tpl = text_ops.make_template(s_mk2d, '', {})
+        self.assertIsNotNone(tpl)
+        self.assertEqual(
+            text_ops.restore_template(s_mk2d, tpl['literals'], 'Class ⟦T0⟧/⟦T1⟧ 城际 ⟦T2⟧ + ⟦T3⟧ Mk2D 车厢'),
+            s_mk2d.replace('Intercity', '城际').replace('Coaches', '车厢'),
+        )
+        # Reordered markers in Chinese
+        s_plat = 'Platform 2 at 08:30'
+        tpl_plat = text_ops.make_template(s_plat, '', {})
+        self.assertEqual(
+            text_ops.restore_template(s_plat, tpl_plat['literals'], '⟦T1⟧ 在 ⟦T0⟧ 号站台'),
+            '08:30 在 2 号站台',
+        )
+        # Hallucinated extra digit or missing marker must still fail
+        self.assertIsNone(text_ops.restore_template(s_plat, tpl_plat['literals'], '⟦T1⟧ 在 ⟦T0⟧ 号站台 9'))
+        self.assertIsNone(text_ops.restore_template(s_plat, tpl_plat['literals'], '⟦T1⟧ 在站台'))
+
+    def test_reuse_force_import_glossary_and_delta_mod_pack(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ns = load_colab_engine(root)
+
+            s_a = 'Open Cab Door'
+            s_b = 'Close Cab Door'
+            s_n = 'Neckartalbahn Route Intro'
+            s_svc1 = '1H15: London Euston to Crewe'
+            s_svc2 = '2C10: Crewe to Neckarstadt'
+            s_tpl_single = 'Platform 9 ready'
+            s_sw = 'Switch'
+            s_horn = 'Horn'
+            s_m1 = 'Doncaster Heritage Special'
+            s_m2 = 'Sheffield Flyer'
+            s_m_unused = 'Removed Route Mod'
+            s_m3 = 'Leeds Express'
+
+            strings = {}
+            for s, scopes, paks in [
+                (s_a, ['dlc'], ['Class70']),
+                (s_b, ['dlc'], ['Class70']),
+                (s_n, ['dlc'], ['Neckartalbahn']),
+                (s_svc1, ['dlc'], ['Class70', 'Neckartalbahn']),
+                (s_svc2, ['dlc'], ['Neckartalbahn']),
+                (s_tpl_single, ['dlc'], ['Class70']),
+                (s_sw, ['dlc'], ['Class70']),
+                (s_horn, ['dlc'], ['Class70']),
+                (s_m1, ['mod'], ['ModA']),
+                (s_m2, ['mod'], ['ModB']),
+                (s_m_unused, ['mod'], ['ModUnused']),
+            ]:
+                strings[text_ops.text_sha16(s)] = {'s': s, 'de': '', 'scopes': scopes, 'paks': paks}
+
+            dlc_tables = {
+                'TS2Prototype/Plugins/DLC/Class70/Content/Localization/Class70/zh/Class70.locres': {
+                    'pak': 'Class70',
+                    'entries': [
+                        ['NS/K1', locres.native_hash(s_a), None, text_ops.text_sha16(s_a)],
+                        ['NS/K2', locres.native_hash(s_b), None, text_ops.text_sha16(s_b)],
+                        ['NS/K3', locres.native_hash(s_svc1), None, text_ops.text_sha16(s_svc1)],
+                        ['NS/K5', locres.native_hash(s_tpl_single), None, text_ops.text_sha16(s_tpl_single)],
+                        ['NS/KSW', locres.native_hash(s_sw), None, text_ops.text_sha16(s_sw)],
+                        ['NS/KH', locres.native_hash(s_horn), None, text_ops.text_sha16(s_horn)],
+                    ],
+                },
+                'TS2Prototype/Plugins/DLC/Neckar/Content/Localization/Neckar/zh/Neckar.locres': {
+                    'pak': 'Neckartalbahn',
+                    'entries': [
+                        ['NS/KN', locres.native_hash(s_n), None, text_ops.text_sha16(s_n)],
+                        ['NS/KN2', locres.native_hash(s_svc2), None, text_ops.text_sha16(s_svc2)],
+                    ],
+                },
+            }
+            core_path = 'TS2Prototype/Content/Localization/CSXHeavyHaul/zh/CSXHeavyHaul.locres'
+            mod_tables = {
+                'core_path': core_path,
+                'stock_core': [['CORE/K0', locres.native_hash('Core'), '核心']],
+                'mods': {
+                    'ModA': {'native_tables': {}, 'core_additions': [['MOD/A1', locres.native_hash(s_m1), text_ops.text_sha16(s_m1)]]},
+                    'ModB': {'native_tables': {}, 'core_additions': [['MOD/B1', locres.native_hash(s_m2), text_ops.text_sha16(s_m2)]]},
+                    'ModUnused': {'native_tables': {}, 'core_additions': [['MOD/U1', locres.native_hash(s_m_unused), text_ops.text_sha16(s_m_unused)]]},
+                },
+            }
+            official_mem = {
+                text_ops.text_sha16('London Euston'): '伦敦尤斯顿',
+                text_ops.text_sha16('Crewe'): '克鲁',
+                text_ops.text_sha16('Switch'): '切换',
+            }
+            glossary = {'Switch': '道岔', 'Horn': '鸣笛'}
+
+            # Seed history + single-item template history
+            tpl_example = text_ops.make_template('Platform 2 ready', '', {})
+            ns['append_jsonl_tm'](ns['AI_TM_PATH'], [
+                {'k': text_ops.text_sha16(s_a), 's': s_a, 'zh': '旧译打开门', 'run': 'old-run', 'sess': 's0'},
+                {'k': text_ops.text_sha16(s_n), 's': s_n, 'zh': '旧译内卡', 'run': 'old-run', 'sess': 's0'},
+                {'k': text_ops.text_sha16(s_b), 's': s_b, 'zh': '新译关门', 'run': 'run-1', 'sess': 'sess-1'},
+            ])
+            ns['append_jsonl_tm'](ns['TEMPLATE_TM_PATH'], [
+                {'k': tpl_example['key'], 'src': tpl_example['src'], 'zh': '站台 ⟦T0⟧ 就绪', 'run': 'old-run', 'sess': 's0'},
+            ])
+
+            # 1) Force retranslate (REUSE_DRIVE_TM=False, RESUME_CURRENT_RUN=True) + Glossary reconciliation
+            p1 = ns['compute_work_plan'](
+                strings, dlc_tables, mod_tables, official_mem, glossary,
+                reuse_drive_tm=False, reuse_official_tm=True, use_glossary_exact=True,
+                resume_current_run=True, run_tag='run-1', session_id='sess-1',
+            )
+            self.assertNotIn(text_ops.text_sha16(s_a), p1['resolved'])
+            self.assertEqual(p1['resolved'][text_ops.text_sha16(s_b)], '新译关门')
+            self.assertEqual(p1['resolved'][text_ops.text_sha16(s_svc1)], '1H15: 伦敦尤斯顿 — 克鲁')
+            self.assertEqual(p1['resolved'][text_ops.text_sha16(s_sw)], '切换')  # official_mem beats glossary conflict
+            self.assertEqual(p1['resolved'][text_ops.text_sha16(s_horn)], '鸣笛')  # non-conflicting glossary reused
+
+            # 2) Reuse Drive TM + single-item template reuse + shared-station FORCE_RETRANSLATE_PAKS
+            p2 = ns['compute_work_plan'](
+                strings, dlc_tables, mod_tables, official_mem, glossary,
+                reuse_drive_tm=True, force_retranslate_paks=['Neckartalbahn'],
+                resume_current_run=True, run_tag='run-1', session_id='sess-1',
+            )
+            self.assertEqual(p2['resolved'][text_ops.text_sha16(s_a)], '旧译打开门')
+            self.assertEqual(p2['resolved'][text_ops.text_sha16(s_tpl_single)], '站台 9 就绪')  # P1-1c singleton reused!
+            self.assertNotIn(text_ops.text_sha16(s_n), p2['resolved'])
+            # P1-1a: shared station 'Crewe' (used in both Class70 and Neckartalbahn) MUST be forced!
+            self.assertIn(text_ops.text_sha16('Crewe'), p2['station_queue'])
+            self.assertIn(text_ops.text_sha16('Neckarstadt'), p2['station_queue'])
+
+            # 3) Import external .pak with 1 matching hash and 1 stale hash
+            imp_stage = root / 'imp_stage'
+            locres.save(imp_stage / 'TS2Prototype/Plugins/DLC/Class70/Content/Localization/Class70/zh/Class70.locres', {
+                'NS/K1': (locres.native_hash(s_a), '导入包开门'),
+            })
+            locres.save(imp_stage / 'TS2Prototype/Plugins/DLC/Neckar/Content/Localization/Neckar/zh/Neckar.locres', {
+                'NS/KN': (locres.native_hash('OLD ENGLISH SOURCE'), '过期内卡译文'),
+            })
+            subprocess.run([str(REPAK), 'pack', str(imp_stage), str(root / 'imports' / 'external.pak'), '--version', 'V11', '-q'], check=True)
+
+            p3 = ns['compute_work_plan'](
+                strings, dlc_tables, mod_tables, official_mem, glossary,
+                reuse_drive_tm=False, use_imported_paks=True, resume_current_run=False, repak_bin=REPAK,
+            )
+            self.assertEqual(p3['resolved'][text_ops.text_sha16(s_a)], '导入包开门')
+            self.assertNotIn(text_ops.text_sha16(s_n), p3['resolved'])
+
+            # 4) Full mod pack followed by mods_delta merge with manual override + uninstalled Mod pruning
+            ns['append_jsonl_tm'](ns['AI_TM_PATH'], [
+                {'k': text_ops.text_sha16(s_m1), 's': s_m1, 'zh': '唐卡斯特遗产专列', 'run': 'run-1', 'sess': 'sess-1'},
+                {'k': text_ops.text_sha16(s_m2), 's': s_m2, 'zh': '谢菲尔德快车', 'run': 'run-1', 'sess': 'sess-1'},
+                {'k': text_ops.text_sha16(s_m_unused), 's': s_m_unused, 'zh': '将被卸载模组', 'run': 'run-1', 'sess': 'sess-1'},
+            ])
+            built1 = ns['pack_outputs'](
+                strings, dlc_tables, mod_tables, official_mem, glossary,
+                bundle_mode='mods', scope='mods', allow_partial=True, reuse_drive_tm=True, repak_bin=REPAK,
+            )
+            self.assertEqual([p.name for p in built1], ['TSW7-ZH-Mods_P.pak'])
+
+            # Edit manual_overrides.csv for ModA (untouched in delta) & uninstall ModUnused
+            ns['MANUAL_CSV'].write_text(f'source,zh\n{s_m1},唐卡斯特遗产专列_人工修正\n', encoding='utf-8-sig')
+            s_m2_new = 'Sheffield Flyer Updated'
+            strings_delta = {
+                text_ops.text_sha16(s_m2_new): {'s': s_m2_new, 'de': '', 'scopes': ['mod'], 'paks': ['ModB']},
+                text_ops.text_sha16(s_m3): {'s': s_m3, 'de': '', 'scopes': ['mod'], 'paks': ['ModC']},
+            }
+            ns['append_jsonl_tm'](ns['AI_TM_PATH'], [
+                {'k': text_ops.text_sha16(s_m2_new), 's': s_m2_new, 'zh': '谢菲尔德快车新版', 'run': 'run-2', 'sess': 'sess-2'},
+                {'k': text_ops.text_sha16(s_m3), 's': s_m3, 'zh': '利兹特快', 'run': 'run-2', 'sess': 'sess-2'},
+            ])
+            mod_tables_delta = {
+                'core_path': core_path,
+                'stock_core': [['CORE/K0', locres.native_hash('Core'), '核心']],
+                'mods': {
+                    'ModB': {'native_tables': {}, 'core_additions': [['MOD/B1', locres.native_hash(s_m2_new), text_ops.text_sha16(s_m2_new)]]},
+                    'ModC': {'native_tables': {}, 'core_additions': [['MOD/C1', locres.native_hash(s_m3), text_ops.text_sha16(s_m3)]]},
+                },
+            }
+            built2 = ns['pack_outputs'](
+                strings_delta, {}, mod_tables_delta, official_mem, glossary,
+                bundle_mode='mods_delta', scope='mods', allow_partial=False, merge_previous_mods=True,
+                reuse_drive_tm=True, run_tag='run-2', session_id='sess-2',
+                active_mod_paks=['ModA', 'ModB', 'ModC'], repak_bin=REPAK,
+            )
+            unpack_dir = root / 'verify_mods'
+            subprocess.run([str(REPAK), 'unpack', str(built2[0]), '-o', str(unpack_dir), '-q'], check=True)
+            core_res = locres.read(unpack_dir / core_path)
+            self.assertEqual(core_res['CORE/K0'][1], '核心')
+            self.assertEqual(core_res['MOD/A1'][1], '唐卡斯特遗产专列_人工修正')  # live re-resolved from manual_overrides!
+            self.assertEqual(core_res['MOD/B1'][1], '谢菲尔德快车新版')
+            self.assertEqual(core_res['MOD/C1'][1], '利兹特快')
+            self.assertNotIn('MOD/U1', core_res)  # uninstalled ModUnused pruned!
+
+    def test_delta_preserved_import_station_refresh_and_uninstall_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ns = load_colab_engine(root)
+            core_path = 'TS2Prototype/Content/Localization/CSXHeavyHaul/zh/CSXHeavyHaul.locres'
+
+            s_imp = 'Preserved Mod Importable Text'
+            s_stale = 'Preserved Mod Stale Text'
+            s_svc = '1H15: Brighton to Bedford'
+            strings_full = {
+                text_ops.text_sha16(s_imp): {'s': s_imp, 'de': '', 'scopes': ['mod'], 'paks': ['ModA']},
+                text_ops.text_sha16(s_stale): {'s': s_stale, 'de': '', 'scopes': ['mod'], 'paks': ['ModA']},
+                text_ops.text_sha16(s_svc): {'s': s_svc, 'de': '', 'scopes': ['mod'], 'paks': ['ModA']},
+            }
+            ns['append_jsonl_tm'](ns['AI_TM_PATH'], [
+                {'k': text_ops.text_sha16(s_imp), 's': s_imp, 'zh': '旧译ModA', 'run': 'run-1', 'sess': 'sess-1'},
+                {'k': text_ops.text_sha16(s_stale), 's': s_stale, 'zh': '旧译过期', 'run': 'run-1', 'sess': 'sess-1'},
+            ])
+            ns['append_jsonl_tm'](ns['STATION_TM_PATH'], [
+                {'k': text_ops.text_sha16('Brighton'), 's': 'Brighton', 'zh': '布莱顿', 'run': 'run-1', 'sess': 'sess-1'},
+                {'k': text_ops.text_sha16('Bedford'), 's': 'Bedford', 'zh': '贝德福德旧译', 'run': 'run-1', 'sess': 'sess-1'},
+            ])
+            mod_tables_full = {
+                'core_path': core_path,
+                'stock_core': [['CORE/K0', locres.native_hash('Core'), '核心']],
+                'mods': {
+                    'ModA': {
+                        'native_tables': {},
+                        'core_additions': [
+                            ['MOD/A_IMP', locres.native_hash(s_imp), text_ops.text_sha16(s_imp)],
+                            ['MOD/A_STALE', locres.native_hash(s_stale), text_ops.text_sha16(s_stale)],
+                            ['MOD/A_SVC', locres.native_hash(s_svc), text_ops.text_sha16(s_svc)],
+                        ],
+                    },
+                    'ModB': {
+                        'native_tables': {},
+                        'core_additions': [['MOD/B1', locres.native_hash(s_imp), text_ops.text_sha16(s_imp)]],
+                    },
+                },
+            }
+            ns['pack_outputs'](
+                strings_full, {}, mod_tables_full, {}, {},
+                bundle_mode='mods', scope='mods', allow_partial=False,
+                reuse_drive_tm=True, run_tag='run-1', session_id='sess-1', repak_bin=REPAK,
+            )
+
+            # P1-2A: Put external.pak in imports/ targeting ModA (NOT present in delta mod_tables['mods'])
+            imp_stage = root / 'imp_delta'
+            locres.save(imp_stage / core_path, {
+                'MOD/A_IMP': (locres.native_hash(s_imp), '外部包新译ModA'),
+                'MOD/A_STALE': (locres.native_hash('OUTDATED SOURCE'), '外部包过期译文'),
+            })
+            subprocess.run([str(REPAK), 'pack', str(imp_stage), str(root / 'imports' / 'mod_patch.pak'), '--version', 'V11', '-q'], check=True)
+
+            # P1-2B: Update station 'Bedford' in station_tm under run-2 (ModA timetable service must refresh!)
+            ns['append_jsonl_tm'](ns['STATION_TM_PATH'], [
+                {'k': text_ops.text_sha16('Bedford'), 's': 'Bedford', 'zh': '贝德福德新译', 'run': 'run-2', 'sess': 'sess-2'},
+            ])
+
+            # P2-2: Uninstall-only mods_delta (mods={}, active_mod_paks=['ModA'])
+            # Put Brighton in official_mem so Brighton resolves even with reuse_drive_tm=False while Bedford comes from run-2
+            mod_tables_prune = {'core_path': core_path, 'stock_core': [['CORE/K0', locres.native_hash('Core'), '核心']], 'mods': {}}
+            built = ns['pack_outputs'](
+                {}, {}, mod_tables_prune, {text_ops.text_sha16('Brighton'): '布莱顿'}, {},
+                bundle_mode='mods_delta', scope='mods', allow_partial=False, merge_previous_mods=True,
+                reuse_drive_tm=False, use_imported_paks=True,
+                run_tag='run-2', session_id='sess-2', active_mod_paks=['ModA'], repak_bin=REPAK,
+            )
+            unpack_dir = root / 'verify_delta_prune'
+            subprocess.run([str(REPAK), 'unpack', str(built[0]), '-o', str(unpack_dir), '-q'], check=True)
+            core_res = locres.read(unpack_dir / core_path)
+            self.assertEqual(core_res['MOD/A_IMP'][1], '外部包新译ModA')  # P1-2A refreshed from imports/*.pak!
+            self.assertEqual(core_res['MOD/A_STALE'][1], '旧译过期')  # stale hash rejected!
+            self.assertEqual(core_res['MOD/A_SVC'][1], '1H15: 布莱顿 — 贝德福德新译')  # P1-2B station refresh!
+            self.assertNotIn('MOD/B1', core_res)  # P2-2 ModB pruned on uninstall-only delta!
+
+    def test_intra_mod_ambiguous_key_preserved_in_extract_pack(self):
+        import extract_pack
+        import struct
+
+        def make_ftext(ns_str: str, key_hex32: str, src: str) -> bytes:
+            def fstr(t: str) -> bytes:
+                b = t.encode('ascii') + b'\0'
+                return struct.pack('<i', len(b)) + b
+            # uint32 flags=0 (plus padding byte 0 before namespace), fstring(ns), fstring(key_hex32), fstring(src)
+            return b'\x00' * 5 + fstr(ns_str) + fstr(key_hex32) + fstr(src)
+
+        key_hex = '061C11B148B1D807F2CE45954C3DFE6A'
+        uexp_bytes = make_ftext('NS', key_hex, 'Short Objective') + b'\x00\x00' + make_ftext('NS', key_hex, 'Long Detailed Objective Text')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            core_dir = root / 'core'
+            dlc_dir = root / 'dlc'
+            mod_dir = root / 'mods'
+            for d in (core_dir, dlc_dir, mod_dir):
+                d.mkdir()
+            # Minimal core pak with CSXHeavyHaul.locres
+            core_stage = root / 'core_stage'
+            core_path = 'TS2Prototype/Content/Localization/CSXHeavyHaul/zh/CSXHeavyHaul.locres'
+            locres.save(core_stage / core_path, {'CORE/K0': (locres.native_hash('Core'), '核心')})
+            subprocess.run([str(REPAK), 'pack', str(core_stage), str(core_dir / 'Core.pak'), '--version', 'V11', '-q'], check=True)
+
+            # Minimal mod pak with intra-mod ambiguous key in Scenarios/S1.uexp
+            mod_stage = root / 'mod_stage'
+            uexp_path = mod_stage / 'TS2Prototype/Plugins/DLC/TestMod/Content/Scenarios/S1.uexp'
+            uexp_path.parent.mkdir(parents=True, exist_ok=True)
+            uexp_path.write_bytes(uexp_bytes)
+            subprocess.run([str(REPAK), 'pack', str(mod_stage), str(mod_dir / 'ModAmbig.pak'), '--version', 'V11', '-q'], check=True)
+
+            out_zip = root / 'out.zip'
+            # Isolate extract_pack cache/output paths cleanly
+            old_paths = (extract_pack.CACHE_DIR, extract_pack.INDEX_CACHE_PATH, extract_pack.MOD_SNAPSHOT_PATH,
+                         extract_pack.MOD_KEY_REGISTRY_PATH, extract_pack.OUTPUT_DIR)
+            try:
+                extract_pack.CACHE_DIR = root / 'cache'
+                extract_pack.INDEX_CACHE_PATH = extract_pack.CACHE_DIR / 'pak_index_cache.json'
+                extract_pack.MOD_SNAPSHOT_PATH = extract_pack.CACHE_DIR / 'last_mod_snapshot.json'
+                extract_pack.MOD_KEY_REGISTRY_PATH = extract_pack.CACHE_DIR / 'mod_key_registry.json'
+                extract_pack.OUTPUT_DIR = root / 'output'
+                extract_pack.OUTPUT_DIR.mkdir()
+                extract_pack.main(['--mode', 'mods', '--core-dir', str(core_dir), '--dlc-dir', str(dlc_dir), '--mod-dir', str(mod_dir), '--out', str(out_zip)])
+
+                reg = json.loads(extract_pack.MOD_KEY_REGISTRY_PATH.read_text(encoding='utf-8'))
+                self.assertEqual(reg['ModAmbig'][f'NS/{key_hex}'], ['Long Detailed Objective Text', 'Short Objective'])
+                report_text = (extract_pack.OUTPUT_DIR / 'Mod-report.csv').read_text(encoding='utf-8-sig')
+                self.assertIn('ModAmbig,0,0,0,0,1,0', report_text)  # ambiguous=1!
+            finally:
+                (extract_pack.CACHE_DIR, extract_pack.INDEX_CACHE_PATH, extract_pack.MOD_SNAPSHOT_PATH,
+                 extract_pack.MOD_KEY_REGISTRY_PATH, extract_pack.OUTPUT_DIR) = old_paths
+
+    def test_mock_openai_transient_retry_bisect_and_parallel(self):
+        attempts = {'count': 0}
+        lock = threading.Lock()
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                body = json.loads(self.rfile.read(length))
+                items = json.loads(body['messages'][1]['content'])
+                with lock:
+                    attempts['count'] += 1
+                    n = attempts['count']
+                # Inject transient 503 on first 2 calls to verify backoff retry
+                if n <= 2:
+                    self.send_response(503)
+                    self.end_headers()
+                    self.wfile.write(b'server busy')
+                    return
+                if len(items) > 2:
+                    self.send_response(400)
+                    self.end_headers()
+                    self.wfile.write(b'context length exceeded')
+                    return
+                rows = [{'id': it['id'], 'zh': f'中文_{it["src"]}'} for it in items]
+                payload = json.dumps({'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps({'rows': rows})}}]})
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(payload.encode('utf-8'))
+
+            def log_message(self, *args):
+                pass
+
+        srv = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                ns = load_colab_engine(Path(tmp))
+                ns['time'].sleep = lambda _s: None  # speed up backoff in unit test
+                url = f'http://127.0.0.1:{srv.server_port}'
+                ids = ['id1', 'id2', 'id3', 'id4']
+                src_map = {'id1': 'Hello {0}', 'id2': 'Door', 'id3': 'Brake', 'id4': 'Horn'}
+
+                def row_fn(k, pos):
+                    masked, saved = text_ops.mask_protected(src_map[k])
+                    return {'id': pos, 'src': masked}, saved
+
+                def val_fn(k, zh, saved):
+                    return text_ops.unmask_protected(zh, saved)
+
+                collected = {}
+
+                def worker(b):
+                    ans = ns['translate_with_bisect'](b, row_fn, val_fn, 'sys', url, 'qwen4', {})
+                    collected.update(ans)
+
+                ns['run_parallel_batches'](ns['make_batches'](ids, row_fn, 4), worker, len(ids), 2, 'test')
+                self.assertEqual(collected['id1'], '中文_Hello {0}')
+                self.assertEqual(len(collected), 4)
+                self.assertGreaterEqual(attempts['count'], 5)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_qa_audit_translation_and_qa_check(self):
+        self.assertEqual(text_ops.audit_translation('Open {0} doors', '打开 {0} 扇车门'), [])
+        self.assertIn('token_mismatch', text_ops.audit_translation('Open {0} doors', '打开车门'))
+        self.assertIn('number_mismatch', text_ops.audit_translation('Speed 80 km/h', '限速 120 公里/小时'))
+        self.assertIn('model_artifact', text_ops.audit_translation('Cab Light', '驾驶室灯 ⟦T0⟧'))
+        self.assertIn('model_artifact', text_ops.audit_translation('Cab Light', '```json\n{"zh": "灯"}'))
+        self.assertIn('no_han', text_ops.audit_translation('Cab Light', 'Cab Light'))
+        self.assertIn('length_anomaly', text_ops.audit_translation('Drive this long freight train all the way from Carlisle to Crewe.', '开'))
+        self.assertIn('high_latin_ratio', text_ops.audit_translation('Drive this service to London Euston terminal', '开往 London Euston terminal station service'))
+
+    def test_dlc_scope_missing_and_fixes_and_prune(self):
+        import extract_pack
+        import qa_check
+        from zipfile import ZipFile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            core_dir, dlc_dir, mod_dir, ref_dir = root / 'core', root / 'dlc', root / 'mods', root / 'ref'
+            for d in (core_dir, dlc_dir, mod_dir, ref_dir):
+                d.mkdir()
+
+            # Core pak
+            core_stage = root / 'core_stage'
+            core_path = 'TS2Prototype/Content/Localization/CSXHeavyHaul/zh/CSXHeavyHaul.locres'
+            locres.save(core_stage / core_path, {'CORE/K0': (locres.native_hash('Core'), '核心')})
+            subprocess.run([str(REPAK), 'pack', str(core_stage), str(core_dir / 'Core.pak'), '--version', 'V11', '-q'], check=True)
+
+            # 1) Healthy official DLC (has 10/11 translated + 1 missing abbr 'LZB' + 1 non-Han format '{Temperature}°C')
+            #    PLUS 1 known-bad official translation ('Bad Official') + 1 NBSP-only tweak + 1 English reversion
+            healthy_slot_en = 'TS2Prototype/Plugins/DLC/Healthy/Content/Localization/Healthy/en/Healthy.locres'
+            healthy_slot_zh = 'TS2Prototype/Plugins/DLC/Healthy/Content/Localization/Healthy/zh/Healthy.locres'
+            h_stage = root / 'h_stage'
+            en_rows = {f'NS/OK{i}': (locres.native_hash(f'Train Brake {i}'), f'Train Brake {i}') for i in range(10)}
+            en_rows['NS/LZB'] = (locres.native_hash('LZB'), 'LZB')
+            en_rows['NS/TEMP'] = (locres.native_hash('{Temperature}°C'), '{Temperature}°C')
+            en_rows['NS/BAD'] = (locres.native_hash('Heathrow Connect'), 'Heathrow Connect')
+            en_rows['NS/NBSP'] = (locres.native_hash('Platform 1'), 'Platform 1')
+            en_rows['NS/ENG'] = (locres.native_hash('Cardiff Bay'), 'Cardiff Bay')
+            locres.save(h_stage / healthy_slot_en, en_rows)
+
+            zh_rows = {f'NS/OK{i}': (locres.native_hash(f'Train Brake {i}'), f'列车制动 {i}') for i in range(10)}
+            zh_rows['NS/TEMP'] = (locres.native_hash('{Temperature}°C'), '{Temperature}°C')
+            zh_rows['NS/BAD'] = (locres.native_hash('Heathrow Connect'), '希思罗遗产铁路')
+            zh_rows['NS/NBSP'] = (locres.native_hash('Platform 1'), '站台\xa01')
+            zh_rows['NS/ENG'] = (locres.native_hash('Cardiff Bay'), '卡迪夫湾站')
+            locres.save(h_stage / healthy_slot_zh, zh_rows)
+            subprocess.run([str(REPAK), 'pack', str(h_stage), str(dlc_dir / 'TS2Prototype-WindowsNoEditor-Healthy.pak'), '--version', 'V11', '-q'], check=True)
+
+            # Reference fix tree matching Healthy
+            ref_rows = dict(zh_rows)
+            ref_rows['NS/BAD'] = (locres.native_hash('Heathrow Connect'), '社区参考希思罗连线')
+            ref_rows['NS/NBSP'] = (locres.native_hash('Platform 1'), '站台 1')  # NBSP only -> ignored!
+            ref_rows['NS/ENG'] = (locres.native_hash('Cardiff Bay'), 'Cardiff Bay')  # English reversion -> ignored!
+            locres.save(ref_dir / healthy_slot_zh, ref_rows)
+
+            # 2) Low-coverage DLC (1/10 = 10% < 70%) -> treated as unlocalized, all 9 missing queued
+            low_slot_en = 'TS2Prototype/Plugins/DLC/LowCov/Content/Localization/LowCov/en/LowCov.locres'
+            low_slot_zh = 'TS2Prototype/Plugins/DLC/LowCov/Content/Localization/LowCov/zh/LowCov.locres'
+            l_stage = root / 'l_stage'
+            locres.save(l_stage / low_slot_en, {f'NS/L{i}': (locres.native_hash(f'Cab Switch {i}'), f'Cab Switch {i}') for i in range(10)})
+            locres.save(l_stage / low_slot_zh, {'NS/L0': (locres.native_hash('Cab Switch 0'), '驾驶室开关 0')})
+            subprocess.run([str(REPAK), 'pack', str(l_stage), str(dlc_dir / 'TS2Prototype-WindowsNoEditor-LowCov.pak'), '--version', 'V11', '-q'], check=True)
+
+            out_zip = root / 'clean.zip'
+            old_paths = (extract_pack.CACHE_DIR, extract_pack.INDEX_CACHE_PATH, extract_pack.MOD_SNAPSHOT_PATH,
+                         extract_pack.MOD_KEY_REGISTRY_PATH, extract_pack.OUTPUT_DIR)
+            try:
+                extract_pack.CACHE_DIR = root / 'cache'
+                extract_pack.INDEX_CACHE_PATH = extract_pack.CACHE_DIR / 'pak_index_cache.json'
+                extract_pack.MOD_SNAPSHOT_PATH = extract_pack.CACHE_DIR / 'last_mod_snapshot.json'
+                extract_pack.MOD_KEY_REGISTRY_PATH = extract_pack.CACHE_DIR / 'mod_key_registry.json'
+                extract_pack.OUTPUT_DIR = root / 'output'
+                extract_pack.OUTPUT_DIR.mkdir()
+                extract_pack.main([
+                    '--mode', 'dlc', '--dlc-scope', 'missing-and-fixes',
+                    '--fix-ref-dir', str(ref_dir),
+                    '--core-dir', str(core_dir), '--dlc-dir', str(dlc_dir), '--mod-dir', str(mod_dir),
+                    '--out', str(out_zip),
+                ])
+            finally:
+                (extract_pack.CACHE_DIR, extract_pack.INDEX_CACHE_PATH, extract_pack.MOD_SNAPSHOT_PATH,
+                 extract_pack.MOD_KEY_REGISTRY_PATH, extract_pack.OUTPUT_DIR) = old_paths
+
+            with ZipFile(out_zip) as zf:
+                meta = json.loads(zf.read('meta.json'))
+                off_mem = json.loads(zf.read('official_memory.json'))
+                strings = json.loads(zf.read('strings.json'))
+                dlc_tables = json.loads(zf.read('dlc_tables.json'))
+                glossary = json.loads(zf.read('glossary.json'))
+
+            self.assertEqual(meta['stats']['dlc_fix_keys'], 1)
+            # Only NS/BAD ('Heathrow Connect') should be pending in Healthy; LZB, {Temperature}°C, NBSP, ENG must NOT be queued!
+            healthy_pending = [e for e in dlc_tables[healthy_slot_zh]['entries'] if e[3] is not None]
+            self.assertEqual(len(healthy_pending), 1)
+            self.assertEqual(strings[healthy_pending[0][3]]['s'], 'Heathrow Connect')
+            # Known-bad official translation '希思罗遗产铁路' MUST NOT be in official_memory!
+            self.assertNotIn(text_ops.text_sha16('Heathrow Connect'), off_mem)
+            # LowCov (10% coverage) has all 9 missing keys queued
+            low_pending = [e for e in dlc_tables[low_slot_zh]['entries'] if e[3] is not None]
+            self.assertEqual(len(low_pending), 9)
+
+            # Now test Colab pack_outputs: EXCLUDE_DLC_PAKS + PRUNE_LIBRARY_TO_CURRENT + PAK diff + qa_check
+            ns = load_colab_engine(root / 'colab_ws')
+            # Seed ai_tm with current strings + 1 stale string not in current strings
+            records = [
+                {'k': sid, 's': rec['s'], 'zh': f'译_{rec["s"]}', 'run': 'run-1', 'sess': 'sess-1'}
+                for sid, rec in strings.items()
+            ]
+            records.append({'k': 'deadbeef00000000', 's': 'Obsolete String', 'zh': '过期译文', 'run': 'run-1', 'sess': 'sess-1'})
+            ns['append_jsonl_tm'](ns['AI_TM_PATH'], records)
+
+            # Build initial PAK containing BOTH Healthy & LowCov
+            ns['pack_outputs'](
+                strings, dlc_tables, {'core_path': core_path, 'stock_core': [], 'mods': {}},
+                off_mem, glossary, bundle_mode='dlc', scope='dlc', reuse_drive_tm=True,
+                allow_partial=False, repak_bin=REPAK,
+            )
+            # Now exclude Healthy & prune library -> old PAK had 2 tables, new has 1 table (1 removed!)
+            built = ns['pack_outputs'](
+                strings, dlc_tables, {'core_path': core_path, 'stock_core': [], 'mods': {}},
+                off_mem, glossary, bundle_mode='dlc', scope='dlc', reuse_drive_tm=True,
+                exclude_dlc_paks=['Healthy'], prune_library=True,
+                allow_partial=False, repak_bin=REPAK,
+            )
+            self.assertTrue((ns['LIB_DIR'] / 'ai_tm.jsonl.bak').is_file())
+            self.assertNotIn('Obsolete String', ns['AI_TM_PATH'].read_text(encoding='utf-8'))
+            listed = subprocess.check_output([str(REPAK), 'list', str(built[0])], text=True, encoding='utf-8').splitlines()
+            self.assertEqual(listed, [low_slot_zh])
+
+            # Verify qa_check.inspect_pak runs cleanly on built PAK (with LowCov only)
+            low_only_zip = root / 'low_only.zip'
+            with ZipFile(out_zip) as src_z, ZipFile(low_only_zip, 'w') as dst_z:
+                for n in src_z.namelist():
+                    if n == 'dlc_tables.json':
+                        dst_z.writestr(n, json.dumps({low_slot_zh: dlc_tables[low_slot_zh]}))
+                    else:
+                        dst_z.writestr(n, src_z.read(n))
+            summary, qa_issues = qa_check.inspect_pak(low_only_zip, built[0], repak_bin=REPAK)
+            self.assertEqual(summary['checked_entries'], 10)
+            self.assertEqual(qa_issues, [])
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
