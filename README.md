@@ -83,3 +83,10 @@ python .\build_notebook.py
 - `qa_check.py`：独立离线 `.pak` 质量验收工具。
 - `glossary.csv`：基础铁路术语表。
 - `test_studio.py`：端到端单元与集成测试套件。
+
+---
+
+## 许可证
+
+本项目基于 [MIT License](LICENSE) 开源。
+
