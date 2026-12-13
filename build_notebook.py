@@ -44,7 +44,7 @@ def build():
     - `inputs/`：上传 `TSW7-Full-Input.zip` 或增量的 `TSW7-Mods-Delta-Input.zip`。
     - `imports/`：可随时放入任意已有的汉化 `.pak`（如 `ZHLoc.pak`、自己或他人制作的补丁），将 `USE_IMPORTED_PAKS = True` 后自动按原文哈希校验拼装。
     - `library/`：持久化保存 `ai_tm.jsonl`、`station_tm.jsonl`、`template_tm.jsonl`、`manual_overrides.csv` 和 `mod_state.json`。
-    - `outputs/`：直接输出适配 `UserContent` 的 `TSW7-ZH-DLC.pak` 与 `TSW7-ZH-Mods.pak`（不带 `_P` 后缀；Mods 默认自动挂载至本机已安装且未被改动的小型官方已汉化 DLC `.locres` 载体槽位，保留官方原文并注入全部 Mod 词条，100% 保证游戏加载且零冲突；无可用官方载体时自动回退为带 `.upluginmanifest`/`.ugc` 的独立插件包）。
+    - `outputs/`：直接输出适配 `UserContent` 的 `TSW7-ZH-DLC.pak`（含梅德韦河谷线硬编码标题安全修补，不新增第 3 个包）与 `TSW7-ZH-Mods.pak`（不带 `_P` 后缀；Mods 默认自动挂载至本机已安装且未被改动的小型官方已汉化 DLC `.locres` 载体槽位，保留官方原文并注入全部 Mod 词条，100% 保证游戏加载且零冲突；无可用官方载体时自动回退为带 `.upluginmanifest`/`.ugc` 的独立插件包）。
 
     ### 常用场景参数速查（第 1 节）
     1. **先核对后修补 / 日常增量 / 导入精简补充包（当前默认设置）**：`REUSE_DRIVE_TM = True`、`AUTO_HEAL_DRIVE_TM = True`、`USE_TEMPLATE_COMPRESSION = False`（默认关闭数字挖空压缩以保证完整语境高质量翻译）、`BATCH_ROWS = 10`、`MAX_BATCH_CHARS = 1200`、`PARALLEL_SLOTS = 4`（吃满 L4 算力，不做省 Token 妥协）。

@@ -1255,6 +1255,112 @@ class StudioTests(unittest.TestCase):
             self.assertEqual(compat_summary['pak_kind_mods'], 1)
             self.assertEqual(compat_issues, [])
 
+    def test_patch_culture_invariant_ftext_and_dlc_embed(self):
+        import audit_repair
+        import extract_pack
+        import qa_check
+        import struct
+        from zipfile import ZipFile
+
+        # Verify expanded MOD_TEXT matches Almtalbahn & Euro Mod asset paths
+        for hit_path in (
+            'TS2Prototype/Plugins/DLC/AA_BPH_Almtalbahn/Content/RouteOrganization/AlmtalbahnRouteDef.uexp',
+            'TS2Prototype/Plugins/DLC/AA_BPH_Almtalbahn/Content/RouteOrganization/ATBTheme.uexp',
+            'TS2Prototype/Plugins/DLC/AA_BPH_Almtalbahn/Content/FreeRoam/FreeRoam_TT.uexp',
+            'TS2Prototype/Plugins/DLC/AA_AustriaBR204Pack/Content/RailDriver/EHC_BR204_MBS.uexp',
+        ):
+            self.assertIsNotNone(extract_pack.MOD_TEXT.search(hit_path), hit_path)
+            self.assertIsNone(extract_pack.EXCLUDE_ASSET.search(hit_path), hit_path)
+
+        # Build a minimal valid single-export UE4 .uasset/.uexp pair with CultureInvariant FText
+        old_title = 'Medway Valley Line'
+        old_fstr = struct.pack('<i', len(old_title) + 1) + old_title.encode('ascii') + b'\x00'
+        needle = b'\x02\x00\x00\x00\xff\x01\x00\x00\x00' + old_fstr
+        uexp = bytearray(b'\x00' * 16 + struct.pack('<i', len(needle)) + b'\x00' * 5 + needle + b'\xaa\xbb\xc1\x83\x2a\x9e')
+
+        hdr_prefix = bytearray(b'\xc1\x83\x2a\x9e' + b'\x00' * 16 + struct.pack('<i', 0))  # cv_cnt=0 -> p=24
+        # At p=24: TotalHeaderSize(4), FolderName("None"), PackageFlags(4), NameCnt/Off(8), GatherCnt/Off(8), ExpCnt/Off(8), BulkOff(8)
+        folder_fstr = locres.serialize_string('None')
+        name_off = 24 + 4 + len(folder_fstr) + 4 + 8 + 8 + 8 + 8  # right after BulkDataStartOffset
+        exp_off = name_off + 16
+        total_hdr = exp_off + 24
+        uasset = bytearray(hdr_prefix)
+        uasset += struct.pack('<i', total_hdr) + folder_fstr + struct.pack('<I', 0)
+        uasset += struct.pack('<ii', 1, name_off)
+        uasset += struct.pack('<ii', 0, 0)
+        uasset += struct.pack('<ii', 1, exp_off)
+        bulk_pos = len(uasset)
+        uasset += struct.pack('<q', total_hdr + len(uexp) - 4)
+        uasset += b'\x00' * (name_off - len(uasset)) + b'\x00' * (exp_off - name_off)
+        uasset += b'\x00' * 8 + struct.pack('<qq', len(uexp) - 4, total_hdr)
+
+        new_ua, new_ue = locres.patch_culture_invariant_ftext(bytes(uasset), bytes(uexp), old_title, '梅德韦河谷线')
+        self.assertIn('梅德韦河谷线'.encode('utf-16-le'), new_ue)
+        self.assertNotIn(b'Medway Valley Line', new_ue)
+        expected_delta = len(locres.serialize_string('梅德韦河谷线')) - len(old_fstr)
+        self.assertEqual(struct.unpack_from('<i', new_ue, 16)[0], len(needle) + expected_delta)
+        self.assertEqual(struct.unpack_from('<qq', new_ua, exp_off + 8), (len(new_ue) - 4, len(new_ua)))
+        self.assertEqual(struct.unpack_from('<q', new_ua, bulk_pos)[0], len(new_ua) + len(new_ue) - 4)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ns = load_colab_engine(root)
+            s_en = 'Medway Valley: Strood - Tonbridge'
+            sid = text_ops.text_sha16(s_en)
+            strings = {sid: {'s': s_en, 'de': '', 'scopes': ['dlc'], 'paks': ['MedwayValleyLine']}}
+            slot = 'TS2Prototype/Plugins/DLC/MedwayValley/Content/Localization/MedwayValley/zh/MedwayValley.locres'
+            dlc_tables = {slot: {'pak': 'MedwayValleyLine', 'entries': [['NS/K1', locres.native_hash(s_en), None, sid]]}}
+            patches = {
+                'TS2Prototype/Plugins/DLC/MedwayValley/Content/RouteDefinition/MedwayValleyRouteDefinition.uasset': new_ua,
+                'TS2Prototype/Plugins/DLC/MedwayValley/Content/RouteDefinition/MedwayValleyRouteDefinition.uexp': new_ue,
+            }
+            built = ns['pack_outputs'](
+                strings, dlc_tables, {'core_path': 'CSXHeavyHaul.locres', 'stock_core': [], 'mods': {}}, {}, {},
+                bundle_mode='dlc', scope='dlc', allow_partial=False,
+                reuse_drive_tm=True, dlc_binary_patches=patches, repak_bin=REPAK,
+            )
+            self.assertEqual([p.name for p in built], ['TSW7-ZH-DLC.pak'])
+            listed = set(subprocess.check_output([str(REPAK), 'list', str(built[0])], text=True).splitlines())
+            self.assertEqual(listed, {slot, *patches.keys()})
+            unpack_dir = root / 'unp'
+            subprocess.run([str(REPAK), 'unpack', str(built[0]), '-o', str(unpack_dir), '-q'], check=True)
+            self.assertEqual(locres.read(unpack_dir / slot)['NS/K1'][1], '梅德韦河谷线：斯特鲁德—汤布里奇')
+
+            in_zip = root / 'dlc.zip'
+            with ZipFile(in_zip, 'w') as zf:
+                zf.writestr('strings.json', json.dumps(strings))
+                zf.writestr('dlc_tables.json', json.dumps(dlc_tables))
+                zf.writestr('mod_tables.json', json.dumps({'core_path': 'CSXHeavyHaul.locres', 'stock_core': [], 'mods': {}}))
+            summary, issues = qa_check.inspect_pak(in_zip, built[0], repak_bin=REPAK)
+            self.assertEqual(summary['pak_kind_dlc'], 1)
+            self.assertEqual(issues, [])
+            audit_res = audit_repair.audit_paks(in_zip, dlc_pak=built[0], repak_bin=REPAK)
+            self.assertEqual(audit_res['struct_counts'], {})
+            self.assertEqual(audit_res['hard_unique_count'], 0)
+
+            # Exclusion check: excluding MedwayValley omits both its .locres and binary patch
+            built_excl = ns['pack_outputs'](
+                strings, dlc_tables, {'core_path': 'CSXHeavyHaul.locres', 'stock_core': [], 'mods': {}}, {}, {},
+                bundle_mode='dlc', scope='dlc', allow_partial=False, exclude_dlc_paks=['MedwayValleyLine', 'MedwayValley'],
+                dlc_binary_patches=patches, repak_bin=REPAK,
+            )
+            self.assertEqual(built_excl, [])
+
+            # Partial exclusion: another DLC stays while MedwayValley binary patch is omitted
+            s_other = 'Other Station'
+            sid_other = text_ops.text_sha16(s_other)
+            strings2 = {**strings, sid_other: {'s': s_other, 'de': '', 'scopes': ['dlc'], 'paks': ['OtherDLC']}}
+            slot2 = 'TS2Prototype/Plugins/DLC/OtherDLC/Content/Localization/OtherDLC/zh/OtherDLC.locres'
+            dlc2 = {**dlc_tables, slot2: {'pak': 'OtherDLC', 'entries': [['NS/K2', locres.native_hash(s_other), None, sid_other]]}}
+            ns['append_jsonl_tm'](ns['AI_TM_PATH'], [{'k': sid_other, 's': s_other, 'zh': '其他站', 'run': 'r1', 'sess': 's1'}])
+            built_excl2 = ns['pack_outputs'](
+                strings2, dlc2, {'core_path': 'CSXHeavyHaul.locres', 'stock_core': [], 'mods': {}}, {}, {},
+                bundle_mode='dlc', scope='dlc', allow_partial=False, exclude_dlc_paks=['MedwayValleyLine', 'MedwayValley'],
+                reuse_drive_tm=True, dlc_binary_patches=patches, repak_bin=REPAK,
+            )
+            listed_excl = set(subprocess.check_output([str(REPAK), 'list', str(built_excl2[0])], text=True).splitlines())
+            self.assertEqual(listed_excl, {slot2})
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

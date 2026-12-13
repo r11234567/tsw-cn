@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
-from locres import asset_text, native_hash, read
+from locres import asset_text, native_hash, patch_culture_invariant_ftext, read
 from text_ops import HAN, TOKEN, is_translatable, text_sha16
 
 ROOT = Path(__file__).resolve().parent
@@ -33,13 +33,20 @@ LOCALES = ('en-GB', 'en', 'de', 'zh', 'zh-CN', 'zh-Hans')
 LOC_PATCH_PREFIXES = ('zhloc', 'tsw7-zh-', 'tsw7-fresh-', 'tsw7-dlc-zh-')
 
 MOD_TEXT = re.compile(
-    r'/(?:Timetables?|TempTimetables|Scenarios?|RouteDefinitions?|Gameplay|Themes?|Stations?|Objectives?|'
-    r'RailVehicleDefinitions?|RVD|RollingStock|Formations?|FormationDesigner|VehicleDefinitions?|Liveries|'
-    r'Substitution|DataAssets|PIS|FrontEnd|Rewards?|Tutorials?|Training)/'
-    r'|/(?:RVD|TT|DLC|RV|RD|LIV|Livery|RFD|RVV|FRM|Formation|Scenario|SD|Obj)_'
-    r'|(?:Definition|DisplayName|Destination|Timetable|Formation|DataTrack|ContentManifest|Manifest)\.uexp$',
+    r'/(?:Timetables?|TempTimetables|Scenarios?|RouteDefinitions?|RouteOrganization|Gameplay|Themes?|Stations?|Objectives?|'
+    r'RailVehicleDefinitions?|RVD|RollingStock|Formations?|FormationDesigner|TimetableFormations|VehicleDefinitions?|Liveries|'
+    r'Substitution|DataAssets|Data|PIS|FrontEnd|Rewards?|Tutorials?|Training|FreeRoam|RailDriver|Widgets?|RouteMapWidget|L10N)/'
+    r'|/(?:RVD|TT|DLC|RV|RD|LIV|Livery|RFD|RVV|FRM|Formation|Scenario|SD|Obj|EHC|ObjectiveAction|DT|4024Title|SC|ATB)_'
+    r'|(?:Definition|DisplayName|Destination|Timetable|Formation|DataTrack|ContentManifest|Manifest|RouteDef|Theme|_TT)\.uexp$',
     re.I,
 )
+DLC_BINARY_PATCH_SPECS = [
+    (
+        'TS2Prototype/Plugins/DLC/MedwayValley/Content/RouteDefinition/MedwayValleyRouteDefinition',
+        'Medway Valley Line',
+        '梅德韦河谷线',
+    ),
+]
 DLC_UNLISTED_TEXT = re.compile(
     r'/(?:Timetables?|Rewards?|RouteDefinitions?|Themes?)/.*\.uexp$'
     r'|/(?:Scenarios?|Tutorials?|Training)/.*(?:Dialogue|Objective|Definition|Scenario_[A-Z])[^/]*\.uexp$',
@@ -222,6 +229,7 @@ def main(argv=None):
     parser.add_argument('--fix-ref-dir', type=Path, default=ROOT.parent / 'tswloc' / 'dist',
                         help='Optional reference .locres tree used strictly to locate known-bad official keys')
     parser.add_argument('--no-fix-ref', action='store_true', help='Disable locating official-fix keys from --fix-ref-dir')
+    parser.add_argument('--no-binary-patches', action='store_true', help='Disable generating embedded CultureInvariant .uasset/.uexp patches')
     parser.add_argument('--diff-against', type=Path, default=None, help='Optional prior input ZIP to compute removed/added tables')
     parser.add_argument('--only-mods', nargs='+', metavar='MOD', help='Extract only matching Mod PAKs (implies mods_delta)')
     parser.add_argument('--changed-mods', action='store_true', help='Extract only newly added or modified Mod PAKs since last snapshot')
@@ -776,6 +784,28 @@ def main(argv=None):
             })
 
     # 7. Write reports and content-addressed ZIP
+    binary_patches: dict[str, bytes] = {}
+    if include_dlc and not args.no_binary_patches:
+        for asset_base, old_ascii, new_zh in DLC_BINARY_PATCH_SPECS:
+            uasset_rel = f'{asset_base}.uasset'
+            uexp_rel = f'{asset_base}.uexp'
+            owner = next(
+                (p for p in dlc_paks if uasset_rel in pak_paths_map[p] and uexp_rel in pak_paths_map[p]),
+                None,
+            )
+            if owner is None:
+                continue
+            root = unpack_selected(owner, 'DLC', [uasset_rel, uexp_rel], force=args.force_rescan)
+            new_uasset, new_uexp = patch_culture_invariant_ftext(
+                (root / uasset_rel).read_bytes(),
+                (root / uexp_rel).read_bytes(),
+                old_ascii,
+                new_zh,
+            )
+            binary_patches[uasset_rel] = new_uasset
+            binary_patches[uexp_rel] = new_uexp
+            print(f'Prepared embedded DLC binary patch: {asset_base} ({old_ascii!r} -> {new_zh!r})', flush=True)
+
     glossary = load_glossary()
     diff_summary = None
     if args.diff_against and args.diff_against.is_file():
@@ -807,6 +837,7 @@ def main(argv=None):
             'dlc_fix_keys': sum(r['fix_keys'] for r in dlc_report),
             'mods_count': len(mod_tables_out['mods']),
             'official_memory': len(official_memory),
+            'binary_patches': len(binary_patches),
         },
     }
     if diff_summary is not None:
@@ -819,6 +850,8 @@ def main(argv=None):
         zip_write_json(archive, 'strings.json', strings_map)
         zip_write_json(archive, 'dlc_tables.json', dlc_tables_out)
         zip_write_json(archive, 'mod_tables.json', mod_tables_out)
+        for rel_path, raw_bytes in sorted(binary_patches.items()):
+            archive.writestr(ZipInfo(f'binary_patches/{rel_path}'), raw_bytes, compress_type=ZIP_DEFLATED)
 
     if dlc_report:
         (OUTPUT_DIR / 'DLC-report.csv').write_bytes(

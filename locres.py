@@ -158,3 +158,59 @@ def asset_text(data: bytes):
             continue
         key = match[1].decode('ascii') if match[1] else match[2].decode('utf-16-le')
         yield f'{candidates[0]}/{key}', source
+
+
+def patch_culture_invariant_ftext(uasset: bytes, uexp: bytes, old_ascii: str, new_text: str) -> tuple[bytes, bytes]:
+    """Patch a unique CultureInvariant FText in a single-export UE4 .uasset/.uexp pair."""
+    if not old_ascii.isascii() or not old_ascii:
+        raise ValueError(f'old_ascii must be a non-empty ASCII string: {old_ascii!r}')
+    if not uasset.startswith(b'\xc1\x83\x2a\x9e') or uexp[-4:] != b'\xc1\x83\x2a\x9e':
+        raise ValueError('Invalid UE4 .uasset/.uexp package magic')
+
+    cv_cnt = struct.unpack_from('<i', uasset, 20)[0]
+    if cv_cnt < 0 or 24 + cv_cnt * 20 >= len(uasset):
+        raise ValueError(f'Invalid CustomVersions count: {cv_cnt}')
+    p = 24 + cv_cnt * 20
+    total_hdr = struct.unpack_from('<i', uasset, p)[0]
+    p += 4
+    if total_hdr != len(uasset):
+        raise ValueError(f'TotalHeaderSize mismatch: {total_hdr} != {len(uasset)}')
+    _, p = fstring(uasset, p)
+    p += 4  # PackageFlags
+    _, name_off = struct.unpack_from('<ii', uasset, p)
+    p += 8
+    p += 8  # GatherableTextDataCount/Offset
+    exp_cnt, exp_off = struct.unpack_from('<ii', uasset, p)
+    if exp_cnt != 1 or exp_off <= 0 or exp_off >= len(uasset):
+        raise ValueError(f'Unsupported ExportCount={exp_cnt} or ExportOffset={exp_off}')
+
+    old_serial = struct.pack('<qq', len(uexp) - 4, len(uasset))
+    if uasset.count(old_serial, exp_off) != 1:
+        raise ValueError('Could not uniquely locate Export[0] SerialSize/SerialOffset in .uasset')
+    serial_size_off = uasset.index(old_serial, exp_off)
+
+    old_bulk = struct.pack('<q', len(uasset) + len(uexp) - 4)
+    if uasset[:name_off].count(old_bulk) != 1:
+        raise ValueError('Could not uniquely locate BulkDataStartOffset in .uasset')
+    bulk_off_pos = uasset[:name_off].index(old_bulk)
+
+    old_fstr = struct.pack('<i', len(old_ascii) + 1) + old_ascii.encode('ascii') + b'\x00'
+    needle = b'\x02\x00\x00\x00\xff\x01\x00\x00\x00' + old_fstr
+    if uexp.count(needle) != 1:
+        raise ValueError(f'CultureInvariant FText {old_ascii!r} occurrence count={uexp.count(needle)} (expected 1)')
+    ftext_off = uexp.index(needle)
+    prop_size_off = ftext_off - 9
+    if prop_size_off < 0:
+        raise ValueError('Invalid FPropertyTag offset')
+    if struct.unpack_from('<i', uexp, prop_size_off)[0] != len(needle) or uexp[ftext_off - 5:ftext_off] != b'\x00' * 5:
+        raise ValueError('Unexpected FPropertyTag layout before CultureInvariant FText')
+
+    new_fstr = serialize_string(new_text)
+    delta = len(new_fstr) - len(old_fstr)
+    new_uexp = bytearray(uexp[:ftext_off + 9] + new_fstr + uexp[ftext_off + 9 + len(old_fstr):])
+    struct.pack_into('<i', new_uexp, prop_size_off, len(needle) + delta)
+
+    new_uasset = bytearray(uasset)
+    struct.pack_into('<q', new_uasset, serial_size_off, len(new_uexp) - 4)
+    struct.pack_into('<q', new_uasset, bulk_off_pos, len(uasset) + len(new_uexp) - 4)
+    return bytes(new_uasset), bytes(new_uexp)

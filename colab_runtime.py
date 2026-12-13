@@ -15,6 +15,7 @@ RUN_TAG = 'fresh-20261213'  # 每次想从零强制重译时改个新名字；�
 # --- 删除/清理与增量拼接 ---
 EXCLUDE_DLC_PAKS = []  # 打包时排除指定 DLC，例如 ['RivieraLine']
 EXCLUDE_MOD_PAKS = []  # 打包时排除指定 Mod
+INCLUDE_BINARY_PATCHES = True  # True: 将不可本地化硬编码标题（如 Medway Valley Line）安全修补直接打入 TSW7-ZH-DLC.pak（不生成第 3 个包）
 PRUNE_LIBRARY_TO_CURRENT = False  # True: 打包前自动备份并清理 ai_tm.jsonl 中已不在当前输入包里的旧条目
 MERGE_PREVIOUS_MODS = True  # mods_delta 模式下保留未更新 Mod 的已有汉化，合并出完整 TSW7-ZH-Mods.pak
 ALLOW_PARTIAL_PACK = True  # True: 允许在未 100% 翻完时先打包已翻译部分进游戏试玩
@@ -132,6 +133,11 @@ with ZipFile(INPUT_FILE) as _zf:
     STRINGS = json.loads(_zf.read('strings.json'))
     DLC_TABLES = json.loads(_zf.read('dlc_tables.json'))
     MOD_TABLES = json.loads(_zf.read('mod_tables.json'))
+    DLC_BINARY_PATCHES = {
+        name[len('binary_patches/'):]: _zf.read(name)
+        for name in _zf.namelist()
+        if name.startswith('binary_patches/') and not name.endswith('/')
+    }
 
 if META.get('schema') != 2:
     raise ValueError(f'输入 ZIP schema 版本不匹配: {META.get("schema")} (需要 2)')
@@ -142,7 +148,7 @@ print(
     f'已加载输入包: {INPUT_FILE.name} [mode={BUNDLE_MODE}]\n'
     f'  Drive 工作区: {WORK_ROOT}\n'
     f'  待译去重原文: {len(STRINGS):,} 条 (DLC表 {len(DLC_TABLES)}, Mod {len(MOD_TABLES.get("mods", {}))})\n'
-    f'  官方自带简中记忆: {len(OFFICIAL_MEM):,} 条 | imports/ 现有 PAK: {len(list(IMPORT_DIR.glob("*.pak")))} 个'
+    f'  官方自带简中记忆: {len(OFFICIAL_MEM):,} 条 | 内置硬编码修补: {len(DLC_BINARY_PATCHES)} 个资产 | imports/ 现有 PAK: {len(list(IMPORT_DIR.glob("*.pak")))} 个'
 )
 
 # %% engine
@@ -154,6 +160,7 @@ SYSTEM_GENERAL = (
     '自然、准确、完整、地道且细节充分，不要为了追求简短而省略定语、背景说明或操作细节；使用规范的铁路专业用语；车次、时间、车型、数字、单位保持正确。'
     '真正约定俗成的缩写与型号（如 PZB、LZB、AWS、TPWS、GSM-R、ICE、TGV）允许保留。'
     '英国机车/动车组型号如 Class 70、Class 805 译为“70 型”“805 型”（禁止译为“车型 70”）；'
+    '欧洲铁路机车/动车组将 ÖBB 译为“奥铁”、DB 译为“德铁”、BR xxx 译为“xxx 型机车”（如 ÖBB 5022 (Cityjet)→奥铁 5022 型（Cityjet），MBS BR 204→MBS 204 型机车）；保留已指定英文代号（如 Class 70 FL）。'
     '禁止在中文句中夹杂未翻译的普通英文单词（如 coast、junction、depot、scenic、shuttle、plant、backdrop 等）；完整保留所有数字与编组后缀。'
     '严禁在译文中使用英文半角双引号 "（请改用中文弯引号 “” 或书名号 《》，以免提前闭合 JSON 字符串导致译文截断）。'
     '站名与地名翻译要一致。所有 ⟦T数字⟧ 占位符必须按原顺序逐字保留在相应位置。'
@@ -207,6 +214,15 @@ BUILTIN_TERM_OVERRIDES = {
     'Class 70 FL': 'Class 70 FL',
     'Class 90 DB Blue': '德铁 90 型机车（蓝色）',
     'Class 90 DB Blue Light Engine': '德铁 90 型机车（蓝色·单机）',
+    'Medway Valley: Strood - Tonbridge': '梅德韦河谷线：斯特鲁德—汤布里奇',
+    'MBS BR 204': 'MBS 204 型机车',
+    'RCC BR 204': 'RCC 204 型机车',
+    'RTS BR 204': 'RTS 204 型机车',
+    'SETG BR 204': 'SETG 204 型机车',
+    'STB BR 204': 'STB 204 型机车',
+    'ÖBB 5022 (Cityjet)': '奥铁 5022 型（Cityjet）',
+    'ÖBB 5022 (CityShuttle)': '奥铁 5022 型（CityShuttle）',
+    'ÖBB 5022 CityShuttle': '奥铁 5022 型 CityShuttle',
 }
 
 MOD_PLUGIN_NAME = 'TSW7_ZH_Mods'
@@ -632,6 +648,7 @@ def compute_work_plan(
     run_tag: str = RUN_TAG,
     session_id: str = SESSION_ID,
     term_overrides: dict | None = None,
+    dlc_binary_patches: dict[str, bytes] | None = None,
     repak_bin: Path | None = None,
 ):
     if auto_heal_drive_tm is None:
@@ -1464,7 +1481,8 @@ def run_audit_and_repair(
 
 SYSTEM_CRITIC = (
     '你是《模拟火车世界 7》资深铁路本地化审校员。请逐条对照原文 src（参考德文 ref）与当前简体中文译文 cur：\n'
-    '检查是否存在：1) 漏译整句或重要定语/数字；2) 语境级误译（如 HEADLIGHTS 错译为标志灯而非前照灯、车载屏幕 Switches 页面错译为道岔而非开关、MU 错译为动车组而非重联、左右方位翻反）；\n'
+    '检查是否存在：1) 漏译整句或重要定语/数字；2) 语境级误译（如 HEADLIGHTS 错译为标志灯而非前照灯、车载屏幕 Switches 页面错译为道岔而非开关、MU 错译为动车组而非重联、左右方位翻反）；'
+    '欧洲铁路机车/动车组请统一将 ÖBB 译为“奥铁”、DB 译为“德铁”、BR xxx 译为“xxx 型机车”（保留已指定英文代号如 Class 70 FL）；\n'
     '3) 中文句中夹杂未翻译英文单词、人名地名与 hint 提示不统一、或明显生硬机翻。\n'
     '若 cur 已经准确、完整、自然：设 ok=true，zh 原样返回 cur，note 留空。\n'
     '仅当 cur 确实存在上述错误或明显可改善缺陷时：设 ok=false，在 zh 输出修正后的完整简体中文（严禁使用英文半角双引号 "，改用“”或《》，所有 ⟦T数字⟧ 原样按顺序保留），并在 note 用一句简短中文说明修改原因。'
@@ -2102,7 +2120,7 @@ def build_pak_from_resources(
             save(stage_dir.joinpath(*rel.parts), rows)
         for rel_str, raw_bytes in sorted((extra_files or {}).items()):
             rel = PurePosixPath(rel_str)
-            if rel.is_absolute() or '..' in rel.parts or rel.suffix not in ('.uplugin', '.upluginmanifest', '.ugc', '.locmeta'):
+            if rel.is_absolute() or '..' in rel.parts or rel.suffix not in ('.uplugin', '.upluginmanifest', '.ugc', '.locmeta', '.uasset', '.uexp'):
                 raise ValueError(f'非法附加资源路径: {rel_str}')
             target = stage_dir.joinpath(*rel.parts)
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -2149,6 +2167,7 @@ def pack_outputs(
     exclude_mod_paks: list[str] | None = None,
     prune_library: bool | None = None,
     term_overrides: dict | None = None,
+    dlc_binary_patches: dict[str, bytes] | None = None,
     repak_bin: Path | None = None,
 ):
     if repak_bin is None:
@@ -2333,7 +2352,7 @@ def pack_outputs(
             old_paths = {
                 line.strip() for line in subprocess.check_output(
                     [str(repak_bin), 'list', str(prev_dlc_pak)], text=True, encoding='utf-8', errors='replace'
-                ).splitlines() if line.strip()
+                ).splitlines() if line.strip().endswith('.locres')
             }
             new_paths = set(dlc_resources.keys())
             print(
@@ -2341,7 +2360,22 @@ def pack_outputs(
                 f'保留 {len(old_paths & new_paths)} 张，新增 {len(new_paths - old_paths)} 张，'
                 f'自动移除 {len(old_paths - new_paths)} 张旧包多余表'
             )
-        built.append(build_pak_from_resources('TSW7-ZH-DLC.pak', dlc_resources, repak_bin))
+        raw_patches = globals().get('DLC_BINARY_PATCHES', {}) if dlc_binary_patches is None else dlc_binary_patches
+        dlc_extra = {}
+        if bool(globals().get('INCLUDE_BINARY_PATCHES', True)) and raw_patches:
+            for rel_path, raw_bytes in sorted(raw_patches.items()):
+                parts = PurePosixPath(rel_path).parts
+                dlc_folder = parts[3] if len(parts) > 3 and parts[:3] == ('TS2Prototype', 'Plugins', 'DLC') else ''
+                if dlc_folder and (
+                    pak_is_excluded(dlc_folder, excl_dlc)
+                    or any(dlc_folder.lower() in ex or ex in dlc_folder.lower() for ex in excl_dlc)
+                ):
+                    continue
+                dlc_extra[rel_path] = raw_bytes
+            if dlc_extra:
+                print(f'已随 DLC 包内嵌 {len(dlc_extra)} 个硬编码资产修补文件（如 Medway Valley 标题）', flush=True)
+        if dlc_resources or dlc_extra:
+            built.append(build_pak_from_resources('TSW7-ZH-DLC.pak', dlc_resources, repak_bin, extra_files=dlc_extra or None))
 
     # 2. Mods PAK (official DLC carrier slot when available; otherwise standalone TSW7_ZH_Mods plugin — never touches CSXHeavyHaul.locres)
     if scope in ('all', 'mods') and bundle_mode in ('full', 'mods', 'mods_delta') and (mod_tables.get('mods') or mod_tables.get('stock_core') or MOD_STATE_PATH.is_file()):
