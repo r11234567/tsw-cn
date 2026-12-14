@@ -1804,6 +1804,32 @@ class StudioTests(unittest.TestCase):
             text_ops.normalize_zh_punctuation('\tClass 170/5\t', '\t170/5 型 （WMT）\t'),
             '\t170/5 型（WMT）\t',
         )
+        # 2b. Stop-count parenthetical suffix normalization
+        self.assertEqual(
+            text_ops.normalize_zh_punctuation(
+                'Drive this Avanti West Coast service between London Euston and Milton Keynes Central. (1 Stop)',
+                '驾驶这趟阿万蒂西海岸列车，在伦敦尤斯顿站与米尔顿凯恩斯中央站之间运行。（1 站停）',
+            ),
+            '驾驶这趟阿万蒂西海岸列车，在伦敦尤斯顿站与米尔顿凯恩斯中央站之间运行。（经停 1 站）',
+        )
+        self.assertEqual(
+            text_ops.normalize_zh_punctuation(
+                'Drive this Avanti West Coast service between London Euston and Milton Keynes Central. (2 Stops)',
+                '驾驶这趟阿万蒂西海岸列车，在伦敦尤斯顿站与米尔顿凯恩斯中央站之间运行。（2 站停车）',
+            ),
+            '驾驶这趟阿万蒂西海岸列车，在伦敦尤斯顿站与米尔顿凯恩斯中央站之间运行。（经停 2 站）',
+        )
+        self.assertEqual(
+            text_ops.normalize_zh_punctuation(
+                'Drive this Avanti West Coast service between London Euston and Milton Keynes Central. (2 stops)',
+                '驾驶这趟阿万蒂西海岸列车，在伦敦尤斯顿站与米尔顿凯恩斯中央站之间运行。（停靠 2 站）',
+            ),
+            '驾驶这趟阿万蒂西海岸列车，在伦敦尤斯顿站与米尔顿凯恩斯中央站之间运行。（经停 2 站）',
+        )
+        self.assertEqual(
+            text_ops.normalize_zh_punctuation('Other (1 站停)', '其他（1 站停）'),
+            '其他（1 站停）',
+        )
 
         # 3. Crash-safe tm_spool recovery (both spool-only and leftover .flushing recovery)
         with tempfile.TemporaryDirectory() as tmp:

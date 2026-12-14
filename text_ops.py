@@ -369,6 +369,8 @@ _PUNCT_SPACE_AFTER_CLOSE_RE = re.compile(r'([）》”’])[^\S\r\n]+(?=[\u3400-
 _HAN_COLON_RE = re.compile(r'(?<=[\u3400-\u9fff）》」』】]):[^\S\r\n]*')
 _HAN_HALF_PUNCT_RE = re.compile(r'(?<=[\u3400-\u9fff])([,;!\?])(?:[^\S\r\n]+|(?=[\u3400-\u9fff]|$))')
 _HALF_TO_FULL_PUNCT = {',': '，', ';': '；', '!': '！', '?': '？'}
+_SRC_STOP_SUFFIX_RE = re.compile(r'\(\s*\d+\s+stops?\s*\)', re.I)
+_ZH_STOP_SUFFIX_RE = re.compile(r'[（(]\s*(?:(\d+)\s*站(?:停靠|停车|停)|(?:经停|停靠|停)\s*(\d+)\s*站)\s*[）)]')
 
 
 def normalize_zh_punctuation(source: str, target: str) -> str:
@@ -386,6 +388,8 @@ def normalize_zh_punctuation(source: str, target: str) -> str:
     s = _PUNCT_SPACE_BEFORE_RE.sub(r'\1', s)
     s = _PUNCT_SPACE_AFTER_OPEN_RE.sub(r'\1', s)
     s = _PUNCT_SPACE_AFTER_CLOSE_RE.sub(r'\1', s)
+    if isinstance(source, str) and _SRC_STOP_SUFFIX_RE.search(source):
+        s = _ZH_STOP_SUFFIX_RE.sub(lambda m: f'（经停 {m.group(1) or m.group(2)} 站）', s)
     restored = unmask_protected(s, saved)
     if not restored:
         return target
@@ -511,8 +515,8 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'\b(?:Freightliner|Frghtliner)\b', re.I), re.compile(r'货运班列'), 'Freightliner 运营商译作“福莱特莱纳”，终端站名（如 London Gateway Frghtliner / Freightliner Terminal）译作“伦敦门户港货运集装箱站 / 货运集装箱站”，勿直译为“货运班列”'),
     (re.compile(r'London\s+Gateway\s+F(?:rght|reight)liner', re.I), re.compile(r'伦敦门户站'), 'London Gateway Frghtliner 为货运集装箱港口站“伦敦门户港货运集装箱站”，非客运“伦敦门户站”'),
     (re.compile(r'\bSoutheastern\b(?!\s+High\s*Speed)', re.I), re.compile(r'东南高铁线'), 'Southeastern 运营商请译为“东南铁路”，勿译作“东南高铁线”'),
-    (re.compile(r'^(?!.*\b(?:round[\s-]?trip|return|back\s+and\s+forth)\b).*\b(?:Drive|Operate|Take|Run)\b[^\n]*\bbetween\b[^\n]*\band\b', re.I), re.compile(r'往返(?:于)?'), '单程驾驶任务的 between A and B 应译为“从 A 开往 B”或在“A 与 B 之间运行”，禁止译作“往返于/往返……之间”'),
-    (re.compile(r'.+'), re.compile(r'往返(?!于)[^，。；！？\n]{2,30}之间'), '漏字语病：禁止写成“往返……之间”，单程请改用“从 A 开往 B”或“在 A 与 B 之间运行”'),
+    (re.compile(r'^(?!.*\b(?:round[\s-]?trip|return|back\s+and\s+forth)\b).*\b(?:Drive|Operate|Take|Run)\b[^\n]*\bbetween\b[^\n]*\band\b', re.I), re.compile(r'往返(?:于)?'), '驾驶任务的 between A and B 优先译为“在 A 与 B 之间运行”（以兼容双向复用描述，避免写反；也可视语境译“从 A 开往 B”），禁止译作“往返于/往返……之间”'),
+    (re.compile(r'.+'), re.compile(r'往返(?!于)[^，。；！？\n]{2,30}之间'), '漏字语病：禁止写成“往返……之间”，between A and B 请改用“在 A 与 B 之间运行”'),
     (re.compile(r'\b(?:Freightliner|Colas|GBRf|GB\s+Railfreight|DRS|EWS|DB|Avanti|Southeastern|GWR|LNER|Northern|Southern|CrossCountry|WMT|WMR|EMR|TPE)\b', re.I), re.compile(r'(?:福莱特莱纳|Freightliner|科拉斯铁路|GBRf|DRS|EWS|德铁|阿万蒂西海岸|东南铁路|大西铁路|北方列车|南方铁路|越野铁路|西米德兰铁路|东米德兰铁路|奔宁快线)\s*英铁\s*\d+'), '私营运营商不得与国铁“英铁”叠写，请直接写“运营商 + 型号 + 型机车/动车组”'),
     (re.compile(r'\bspecial\s+service\b', re.I), re.compile(r'特殊(?:列车|班次|服务)'), 'special service（德文 Sonderzug）应译为“专列”，勿直译为“特殊列车/特殊服务”'),
     (re.compile(r'\bR\.M\.T\.', re.I), re.compile(r'\bR\.M\.T\.'), 'R.M.T. 为皇家邮政货运站（Royal Mail Terminal），请译作“皇家邮政货运站”，勿保留 R.M.T. 或硬加“站”'),
