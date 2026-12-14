@@ -273,6 +273,8 @@ def _load_colab_namespace(
         'is_polysemous_ctx_term': text_ops.is_polysemous_ctx_term,
         'clustering_stem_key': text_ops.clustering_stem_key,
         'is_high_risk_review_item': text_ops.is_high_risk_review_item,
+        'is_vehicle_card': text_ops.is_vehicle_card,
+        'is_passenger_vehicle_card': text_ops.is_passenger_vehicle_card,
         'IN_COLAB': False,
         'ZIP_CURATED_OVERRIDES': {},
         'ZIP_DICTIONARIES': {},

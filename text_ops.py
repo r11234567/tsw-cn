@@ -15,10 +15,16 @@ TOKEN = re.compile(
     r'\r\n|\r|\n|\t'
 )
 
-MOD_ID = re.compile(r'^(?:[A-Za-z0-9]+_){2,}[A-Za-z0-9_]+$|^(?:/Game/|/Script/|Default__|None$)')
+MOD_ID = re.compile(
+    r'^(?:[A-Za-z0-9]+_){2,}[A-Za-z0-9_]+$|'
+    r'\b(?:FRM|RVD|BP|WBP|DT|TT|SC)_[A-Za-z0-9_]+\b|'
+    r'^(?:ItemName|StationName[A-Z0-9]?|PortalOut|WCML(?:CrePres|PresCar|TrentValley)|FreddieTheShepherd)$|'
+    r'^(?:/Game/|/Script/|Default__|None$)'
+)
 
 NOISE = re.compile(
     r'^(?:'
+    r'ItemName|StationName[A-Z0-9]?|'
     r'[a-z]{1,2}\.?|'
     r'[A-Za-z][+-]|'
     r'[A-Za-z]\.|'
@@ -45,7 +51,7 @@ RAIL_CODE_RE = re.compile(
     r'(?<=[Ss]ignal\s)[A-Z]{1,3}\d{2,5}[A-Z]?\b|'
     r'\b(?:Bpmmbdzf|Bdmpee|BDmpsz|WLABmz|Bmpz|Bcmz|Ampz|WRmz|ABmz|Bmz|Amz|Da-k|Eanos|Shimmns|'
     r'Habbiins|Habbins|Sdggmrss|Sdgkkmss|Sggmrss|Laaers|Tadgs|Falns|Uacns|Uagps|Zacns|Zaes|Zans|'
-    r'Roos|Eas|Fals|Rils|Hbis|Hbillns|FKA|FCA|FNA|HKA|HOA|IZA|MLA|JNA|KWA|HAA|HEA|TTA|TEA|FEA|'
+    r'Roos|Eas|Fals|Rils|Hbis|Hbillns|FKA|FCA|FNA|HKA|HOA|IZA|MLA|HYA|JNA|KWA|HAA|HEA|TTA|TEA|FEA|'
     r'FSA|VGA|PCA|JHA|IOA|MBA|MFA|BBA|PGA|BFK|BSO|TSO|DVT|DMSL|DMCL)\b'
 )
 MASK_TOKEN_RE = re.compile(f'(?:{TOKEN.pattern})|(?:{RAIL_CODE_RE.pattern})')
@@ -344,6 +350,13 @@ def _parse_zh_int(s: str) -> int | None:
     return total + section + num
 
 
+_STRUCTURAL_SINGLE_DIGIT_RE = re.compile(
+    r'\b(?:Siding|Sidings|Platform|Plat(?:\s*#)?|Track|Road|Bay|Part|Line|Loop|Yard|Signal|Sig|Cab|Car|Coach|Class|Unit|Stage|Step|No\.?|kolej|Gleis|Bahnsteig|Nova|Mk|Type|Phase|Tier)(?:\s*#\s*|\s+)([1-9])\b|'
+    r'(?<=\d)[/-]([0-9])\b',
+    re.I,
+)
+
+
 def _extract_significant_src_numbers(source: str) -> set[str]:
     cleaned = _normalize_number_text(_DECADE_OR_CURRENCY_RE.sub('', TOKEN.sub('', source)))
     nums: set[str] = set()
@@ -352,6 +365,8 @@ def _extract_significant_src_numbers(source: str) -> set[str]:
     no_dec = _DECIMAL_TOKEN_RE.sub(' ', cleaned)
     for n in _MULTI_NUM_RE.findall(no_dec):
         nums.add(str(int(n)))
+    for m in _STRUCTURAL_SINGLE_DIGIT_RE.finditer(no_dec):
+        nums.add(str(int(m.group(1) or m.group(2))))
     for m in re.finditer(r'(?<!\d)(\d+)\s*[x×](?![A-Za-z0-9])|(?<![A-Za-z0-9])[x×]\s*(\d+)(?!\d)', no_dec, re.I):
         n = m.group(1) or m.group(2)
         nums.add(str(int(n)))
@@ -366,6 +381,9 @@ def _extract_target_numbers(source: str, target: str) -> set[str]:
     no_dec = _DECIMAL_TOKEN_RE.sub(' ', cleaned)
     for n in re.findall(r'\d+', no_dec):
         nums.add(str(int(n)))
+    for ch in target:
+        if ch in _ZH_DIGITS:
+            nums.add(str(_ZH_DIGITS[ch]))
     for m in _ZH_NUM_RUN_RE.finditer(cleaned):
         val = _parse_zh_int(m.group(0))
         if val is not None and val >= 10:
@@ -426,6 +444,12 @@ def normalize_zh_punctuation(source: str, target: str) -> str:
             s = _ZH_SLASH_MONTH_RE.sub(lambda m: f'{_ZH_MONTH_MAP[m.group(1)]}月/{_ZH_MONTH_MAP[m.group(2)]}月', s)
         if _SRC_STOP_SUFFIX_RE.search(source):
             s = _ZH_STOP_SUFFIX_RE.sub(lambda m: f'（经停 {m.group(1) or m.group(2)} 站）', s)
+        if re.search(r'\[\s*[^\[\]]+\s*\]', source):
+            s = re.sub(
+                r'(?:【([^】]{1,24})】|［([^］]{1,24})］|〔([^〕]{1,24})〕)',
+                lambda m: f'[{(m.group(1) or m.group(2) or m.group(3)).strip()}]',
+                s,
+            )
     restored = unmask_protected(s, saved)
     if not restored:
         return target
@@ -460,10 +484,29 @@ _VEH_OR_FORM_RE = re.compile(
 )
 _AWKWARD_VEHICLE_CARD_RE = re.compile(r'(?:^|\s)\d+(?:[/-]\d+)?\s*型\s+([A-Z]{2,5})(?:\s|$|[（(])')
 _VEH_CODE_AFTER_TYPE = {
-    'DMCL', 'DMSL', 'DMS', 'PTS', 'TC', 'TSO', 'FO', 'BSO', 'DVT', 'FKA', 'FCA', 'FNA', 'HKA', 'MLA',
+    'DMCL', 'DMSL', 'DMS', 'PTS', 'TC', 'TSO', 'FO', 'BSO', 'DVT', 'FKA', 'FCA', 'FNA', 'HKA', 'MLA', 'HYA',
     'JNA', 'KWA', 'HAA', 'HEA', 'IZA', 'LED', 'RCH', 'EMU', 'DMU', 'HST', 'AC', 'DC', 'EX', 'NV',
     'TTA', 'TEA', 'FEA', 'FSA', 'VGA', 'PCA', 'JHA', 'IOA', 'MBA', 'MFA', 'PZB', 'LZB', 'ETCS',
 }
+_VEHICLE_STATUS_TAG_RE = re.compile(r'\[\s*(Empty|Loaded|Unloaded|AI|Light)\s*\]', re.I)
+_PASSENGER_UNIT_RE = re.compile(
+    r'\b(?:4024|4124|5022|150|158|165|166|170|171|313|314|323|345|350|375|377|378|385|387|390|395|465|700|710|801|802|805|807|Coach(?:es)?|EMU|DMU|Cityjet|CityShuttle)\b',
+    re.I,
+)
+
+
+def is_vehicle_card(source: str) -> bool:
+    """Return True for consist/vehicle livery card strings prone to batch row-shift."""
+    s = (source or '').strip()
+    if not s or '\n' in s or '\r' in s or len(s) > 140:
+        return False
+    return bool(_VEH_OR_FORM_RE.search(s) or _VEHICLE_STATUS_TAG_RE.search(s))
+
+
+def is_passenger_vehicle_card(source: str) -> bool:
+    """Return True when source denotes a passenger EMU/DMU/coach card rather than freight wagons."""
+    s = (source or '').strip()
+    return bool(s and len(s) <= 140 and _PASSENGER_UNIT_RE.search(s))
 _FORBID_UPPER_IN_PROSE = {
     'WCML', 'ECML', 'GWML', 'SEB', 'TRACK', 'TRAIN', 'STAGE', 'START', 'ROUTE', 'CLASS', 'LIGHT',
     'DOOR', 'DOORS', 'BRAKE', 'STOP', 'OPEN', 'CLOSE',
@@ -534,7 +577,11 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'\bCarlisle\s+N\.Y\.', re.I), re.compile(r'纽约'), 'Carlisle N.Y. 为“卡莱尔新编组场（New Yard）”，非“纽约”'),
     (re.compile(r'\bDrs\b', re.I), re.compile(r'司机室'), 'DRS 为 Direct Rail Services 货运公司缩写，非“司机室”'),
     (re.compile(r'\bF\.L\.T\.', re.I), re.compile(r'滚装码头'), 'F.L.T. 为 Freightliner Terminal（货运集装箱站），非“滚装码头”'),
-    (re.compile(r'\bP\.S\.', re.I), re.compile(r'乘降所'), 'P.S. 为发电厂（Power Station），非“乘降所”'),
+    (re.compile(r'\b(?:Dungeness|Heysham\s+Harbour|Drax|Ratcliffe|Ferrybridge|Eggborough|Cottam|West\s+Burton|Didcot)\s+P\.S\.', re.I), re.compile(r'乘降所|存车线|专用线'), '核电站/电厂类 P.S. 为发电厂（Power Station），非“乘降所/存车线”'),
+    (re.compile(r'(?:Preston\s+P\.?S\.?|Plasmor\s+P\.?\s*S\.?)', re.I), re.compile(r'发电厂|电站|乘降所'), 'Preston P.S. 为“包裹存车线（Parcel Sidings）”，Plasmor P S 为“混凝土厂专用线（Private Sidings）”，严禁译作发电厂'),
+    (re.compile(r'(?=.*\b(?:4024|4124|5022|150|158|165|166|170|171|313|314|323|345|350|375|377|378|385|387|390|395|465|700|710|801|802|805|807|Coach(?:es)?|EMU|DMU|Cityjet|CityShuttle)\b)(?=.*\[\s*Loaded\s*\])', re.I), re.compile(r'载货|重载|重联'), '客运动车组/客车编组的 [Loaded] 请译作“[载客]”或“[满员]”，严禁译作“载货/重载/重联”'),
+    (re.compile(r'^(?!.*\b(?:double[\s-]?stack|BNSF|Union\s+Pacific|CSX|Norfolk|Cajon|Sand\s+Patch|Sherman|Santa\s+Fe)\b).*\bintermodal\b', re.I), re.compile(r'双层集装箱'), '英欧铁路限界不运行双层集装箱，intermodal 请译作“多式联运”，勿译作“双层集装箱”'),
+    (re.compile(r'(?=.*\b(?:Outer|Inner)\b)(?:.*\s\+\s|.*\[\s*(?:Loaded|Empty|Unloaded|Coach|Car|Wagon|Light)|.*\b(?:GB|Car|Coach|Set|Unit|Class\s*\d+|BR\s+\d+|E\d{2}|V\d{2,3})\b)', re.I), re.compile(r'外观|内饰'), '固定编组中的 Outer/Inner 指“端车/中间车”，非“外观/内饰”'),
     (re.compile(r'\bC\.S\.', re.I), re.compile(r'信号所'), 'C.S. 为客车存车线（Carriage Sidings），非“信号所”'),
     (re.compile(r'\bCar\.?\s*M\.D\.', re.I), re.compile(r'维护组'), 'Car. M.D. 为客车检修段（Carriage Maintenance Depot），非“维护组”'),
     (re.compile(r'\bMU\s+(?:Engine|Train|Control|Shutdown|Cable|Jumper)', re.I), re.compile(r'动车组'), '机车语境下 MU 为“重联（Multiple Unit）”，非“动车组”'),
@@ -592,6 +639,8 @@ _REASON_HINTS = {
     'sentence_dropped': '英文包含多句但中文译文明显漏翻整句',
     'untranslated_station': '站名/地名原文原样未翻译',
     'untranslated_prose': '英文句子原样未翻译',
+    'tag_dropped': '丢失了方括号编组状态标签（如 [Empty]/[Loaded]/[AI]/[Light]），严禁与相邻行串行吞字段',
+    'duplicate_model': '车型数字在同一牌卡内无故重复（如“4024 型……4024 型”），请去掉冗余重复',
 }
 
 _SENT_ABBREV_RE = re.compile(
@@ -701,6 +750,9 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
         elif re.search(r'(?:型|号)$', zs) and len(words) >= 6 and ss[-1] in '.!?' and ratio < 0.25:
             reasons.append('truncated_dangling')
 
+    if '/' in ss and re.search(r'/[^{\r\n]*[A-Za-z]{3,}', ss) and zs.endswith(('/', '／')) and 'truncated_dangling' not in reasons:
+        reasons.append('truncated_dangling')
+
     if (
         len(words) >= 6
         and ss[-1] in '.!?'
@@ -739,6 +791,17 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
             reasons.append('awkward_vehicle_card')
         if '奥地利联邦铁路' in zs or re.match(r'^ÖBB\s+\d+', zs):
             reasons.append('inconsistent_oebb')
+        m_dup = re.search(r'(?<!\d)(\d{2,4}(?:/\d+)?)\s*型[^\n]{1,36}(?<!\d)\1\s*型', zs)
+        if m_dup and ss.count(m_dup.group(1)) < 2:
+            reasons.append('duplicate_model')
+
+    if (
+        (re.search(r'\[\s*(?:Empty|Unloaded)\s*\]', ss, re.I) and not re.search(r'空载|空车|空驶|空编组|Empty|Unloaded', zs, re.I))
+        or (re.search(r'\[\s*Loaded\s*\]', ss, re.I) and not re.search(r'满载|载客|载货|满员|重车|运营|Loaded', zs, re.I))
+        or (re.search(r'\[\s*AI\s*\]', ss, re.I) and not re.search(r'\bAI\b', zs, re.I))
+        or (re.search(r'\[\s*Light\s*\]', ss, re.I) and not re.search(r'单机|轻机|Light', zs, re.I))
+    ):
+        reasons.append('tag_dropped')
 
     for sp, tp, _hint in _DOMAIN_BAD_RULES:
         if sp.search(ss) and tp.search(zs):
@@ -870,9 +933,9 @@ def is_natural_prose_for_review(source: str, min_chars: int = 55, min_words: int
 
 _PORTAL_RE = re.compile(r'^Portal\s*-\s*(From|To)\s+(.+)$', re.I)
 _TRACK_PAIR_RE = re.compile(r'^(.+?)\s+kolej\s+([0-9]+[A-Za-z]?)\s*(?:-|—|–)\s*(.+?)\s+kolej\s+([0-9]+[A-Za-z]?)$', re.I)
-_TRACK_BARE_RE = re.compile(r'^(kolej|Platform|Siding|Track)\s+([0-9]+[A-Za-z]?)$', re.I)
-_TRACK_PLACE_RE = re.compile(r'^(.+?)\s+(kolej|Platform|Siding|Track)\s+([0-9]+[A-Za-z]?)$', re.I)
-_TRACK_TYPE_ZH = {'kolej': '道', 'platform': '号站台', 'siding': '号存车线', 'track': '号股道'}
+_TRACK_BARE_RE = re.compile(r'^(kolej|Platform|Siding|Track|Plat(?:\s*#)?)(?:\s+|(?<=#))([0-9]+[A-Za-z]?)$', re.I)
+_TRACK_PLACE_RE = re.compile(r'^(.+?)\s+(kolej|Platform|Siding|Track|Plat(?:\s*#)?)(?:\s+|(?<=#))([0-9]+[A-Za-z]?)$', re.I)
+_TRACK_TYPE_ZH = {'kolej': '道', 'platform': '号站台', 'plat': '号站台', 'siding': '号存车线', 'track': '号股道'}
 
 
 def decompose_location_track(source: str) -> dict | None:
@@ -897,13 +960,13 @@ def decompose_location_track(source: str) -> dict | None:
 
     m_bare = _TRACK_BARE_RE.match(s)
     if m_bare:
-        return {'kind': 'track_bare', 'places': [], 'unit': m_bare.group(1).lower(), 'num': m_bare.group(2)}
+        return {'kind': 'track_bare', 'places': [], 'unit': re.sub(r'[\s#]+', '', m_bare.group(1).lower()), 'num': m_bare.group(2)}
 
     if _PREFIX_RE.match(s):
         return None
     m_trk = _TRACK_PLACE_RE.match(s)
     if m_trk:
-        place, unit, num = m_trk.group(1).strip(), m_trk.group(2).lower(), m_trk.group(3)
+        place, unit, num = m_trk.group(1).strip(), re.sub(r'[\s#]+', '', m_trk.group(2).lower()), m_trk.group(3)
         if 2 <= len(place) <= 65 and any(c.isalpha() for c in place) and not _SENTENCE_WORD_RE.search(place) and not place.endswith(('.', '!', '?')):
             return {'kind': 'track_place', 'places': [place], 'unit': unit, 'num': num}
     return None
@@ -971,6 +1034,7 @@ def try_compose_formation(source: str, term_lookup: dict[str, str]) -> str | Non
     s = source.strip()
     if not _FORMATION_DETECT_RE.search(s):
         return None
+    is_pax = is_passenger_vehicle_card(s)
     low_lookup = {k.strip().lower(): v.strip() for k, v in term_lookup.items() if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()}
     segs = [seg.strip() for seg in s.split(' + ')]
     out_segs: list[str] = []
@@ -983,7 +1047,8 @@ def try_compose_formation(source: str, term_lookup: dict[str, str]) -> str | Non
             tag_key = m_tag.group(1).strip().lower()
             if tag_key not in _FORMATION_TAG_ZH:
                 return None
-            tag_zh = ' ' + _FORMATION_TAG_ZH[tag_key]
+            tag_val = '[载客]' if (is_pax and tag_key == 'loaded') else _FORMATION_TAG_ZH[tag_key]
+            tag_zh = ' ' + tag_val
             seg = seg[:m_tag.start()].strip()
 
         count = None

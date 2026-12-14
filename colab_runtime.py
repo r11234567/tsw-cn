@@ -1901,7 +1901,8 @@ def execute_translation_plan(
             sid, pak_name, region, ctx_label, _tm_k = item_meta[wid]
             rec = strings[sid]
             masked, saved = mask_protected(rec['s'])
-            row = {'id': pos, 'ctx': ctx_label, 'src': masked}
+            ctx_use = f'{ctx_label} | Passenger EMU/DMU' if is_passenger_vehicle_card(rec['s']) else ctx_label
+            row = {'id': pos, 'ctx': ctx_use, 'src': masked}
             if use_german_ref and rec.get('de'):
                 row['ref'] = rec['de']
             terms = match_terms_for(rec['s'], region, pak_name)
@@ -1958,8 +1959,16 @@ def execute_translation_plan(
                 (ind_fresh, SYSTEM_GENERAL, '3/3 翻译剩余独立文本'),
             ):
                 if q_ids:
+                    card_ids = [w for w in q_ids if is_vehicle_card(strings[item_meta[w][0]]['s'])]
+                    other_ids = [w for w in q_ids if not is_vehicle_card(strings[item_meta[w][0]]['s'])]
+                    card_bs = min(batch_rows, 5)
+                    q_batches = []
+                    if card_ids:
+                        q_batches.extend(make_batches(card_ids, _ind_row, card_bs, max_chars=max_batch_chars))
+                    if other_ids:
+                        q_batches.extend(make_batches(other_ids, _ind_row, batch_rows, max_chars=max_batch_chars))
                     run_parallel_batches(
-                        make_batches(q_ids, _ind_row, batch_rows, max_chars=max_batch_chars),
+                        q_batches,
                         lambda b, _p=prompt_use: _ind_worker(b, _p),
                         len(q_ids),
                         active_slots,
@@ -2442,7 +2451,8 @@ def run_ai_review(
             src_masked, src_saved = mask_protected(rec['s'])
             cur_raw = resolved_scoped.get((pak_name, sid), plan['resolved'][sid])
             cur_masked, _ = mask_protected(cur_raw)
-            row = {'id': pos, 'ctx': ctx_label, 'src': src_masked, 'cur': cur_masked}
+            ctx_use = f'{ctx_label} | Passenger EMU/DMU' if is_passenger_vehicle_card(rec['s']) else ctx_label
+            row = {'id': pos, 'ctx': ctx_use, 'src': src_masked, 'cur': cur_masked}
             if use_german_ref and rec.get('de'):
                 row['ref'] = rec['de']
             terms = match_terms_for(rec['s'], region, pak_name)

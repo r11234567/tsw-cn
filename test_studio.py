@@ -86,6 +86,8 @@ def load_colab_engine(work_root: Path):
         'is_polysemous_ctx_term': text_ops.is_polysemous_ctx_term,
         'clustering_stem_key': text_ops.clustering_stem_key,
         'is_high_risk_review_item': text_ops.is_high_risk_review_item,
+        'is_vehicle_card': text_ops.is_vehicle_card,
+        'is_passenger_vehicle_card': text_ops.is_passenger_vehicle_card,
         'IN_COLAB': False,
         'ZIP_CURATED_OVERRIDES': json.loads((ROOT / 'curated_overrides.json').read_text(encoding='utf-8')),
         'ZIP_DICTIONARIES': {},
@@ -2679,3 +2681,128 @@ class StudioTests(unittest.TestCase):
             self.assertTrue(saved_path.is_file())
             reloaded = glossary_workbench.load_static_dictionaries(dict_root)
             self.assertEqual(reloaded['L3']['TestCzRoute']['CD 750'], '捷铁 750 型（眼镜蛇）')
+
+    def test_mod_dirty_ids_single_digit_card_conservation_and_anti_row_shift(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        # 1) Single-digit conservation alongside multi-digit numbers (Siding 2 -> 5 道, x2, 037-5)
+        s_siding = 'Shunt this 158 into Preston Carriage Siding 2'
+        z_bad_siding = '将这列 158 型调车进入普雷斯顿客车车场 5 道'
+        z_ok_siding = '将这列 158 型调车进入普雷斯顿客车车场 2 道'
+        self.assertIn('number_dropped', text_ops.hard_rejection_reasons(s_siding, z_bad_siding))
+        self.assertIn('number_mismatch', text_ops.audit_translation(s_siding, z_bad_siding))
+        self.assertEqual(text_ops.hard_rejection_reasons(s_siding, z_ok_siding), [])
+        self.assertEqual(text_ops.audit_translation(s_siding, z_ok_siding), [])
+        self.assertEqual(text_ops.hard_rejection_reasons('Wait 2 minutes', '等待两分钟'), [])
+        self.assertEqual(text_ops.audit_translation('Wait 2 minutes', '等待两分钟'), [])
+
+        # 2) Dirty Mod internal asset IDs & bare placeholders filtered without losing real spaceless names
+        for dirty in (
+            'FRM_EDN_DRS66_Tesco Random x30',
+            'FRM_Tesco Random x6',
+            'WCMLPresCar',
+            'ItemName',
+            'PortalOut',
+            'StationNameA',
+            'FreddieTheShepherd',
+        ):
+            self.assertFalse(text_ops.is_translatable(dirty, is_mod=True), f'must reject {dirty!r}')
+        self.assertFalse(text_ops.is_translatable('ItemName', is_mod=False))
+        self.assertFalse(text_ops.is_translatable('StationNameB', is_mod=False))
+        for real_name in ('BahnhofZoo', 'SevernValleyRailway', 'BridgeNorth', '2T33: PortalOut'):
+            self.assertTrue(text_ops.is_translatable(real_name, is_mod=True), f'must keep {real_name!r}')
+
+        # 3) Card structural conservation: [Empty]/[Loaded], x2, trailing slash, duplicate model, traps
+        self.assertIn('tag_dropped', text_ops.hard_rejection_reasons('ÖBB 4024 CityShuttle/VVT [Empty]', '奥铁 4024 型福拉尔贝格州涂装'))
+        self.assertIn('number_dropped', text_ops.hard_rejection_reasons('ÖBB 4024 Cityjet/VMOBIL x2 [Loaded]', '奥铁 4024 型福拉尔贝格交通联盟 [载客]'))
+        self.assertIn('truncated_dangling', text_ops.hard_rejection_reasons('ÖBB 4124 037-5 CityShuttle/"Chris Lohner"', '奥铁 4124 037-5 CityShuttle/'))
+        self.assertIn('duplicate_model', text_ops.hard_rejection_reasons('ÖBB 4024 Cityjet [Loaded]', '奥铁 4024 型“城市快车”涂装 4024 型动车组 [载客]'))
+        self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons('ÖBB 4024 Cityjet [Loaded]', '奥铁 4024 型城市快车 [载货]'))
+        self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons('Freightliner Intermodal Service', '福莱特莱纳双层集装箱班列'))
+        self.assertEqual(text_ops.hard_rejection_reasons('BNSF Intermodal Double Stack', 'BNSF 双层集装箱多式联运列车'), [])
+        self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons('GB Class 390 Car 2 Outer [Loaded]', '英国铁路 390 型 2 号车（外观）[载客]'))
+
+        # 4) Disambiguated P.S. (Preston Parcel Sidings vs Dungeness Power Station)
+        self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons('5S57 Preston to Preston P.S.', '5S57 普雷斯顿 — 普雷斯顿发电厂'))
+        self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons('6M95 Dungeness P.S. to Crewe', '6M95 邓杰内斯乘降所 — 克鲁'))
+        self.assertEqual(text_ops.hard_rejection_reasons('5S57 Preston to Preston P.S.', '5S57 普雷斯顿 — 普雷斯顿包裹存车线'), [])
+
+        # 5) Adwick Plat#2 atomic decomposition
+        dec_plat = text_ops.decompose_location_track('Adwick Plat#2')
+        self.assertIsNotNone(dec_plat)
+        self.assertEqual(text_ops.assemble_location_track('Adwick Plat#2', dec_plat, {'Adwick': '阿德威克'}), '阿德威克 2 号站台')
+
+        # 6) Uniform ASCII [status] bracket normalization & passenger [载客] formation composer
+        self.assertEqual(
+            text_ops.normalize_zh_punctuation('ÖBB 4024 Cityjet [Empty]', '奥铁 4024 型（Cityjet）【空载】'),
+            '奥铁 4024 型（Cityjet）[空载]',
+        )
+        self.assertEqual(
+            text_ops.normalize_zh_punctuation('ÖBB 4024 Cityjet [Loaded]', '奥铁 4024 型（Cityjet）［载客］'),
+            '奥铁 4024 型（Cityjet）[载客]',
+        )
+        self.assertEqual(
+            text_ops.normalize_zh_punctuation('Class 375/3 [AI]', '375/3 型 〔AI〕'),
+            '375/3 型 [AI]',
+        )
+        self.assertEqual(
+            text_ops.try_compose_formation('AWC Class 805 + 2x Mk3 Coaches [Loaded]', {'AWC Class 805': '阿万蒂西海岸 805 型动车组', 'Mk3': 'Mk3 型'}),
+            '阿万蒂西海岸 805 型动车组 + 2 辆 Mk3 型 客车 [载客]',
+        )
+        self.assertEqual(
+            text_ops.try_compose_formation('Freightliner Class 70 + 10x MLA Wagons [Loaded]', {'Freightliner Class 70': '福莱特莱纳 70 型机车', 'MLA': 'MLA'}),
+            '福莱特莱纳 70 型机车 + 10 辆 MLA 货车 [满载]',
+        )
+
+        # 7) Stage 3 caps vehicle-card batches at <= 5 rows & injects Passenger EMU/DMU into ctx
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ns = load_colab_engine(root)
+            cards = [f'ÖBB 4024 Cityjet/Livery{i} [Loaded]' for i in range(8)]
+            strings = {
+                text_ops.text_sha16(s): {'s': s, 'de': '', 'scopes': ['mod'], 'paks': ['FTS_SBN4024Expansion']}
+                for s in cards
+            }
+            mod_tables = {
+                'core_path': 'TS2Prototype/Content/Localization/CSXHeavyHaul/zh/CSXHeavyHaul.locres',
+                'stock_core': [],
+                'mods': {
+                    'FTS_SBN4024Expansion': {
+                        'tables': [],
+                        'core_additions': [[f'K/{i}', locres.native_hash(s), text_ops.text_sha16(s)] for i, s in enumerate(cards)],
+                    }
+                },
+            }
+            seen_batches = []
+
+            class CardBatchHandler(BaseHTTPRequestHandler):
+                def do_POST(self):
+                    body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))))
+                    items = json.loads(body['messages'][1]['content'])
+                    seen_batches.append(items)
+                    rows = [{'id': it['id'], 'zh': f"奥铁 4024 型涂装{it['id']} [载客]"} for it in items]
+                    payload = json.dumps({'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps({'rows': rows}, ensure_ascii=False)}}]})
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.end_headers()
+                    self.wfile.write(payload.encode('utf-8'))
+
+                def log_message(self, *args):
+                    pass
+
+            srv = ThreadingHTTPServer(('127.0.0.1', 0), CardBatchHandler)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                url = f'http://127.0.0.1:{srv.server_port}'
+                res = ns['execute_translation_plan'](
+                    strings, {}, mod_tables, {}, {},
+                    endpoint_url=url, model_name='qwen3.8-27b', req_headers={},
+                    active_slots=1, scope='mods', reuse_drive_tm=False,
+                )
+                self.assertEqual(len(res['resolved']), 8)
+                self.assertEqual([len(b) for b in seen_batches], [5, 3])
+                self.assertIn('Passenger EMU/DMU', seen_batches[0][0]['ctx'])
+            finally:
+                srv.shutdown()
+                srv.server_close()

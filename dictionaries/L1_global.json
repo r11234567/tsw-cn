@@ -38,5 +38,6 @@
   "MU Engine Emergency Shutdown Stop": "重联机车引擎紧急停机停止",
   "MU Train Control": "重联列车控制",
   "Electric Compartment Doors": "电气隔间门",
-  "AC mode": "交流电模式"
+  "AC mode": "交流电模式",
+  "PortalOut": "出界传送门"
 }
