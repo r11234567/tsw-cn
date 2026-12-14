@@ -424,7 +424,7 @@ _FORBID_UPPER_IN_PROSE = {
     'DOOR', 'DOORS', 'BRAKE', 'STOP', 'OPEN', 'CLOSE',
 }
 _ALLOW_PROSE_LATIN_LOWER = {w.lower() for w in {
-    'S-Bahn', 'U-Bahn', 'EBuLa', 'SiFa', 'GBRf', 'Freightliner', 'Railjet', 'Cityjet', 'CityShuttle', 'Pendolino',
+    'S-Bahn', 'U-Bahn', 'EBuLa', 'SiFa', 'GBRf', 'Railjet', 'Cityjet', 'CityShuttle', 'Pendolino',
     'Flirt', 'Desiro', 'Talent', 'Taurus', 'Vectron', 'Sprinter', 'Pacer', 'Electrostar', 'Turbostar',
     'Voyager', 'Meridian', 'Javelin', 'Evero', 'Azuma', 'Nova', 'Aventra', 'Networker', 'Eurofima',
     'InterCity', 'EuroCity', 'RegioJet', 'Westbahn', 'FlixTrain', 'Nightjet', 'Najbrt', 'RABe',
@@ -503,8 +503,15 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'\bWCML\b'), re.compile(r'\bWCML\b'), 'WCML 应译为“西海岸干线”，请勿在译文中保留英文缩写 WCML'),
     (re.compile(r'^Manchester\s+Airport\s+Commuter$', re.I), re.compile(r'通勤列车'), 'Manchester Airport Commuter 为线路名，应译为“曼彻斯特机场通勤线”，非“通勤列车”'),
     (re.compile(r'\bGB\s+Railfreight\b', re.I), re.compile(r'英国铁路货运(?:公司)?'), 'GB Railfreight 为英国私营货运品牌，请直接使用简称“GBRf”，勿译作“英国铁路货运公司”'),
-    (re.compile(r'\bFreightliner\b', re.I), re.compile(r'货运班列'), 'Freightliner 为英国货运公司品牌名，请保留“Freightliner”（如“Freightliner 70 型机车”“Freightliner 煤炭列车”），勿直译为“货运班列”'),
+    (re.compile(r'\b(?:Freightliner|Frghtliner)\b', re.I), re.compile(r'货运班列'), 'Freightliner 运营商译作“福莱特莱纳”，终端站名（如 London Gateway Frghtliner / Freightliner Terminal）译作“伦敦门户港货运集装箱站 / 货运集装箱站”，勿直译为“货运班列”'),
+    (re.compile(r'London\s+Gateway\s+F(?:rght|reight)liner', re.I), re.compile(r'伦敦门户站'), 'London Gateway Frghtliner 为货运集装箱港口站“伦敦门户港货运集装箱站”，非客运“伦敦门户站”'),
     (re.compile(r'\bSoutheastern\b(?!\s+High\s*Speed)', re.I), re.compile(r'东南高铁线'), 'Southeastern 运营商请译为“东南铁路”，勿译作“东南高铁线”'),
+    (re.compile(r'^(?!.*\b(?:round[\s-]?trip|return|back\s+and\s+forth)\b).*\b(?:Drive|Operate|Take|Run)\b[^\n]*\bbetween\b[^\n]*\band\b', re.I), re.compile(r'往返(?:于)?'), '单程驾驶任务的 between A and B 应译为“从 A 开往 B”或在“A 与 B 之间运行”，禁止译作“往返于/往返……之间”'),
+    (re.compile(r'.+'), re.compile(r'往返(?!于)[^，。；！？\n]{2,30}之间'), '漏字语病：禁止写成“往返……之间”，单程请改用“从 A 开往 B”或“在 A 与 B 之间运行”'),
+    (re.compile(r'\b(?:Freightliner|Colas|GBRf|GB\s+Railfreight|DRS|EWS|DB|Avanti|Southeastern|GWR|LNER|Northern|Southern|CrossCountry|WMT|WMR|EMR|TPE)\b', re.I), re.compile(r'(?:福莱特莱纳|Freightliner|科拉斯铁路|GBRf|DRS|EWS|德铁|阿万蒂西海岸|东南铁路|大西铁路|北方列车|南方铁路|越野铁路|西米德兰铁路|东米德兰铁路|奔宁快线)\s*英铁\s*\d+'), '私营运营商不得与国铁“英铁”叠写，请直接写“运营商 + 型号 + 型机车/动车组”'),
+    (re.compile(r'\bspecial\s+service\b', re.I), re.compile(r'特殊(?:列车|班次|服务)'), 'special service（德文 Sonderzug）应译为“专列”，勿直译为“特殊列车/特殊服务”'),
+    (re.compile(r'\bR\.M\.T\.', re.I), re.compile(r'\bR\.M\.T\.'), 'R.M.T. 为皇家邮政货运站（Royal Mail Terminal），请译作“皇家邮政货运站”，勿保留 R.M.T. 或硬加“站”'),
+    (re.compile(r'\bECS\s+service\b', re.I), re.compile(r'空车转线|空客车底(?:服务|转线)'), 'ECS service（Leerzug）应译为“空车回送列车”或“回送空车”，勿译作“空车转线列车/空客车底服务”'),
 ]
 
 _REASON_HINTS = {

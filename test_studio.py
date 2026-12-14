@@ -860,7 +860,7 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(
             text_ops.hard_rejection_reasons(
                 'Drive this Southeastern passenger service between Strood and Paddock Wood.',
-                '驾驶这趟东南铁路客运列车，往返于斯特鲁德与帕多克伍德之间。',
+                '驾驶这趟东南铁路客运列车，从斯特鲁德开往帕多克伍德。',
             ),
             [],
         )
@@ -947,10 +947,94 @@ class StudioTests(unittest.TestCase):
             ),
             [],
         )
+        self.assertIn(
+            'domain_mistranslation',
+            text_ops.hard_rejection_reasons(
+                'Drive this Avanti West Coast service between London Euston and Milton Keynes Central.',
+                '驾驶这趟阿万蒂西海岸列车，往返于伦敦尤斯顿站与米尔顿凯恩斯中央站之间。',
+            ),
+        )
+        self.assertIn(
+            'domain_mistranslation',
+            text_ops.hard_rejection_reasons(
+                'Drive this Avanti West Coast service between Watford Junction and London Euston.',
+                '驾驶这趟阿万蒂西海岸列车，往返沃特福德枢纽站与伦敦尤斯顿站之间。',
+            ),
+        )
+        self.assertEqual(
+            text_ops.hard_rejection_reasons(
+                'Drive this Avanti West Coast service between London Euston and Milton Keynes Central.',
+                '驾驶这趟阿万蒂西海岸列车，从伦敦尤斯顿站开往米尔顿凯恩斯中央站。',
+            ),
+            [],
+        )
+        self.assertIn(
+            'domain_mistranslation',
+            text_ops.hard_rejection_reasons(
+                'In this tutorial, you will learn how to carry out a full cold start on the Freightliner Class 70 locomotive.',
+                '在本教程中，您将学习如何对福莱特莱纳英铁 70 型机车完成一次完整的冷启动。',
+            ),
+        )
+        self.assertEqual(
+            text_ops.hard_rejection_reasons(
+                'In this tutorial, you will learn how to carry out a full cold start on the Freightliner Class 70 locomotive.',
+                '在本教程中，您将学习如何对福莱特莱纳 70 型机车完成一次完整的冷启动。',
+            ),
+            [],
+        )
+        self.assertIn(
+            'bare_foreign_word',
+            text_ops.hard_rejection_reasons(
+                '4M43: London Gateway Frghtliner to Lawley Street F.L.T.',
+                '4M43: Freightliner 伦敦门户站至劳利街货运集装箱站',
+            ),
+        )
+        self.assertIn(
+            'domain_mistranslation',
+            text_ops.hard_rejection_reasons(
+                '4M43: London Gateway Frghtliner to Lawley Street F.L.T.',
+                '4M43: 福莱特莱纳伦敦门户站至劳利街货运集装箱站',
+            ),
+        )
+        self.assertEqual(
+            text_ops.hard_rejection_reasons(
+                '4M43: London Gateway Frghtliner to Lawley Street F.L.T.',
+                '4M43: 伦敦门户港货运集装箱站 — 劳利街货运集装箱站',
+            ),
+            [],
+        )
+        self.assertIn(
+            'domain_mistranslation',
+            text_ops.hard_rejection_reasons(
+                'Drive this special service from Doncaster R.M.T. to Peterborough.',
+                '驾驶这趟特殊列车，从唐卡斯特站 R.M.T. 驶往彼得伯勒。',
+            ),
+        )
+        self.assertEqual(
+            text_ops.hard_rejection_reasons(
+                'Drive this special service from Doncaster R.M.T. to Peterborough.',
+                '驾驶这趟专列，从唐卡斯特皇家邮政货运站开往彼得伯勒。',
+            ),
+            [],
+        )
+        self.assertIn(
+            'domain_mistranslation',
+            text_ops.hard_rejection_reasons(
+                'Drive this Avanti West Coast ECS service between London Euston and Wembley Inter City Depot.',
+                '驾驶这趟阿万蒂西海岸的空车转线列车，往返于伦敦尤斯顿站与温布利城际车辆段之间。',
+            ),
+        )
+        self.assertEqual(
+            text_ops.hard_rejection_reasons(
+                'Drive this Avanti West Coast ECS service between London Euston and Wembley Inter City Depot.',
+                '驾驶这趟阿万蒂西海岸空车回送列车，从伦敦尤斯顿站开往温布利城际车辆段。',
+            ),
+            [],
+        )
         self.assertEqual(
             text_ops.hard_rejection_reasons(
                 'Drive this Freightliner Coal Train between Wembley and Bletchley.',
-                '驾驶这趟 Freightliner 煤炭列车，在温布利与布莱奇利之间运行。',
+                '驾驶这趟福莱特莱纳煤炭列车，从温布利开往布莱奇利。',
             ),
             [],
         )
@@ -1171,7 +1255,10 @@ class StudioTests(unittest.TestCase):
             self.assertEqual(exact_map['Southeastern'], '东南铁路')  # curated_overrides beats official_mem!
             self.assertEqual(exact_map['GB Railfreight'], 'GBRf')
             self.assertEqual(exact_map['Manchester Airport Commuter'], '曼彻斯特机场通勤线')
-            self.assertEqual(exact_map['Class 70 FL'], 'Freightliner 70 型机车')
+            self.assertEqual(exact_map['Class 70 FL'], '福莱特莱纳 70 型机车')
+            self.assertEqual(exact_map['Freightliner'], '福莱特莱纳')
+            self.assertEqual(exact_map['London Gateway Frghtliner'], '伦敦门户港货运集装箱站')
+            self.assertEqual(exact_map['Doncaster R.M.T.'], '唐卡斯特皇家邮政货运站')
             self.assertEqual(exact_map['Class 90 DB Blue'], '德铁蓝色涂装 90 型电力机车')
             self.assertEqual(exact_map['Class 90 DB Blue Light Engine'], '德铁蓝色涂装 90 型电力机车（单机）')
             self.assertEqual(exact_map['Class 165 GWR'], '大西铁路 165 型动车组')
@@ -1203,7 +1290,7 @@ class StudioTests(unittest.TestCase):
                 strings_ovr, dlc_ovr, mod_tables, {}, {},
                 reuse_drive_tm=True, auto_heal_drive_tm=True,
             )
-            self.assertEqual(plan_ovr['resolved'][text_ops.text_sha16(s_c70)], 'Freightliner 70 型机车')
+            self.assertEqual(plan_ovr['resolved'][text_ops.text_sha16(s_c70)], '福莱特莱纳 70 型机车')
             self.assertEqual(plan_ovr['resolved'][text_ops.text_sha16(s_c165)], '大西铁路 165 型动车组')
             self.assertEqual(plan_ovr['resolved'][text_ops.text_sha16(s_manual_ovr)], '手动覆盖_西米德兰170/5')
 
