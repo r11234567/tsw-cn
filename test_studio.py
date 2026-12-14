@@ -2806,3 +2806,220 @@ class StudioTests(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_v3_audit_fixes_preview_workid_masking_gemma_think_risky_and_isolation(self):
+        import sys
+        import types
+        import glossary_workbench
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        rt_src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
+        preview_src = rt_src.split('# %% preview\n', 1)[1].split('# %% translate', 1)[0]
+
+        # 1) P0-2: TEA drink guard, rail code word-order flex vs TOKEN strict order, & Critic unmasked rail codes
+        m_drink, t_drink = text_ops.mask_protected('AFTERNOON TEA SPECIAL')
+        self.assertEqual(t_drink, [])
+        self.assertEqual(m_drink, 'AFTERNOON TEA SPECIAL')
+        m_tank, t_tank = text_ops.mask_protected('Drive 22 TEA tanker wagons')
+        self.assertEqual(t_tank, [('⟦T0⟧', 'TEA')])
+        self.assertEqual(text_ops.mask_protected('Drive 10x TEA wagons', include_rail_codes=False)[1], [])
+
+        # Rail codes can reorder cleanly in Chinese; TOKEN placeholders ({0}/{1}) stay order-strict
+        self.assertEqual(
+            text_ops.unmask_protected('由 ⟦T1⟧ 编入 ⟦T0⟧ 货车', [('⟦T0⟧', 'BFK'), ('⟦T1⟧', 'Roos')]),
+            '由 Roos 编入 BFK 货车',
+        )
+        self.assertIsNone(
+            text_ops.unmask_protected('由 ⟦T1⟧ 到 ⟦T0⟧', [('⟦T0⟧', '{0}'), ('⟦T1⟧', '{1}')]),
+        )
+
+        # 2) P0-3B: narrowed is_high_risk_review_item excludes boilerplate, vehicle cards, phrasal set-up/slow-down & known acronyms
+        for skip_s in (
+            'Drive this AWC service between London Euston and Milton Keynes Central. (2 Stops)',
+            'ÖBB 4024 Cityjet [Loaded]',
+            'Set up the cab and slow down before the station',
+        ):
+            self.assertFalse(text_ops.is_high_risk_review_item(skip_s), skip_s)
+        for keep_s in ('Unisolate Brake', 'Shoes Down', '1P07 - Saturday Night Crawl', 'Check ZBS status'):
+            self.assertTrue(text_ops.is_high_risk_review_item(keep_s), keep_s)
+
+        # 3) P1-7: try_compose_formation handles [AI], [Expert], [Light]
+        d_ok = {'DB BR 101': '德铁 101 型电力机车', 'Freightliner Class 70': '福莱特莱纳 70 型机车'}
+        self.assertEqual(text_ops.try_compose_formation('DB BR 101 [Expert]', d_ok), '德铁 101 型电力机车 [专家版]')
+        self.assertEqual(text_ops.try_compose_formation('DB BR 101 [AI]', d_ok), '德铁 101 型电力机车 [AI]')
+        self.assertEqual(text_ops.try_compose_formation('Freightliner Class 70 [Light]', d_ok), '福莱特莱纳 70 型机车 [单机]')
+
+        # 4) P2: Zero UK leakage from curated_overrides.json into L1 + config/RAM/NP3/flush settings
+        static_dicts = glossary_workbench.load_static_dictionaries()
+        cur_seed = json.loads((ROOT / 'curated_overrides.json').read_text(encoding='utf-8'))
+        reg_keys = {k for d in list(static_dicts['L2'].values()) + list(static_dicts['L3'].values()) for k in d}
+        leaked = [k for k in cur_seed if k not in reg_keys and k not in static_dicts['L1']]
+        self.assertEqual(leaked, [])
+
+        cfg_ns = {}
+        exec(rt_src.split('# %% config\n', 1)[1].split('# %% load', 1)[0], cfg_ns)
+        self.assertFalse(cfg_ns['REUSE_DRIVE_TM'])
+        self.assertIn('TM_SYNC_INTERVAL_SEC = 15.0', rt_src)
+        self.assertIn('TM_SYNC_BATCH_LINES = 20', rt_src)
+        self.assertIn('cache_ram_mib = 16384', rt_src)
+        self.assertIn('L4-27B-Q4M-NP3-12K', rt_src)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ns = load_colab_engine(root)
+            ns['ZIP_DICTIONARIES'] = static_dicts
+            self.assertNotIn('模拟火车世界 7', ns['SYSTEM_GENERAL'])
+            self.assertNotIn('模拟火车世界 7', ns['SYSTEM_CRITIC'])
+
+            # P0-3A: Gemma 4 <|channel>thought ... <channel|> stripped cleanly (incl. unclosed block)
+            gemma_out = '<|channel>thought\nchecking tea term\n<channel|>\n```json\n{"rows":[{"id":0,"ok":false,"zh":"驾驶 10 辆 TEA 油罐车","note":"TEA"}]}\n```'
+            self.assertEqual(
+                ns['_parse_json_rows'](gemma_out),
+                [{'id': 0, 'ok': False, 'zh': '驾驶 10 辆 TEA 油罐车', 'note': 'TEA'}],
+            )
+            unclosed = '{"rows":[{"id":0,"zh":"测试"}]}<|channel>thought dangling...'
+            self.assertEqual(ns['_parse_json_rows']('<|channel>thought oops'), [])
+            self.assertEqual(ns['_parse_json_rows'](unclosed), [{'id': 0, 'zh': '测试'}])
+
+            # 5) P0-1 (# %% preview with isolated :: work_id), P0-2A/B, & P1-5 (pack leak guard + audit count + delta refresh)
+            s_tanks = 'Tanks'
+            s_tea = 'Drive 10x TEA wagons'
+            sid_tk = text_ops.text_sha16(s_tanks)
+            sid_tea = text_ops.text_sha16(s_tea)
+            strings = {
+                sid_tk: {'s': s_tanks, 'de': '', 'scopes': ['dlc'], 'paks': ['CL-Military', 'CL-Gas']},
+                sid_tea: {'s': s_tea, 'de': '', 'scopes': ['dlc'], 'paks': ['FreightlinerBRClass70']},
+            }
+            dlc_tables = {
+                'Mil.locres': {'pak': 'CL-Military', 'entries': [['M/T', locres.native_hash(s_tanks), None, sid_tk]]},
+                'Gas.locres': {'pak': 'CL-Gas', 'entries': [['G/T', locres.native_hash(s_tanks), None, sid_tk]]},
+                'F70.locres': {'pak': 'FreightlinerBRClass70', 'entries': [['F/T', locres.native_hash(s_tea), None, sid_tea]]},
+            }
+            mod_tables = {'core_path': 'TS2Prototype/Content/Localization/CSXHeavyHaul/zh/CSXHeavyHaul.locres', 'stock_core': [], 'mods': {}}
+            # Pre-seed only CL-Military Tanks; CL-Gas Tanks remains untranslated!
+            ns['append_jsonl_tm'](ns['AI_TM_PATH'], [
+                {'k': f'CL-Military::{sid_tk}', 'sid': sid_tk, 's': s_tanks, 'zh': '坦克', 'run': 'run-1'},
+                {'k': sid_tea, 'sid': sid_tea, 's': s_tea, 'zh': '驾驶 10 辆 泰晤士岸机场 货车', 'run': 'run-1'},
+            ], force_sync=True)
+            # Flag fake bad TEA translation cleanly by checking audit + P1-5 unresolved_count with CL-Gas::sid_tk
+            st_before = ns['audit_current_state'](strings, dlc_tables, mod_tables, {}, {'TEA': 'TEA'}, scope='dlc', reuse_drive_tm=True)
+            self.assertEqual(st_before['unresolved_count'], 1)
+            self.assertEqual(st_before['plan']['isolated_extra_unresolved'], [f'CL-Gas::{sid_tk}'])
+
+            # P1-5A: pack_outputs MUST NOT leak CL-Military's '坦克' into untranslated CL-Gas!
+            built_leak_check = ns['pack_outputs'](
+                strings, dlc_tables, mod_tables, {}, {'TEA': 'TEA'},
+                bundle_mode='dlc', scope='dlc', reuse_drive_tm=True, allow_partial=True, repak_bin=REPAK,
+            )
+            with tempfile.TemporaryDirectory() as unpack_dir:
+                out_d = Path(unpack_dir) / 'out'
+                subprocess.run([str(REPAK), 'unpack', str(built_leak_check[0]), '-o', str(out_d), '-q'], check=True)
+                gas_rows = locres.read(out_d / 'Gas.locres')
+                mil_rows = locres.read(out_d / 'Mil.locres')
+                self.assertEqual(mil_rows['M/T'][1], '坦克')
+                self.assertEqual(gas_rows['G/T'][1], 'Tanks')
+
+            # P0-1 (# %% preview) + P0-2A/B (Stage 3 skips masked TEA term; Pass-2 Critic sees real unmasked 'TEA')
+            recorded = {'translate_rows': [], 'review_rows': []}
+
+            class AuditMockHandler(BaseHTTPRequestHandler):
+                def do_POST(self):
+                    body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))))
+                    items = json.loads(body['messages'][1]['content'])
+                    if any('cur' in it for it in items):
+                        recorded['review_rows'].extend(items)
+                        rows = [{'id': it['id'], 'ok': False, 'zh': '驾驶 10 辆 TEA 罐车', 'note': 'TEA'} if 'TEA' in it['src'] else {'id': it['id'], 'ok': True, 'zh': it['cur'], 'note': ''} for it in items]
+                        content = '<|channel>thought\nfix TEA\n<channel|>\n' + json.dumps({'rows': rows}, ensure_ascii=False)
+                    else:
+                        recorded['translate_rows'].extend(items)
+                        rows = [{'id': it['id'], 'zh': '罐车' if it['src'] == s_tanks else f"译_{it['src']}"} for it in items]
+                        content = json.dumps({'rows': rows}, ensure_ascii=False)
+                    payload = json.dumps({'choices': [{'finish_reason': 'stop', 'message': {'content': content}}]})
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.end_headers()
+                    self.wfile.write(payload.encode('utf-8'))
+
+                def log_message(self, *args):
+                    pass
+
+            srv = ThreadingHTTPServer(('127.0.0.1', 0), AuditMockHandler)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            old_mods = {m: sys.modules.get(m) for m in ('IPython', 'IPython.display', 'pandas')}
+            try:
+                url = f'http://127.0.0.1:{srv.server_port}'
+                # Stub IPython.display & pandas to execute # %% preview end-to-end without KeyError!
+                ip_mod = types.ModuleType('IPython')
+                ip_disp = types.ModuleType('IPython.display')
+                ip_disp.display = lambda *args, **kwargs: None
+                ip_mod.display = ip_disp
+                pd_mod = types.ModuleType('pandas')
+                pd_mod.DataFrame = lambda rows: rows
+                sys.modules['IPython'] = ip_mod
+                sys.modules['IPython.display'] = ip_disp
+                sys.modules['pandas'] = pd_mod
+
+                p_ns = dict(ns)
+                p_ns.update({
+                    'STRINGS': strings, 'DLC_TABLES': dlc_tables, 'MOD_TABLES': mod_tables,
+                    'OFFICIAL_MEM': {}, 'GLOSSARY': {'TEA': 'TEA'},
+                    'REUSE_DRIVE_TM': True, 'base_url': url, 'chosen': 'qwen3.8-27b', 'headers': {},
+                })
+                exec(preview_src, p_ns)  # Would raise KeyError('CL-Gas::...') before P0-1 fix!
+
+                # Stage 3 _ind_row must not inject masked 'TEA' into terms
+                recorded['translate_rows'].clear()
+                ns['execute_translation_plan'](
+                    strings, dlc_tables, mod_tables, {}, {'TEA': 'TEA油罐车'},
+                    endpoint_url=url, model_name='qwen3.8-27b', req_headers={}, active_slots=1,
+                    scope='dlc', reuse_drive_tm=False, run_tag='run-2',
+                )
+                tea_req = [r for r in recorded['translate_rows'] if '⟦T0⟧' in r['src']][0]
+                self.assertNotIn('TEA', tea_req.get('terms', {}))
+
+                # Pass-2 Critic _rev_row receives UNMASKED real 'TEA' in src/cur
+                ns['run_ai_review'](
+                    strings, dlc_tables, mod_tables, {}, {'TEA': 'TEA'},
+                    endpoint_url=url, model_name='gemma4-31b', req_headers={}, active_slots=1,
+                    scope='dlc', reuse_drive_tm=True, run_tag='run-2', review_scope='all',
+                )
+                tea_rev = [r for r in recorded['review_rows'] if 'TEA' in r['src']][0]
+                self.assertIn('TEA', tea_rev['src'])
+                self.assertNotIn('⟦T0⟧', tea_rev['src'])
+            finally:
+                for m, prev_m in old_mods.items():
+                    if prev_m is None:
+                        sys.modules.pop(m, None)
+                    else:
+                        sys.modules[m] = prev_m
+                srv.shutdown()
+                srv.server_close()
+
+            # P1-5B: mods_delta refresh_preserved_entry resolves scoped f'{mod_name}::{sid}'
+            ns_mod = load_colab_engine(root / 'mod_ws')
+            m_name = 'CustomTankMod'
+            m_src = 'Tanks'
+            m_sid = text_ops.text_sha16(m_src)
+            m_h = locres.native_hash(m_src)
+            ns_mod['MOD_STATE_PATH'].write_text(json.dumps({
+                'mods': {
+                    m_name: {
+                        'native_tables': {},
+                        'core_additions': [['K/1', m_h, m_sid, m_src, '旧译储罐']],
+                    }
+                }
+            }, ensure_ascii=False), encoding='utf-8')
+            ns_mod['append_jsonl_tm'](ns_mod['AI_TM_PATH'], [
+                {'k': f'{m_name}::{m_sid}', 'sid': m_sid, 's': m_src, 'zh': '新译液罐', 'run': 'r2'}
+            ], force_sync=True)
+            mod_tbl_delta = {'core_path': 'TS2Prototype/Content/Localization/CSXHeavyHaul/zh/CSXHeavyHaul.locres', 'stock_core': [], 'mods': {}}
+            built_mod = ns_mod['pack_outputs'](
+                {}, {}, mod_tbl_delta, {}, {},
+                bundle_mode='mods_delta', scope='mods', reuse_drive_tm=True, allow_partial=True, repak_bin=REPAK,
+            )
+            with tempfile.TemporaryDirectory() as unpack_mod:
+                out_m = Path(unpack_mod) / 'out'
+                subprocess.run([str(REPAK), 'unpack', str(built_mod[0]), '-o', str(out_m), '-q'], check=True)
+                loc_p = out_m / ns_mod['MOD_LOCRES_ZH']
+                self.assertEqual(locres.read(loc_p)['K/1'][1], '新译液罐')

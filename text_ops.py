@@ -208,23 +208,39 @@ def assemble_service(source: str, parts: dict, origin_zh: str, dest_zh: str):
     return result
 
 
-def mask_protected(source: str):
+_TEA_DRINK_RE = re.compile(
+    r'\b(?:AFTERNOON|CREAM|MORNING|HIGH|GREEN|BLACK|HERBAL|ENGLISH)\s+TEA\b|\bTEA\s+(?:TIME|ROOM|SHOP|PARTY)\b',
+    re.I,
+)
+
+
+def mask_protected(source: str, *, include_rail_codes: bool = True):
     saved = []
+    pat = MASK_TOKEN_RE if include_rail_codes else TOKEN
 
     def _sub(match):
+        tok = match.group()
+        if include_rail_codes and tok == 'TEA' and _TEA_DRINK_RE.search(source):
+            return tok
         marker = f'⟦T{len(saved)}⟧'
-        saved.append((marker, match.group()))
+        saved.append((marker, tok))
         return marker
 
-    return MASK_TOKEN_RE.sub(_sub, source), saved
+    return pat.sub(_sub, source), saved
 
 
 def unmask_protected(target: str, saved: list[tuple[str, str]]):
     if not isinstance(target, str):
         return None
     cleaned = target.strip()
-    if MARKER.findall(cleaned) != [tag for tag, _ in saved]:
+    found = MARKER.findall(cleaned)
+    if len(found) != len(saved) or sorted(found) != sorted(tag for tag, _ in saved):
         return None
+    token_tags = [tag for tag, orig in saved if TOKEN.fullmatch(orig)]
+    if token_tags:
+        token_tag_set = set(token_tags)
+        if [tag for tag in found if tag in token_tag_set] != token_tags:
+            return None
     lookup = dict(saved)
     return MARKER.sub(lambda m: lookup[m.group()], cleaned)
 
@@ -430,7 +446,7 @@ def normalize_zh_punctuation(source: str, target: str) -> str:
     lead_ws = source[:lead_len] if lead_len else ''
     trail_ws = source[len(source) - trail_len:] if trail_len else ''
 
-    masked, saved = mask_protected(target)
+    masked, saved = mask_protected(target, include_rail_codes=False)
     s = _HAN_COLON_RE.sub('：', masked)
     s = _HAN_HALF_PUNCT_RE.sub(lambda m: _HALF_TO_FULL_PUNCT[m.group(1)], s)
     s = _PUNCT_SPACE_BEFORE_RE.sub(r'\1', s)
@@ -1020,6 +1036,9 @@ _FORMATION_TAG_ZH = {
     'up empty': '[上行空载]',
     'nuclear': '[核燃料]',
     'military': '[军用]',
+    'ai': '[AI]',
+    'expert': '[专家版]',
+    'light': '[单机]',
 }
 _FORMATION_DETECT_RE = re.compile(r'\s\+\s|\b\d+\s*[x×]\b|\b[x×]\s*\d+\b', re.I)
 _FORMATION_PRE_RE = re.compile(r'^(\d+)\s*[x×]\s+(.+)$', re.I)
@@ -1032,7 +1051,7 @@ def try_compose_formation(source: str, term_lookup: dict[str, str]) -> str | Non
     if not source or '\n' in source or '\r' in source or len(source) > 140 or TOKEN.search(source):
         return None
     s = source.strip()
-    if not _FORMATION_DETECT_RE.search(s):
+    if not (_FORMATION_DETECT_RE.search(s) or _FORMATION_TAG_RE.search(s)):
         return None
     is_pax = is_passenger_vehicle_card(s)
     low_lookup = {k.strip().lower(): v.strip() for k, v in term_lookup.items() if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()}
@@ -1152,23 +1171,56 @@ def clustering_stem_key(source: str) -> str:
     return s.strip(' .,:;-_()[]').lower() or (source or '').strip().lower()
 
 
-_HIGH_RISK_CONTROL_RE = re.compile(
-    r'\b(?:unisolate|deactivate|isolate|bumper|trigger|shoes?|ac\b|cool|blind|switch(?:es)?|limit\s+of\s+shunt|possession|hpt|climb\s+up|bell)\b|'
-    r'\b(?:up|down|left|right)\b',
+_HIGH_RISK_STRICT_RE = re.compile(
+    r'\b(?:unisolate|deactivate|isolate|bumper|trigger|shoes?|ac\b|cool|blind|switch(?:es)?|limit\s+of\s+shunt|possession|hpt|climb\s+up|bell)\b',
     re.I,
 )
-_ACRONYM_OR_PAREN_RE = re.compile(r'\b[A-Z]{2,5}\b|\([^)]{2,24}\)')
+_PHRASAL_UP_DOWN_RE = re.compile(
+    r'\b(?:set|pick|warm|speed|start|power|build|line|hook|couple|step|shut|slow|bring|pull|back|turn|look|head|walk|run|sit|stand|break|hold)\s+(?:up|down)\b',
+    re.I,
+)
+_HIGH_RISK_DIR_RE = re.compile(r'\b(?:up|down|left|right)\b', re.I)
+_HARMLESS_PAREN_RE = re.compile(
+    r'\(\s*(?:\d+\s+stops?|Part\s+\d+|Empty|Loaded|Light|AI|Reduced)\s*\)',
+    re.I,
+)
+_ACRONYM_TOKEN_RE = re.compile(r'\b[A-Z]{2,5}\b')
+_PAREN_CONTENT_RE = re.compile(r'\([^)]{2,24}\)')
+_KNOWN_SAFE_ACRONYMS = {
+    'UK', 'US', 'EU', 'BR', 'DB', 'GWR', 'AWC', 'LNER', 'LNWR', 'TPE', 'EMR', 'SWR',
+    'WMT', 'WMR', 'XC', 'NT', 'SN', 'SE', 'TFL', 'LO', 'WCML', 'ECML', 'GWML', 'HST',
+    'EMU', 'DMU', 'ECS', 'TMD', 'FLT', 'MCT', 'RMT', 'MOD', 'BNF', 'PZB', 'LZB', 'AWS',
+    'TPWS', 'DRA', 'DSD', 'DVD', 'SIFA', 'AFB', 'ETCS', 'GSM', 'LED', 'HUD', 'AI', 'OK',
+    'AM', 'PM', 'MPH', 'KMH', 'DC', 'KB', 'MB', 'GB', 'II', 'III', 'IV', 'VI', 'CD',
+    'OBB', 'ÖBB', 'SBB', 'NS', 'SNCF', 'BNSF', 'UP', 'CSX', 'EMD', 'GE', 'TO', 'IN',
+    'ON', 'OF', 'AT', 'BY', 'OR', 'NO', 'IS', 'IT', 'BE', 'AS', 'AN', 'THE', 'AND',
+    'FOR', 'NOT', 'ALL', 'NEW', 'OLD', 'END', 'RUN', 'SET', 'OFF', 'CAR', 'CAB', 'DAY',
+    'WAY', 'OUT', 'RED', 'TOP', 'MAX', 'MIN', 'REV', 'FWD',
+}
 
 
 def is_high_risk_review_item(source: str) -> bool:
-    """Identify short trap instructions, acronym/code-bearing strings, and creative non-route titles for Pass-2 Critic."""
+    """Identify short trap instructions, unknown acronym/code-bearing strings, and creative non-route titles for Pass-2 Critic."""
     s = (source or '').strip()
-    if not s or decompose_service(s) is not None or decompose_location_track(s) is not None:
+    if (
+        not s
+        or decompose_service(s) is not None
+        or decompose_location_track(s) is not None
+        or is_boilerplate_drive_service_desc(s)
+        or is_vehicle_card(s)
+    ):
         return False
     if is_prefixed_non_service_title(s):
         return True
-    if len(s) <= 100 and _HIGH_RISK_CONTROL_RE.search(s):
+    if len(s) <= 100 and _HIGH_RISK_STRICT_RE.search(s):
         return True
-    if len(s) <= 120 and _ACRONYM_OR_PAREN_RE.search(s):
+    if len(s) <= 45 and _HIGH_RISK_DIR_RE.search(_PHRASAL_UP_DOWN_RE.sub(' ', s)):
         return True
+    if len(s) <= 80:
+        s_clean = _HARMLESS_PAREN_RE.sub(' ', s)
+        if _PAREN_CONTENT_RE.search(s_clean):
+            return True
+        for tok in _ACRONYM_TOKEN_RE.findall(s_clean):
+            if tok not in _KNOWN_SAFE_ACRONYMS:
+                return True
     return False

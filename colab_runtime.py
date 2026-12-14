@@ -3,7 +3,7 @@ SCOPE = 'all'  # 'all' | 'dlc' | 'mods'
 INPUT_ZIP = 'AUTO_LATEST'  # 'AUTO_LATEST' 或文件名（例如 'TSW7-Full-Input.zip'）
 
 # --- 历史译文复用与重译控制 ---
-REUSE_DRIVE_TM = True  # True: 自动复用 Drive 历史译文（含续跑本轮补充/精简包）；全新从零重译改 False
+REUSE_DRIVE_TM = False  # False(推荐切换 27B 首次使用): 从零干净翻译，隔离旧 3B 毒缓存（断线续跑仍按 RUN_TAG 保留）；日常增量改 True
 AUTO_HEAL_DRIVE_TM = True  # True: 自动核对 Drive 缓存，剔除并重译截断/漏数字/专名误译等坏条目
 REUSE_OFFICIAL_TM = True  # True: 仅复用游戏官方自带简中站名/精确文本（不复用旧第三方包）
 USE_GLOSSARY_EXACT = True  # True: 与官方记忆无冲突的术语表整句命中直接复用
@@ -168,7 +168,7 @@ REPAK_LINUX_URL = 'https://github.com/trumank/repak/releases/download/v0.2.3/rep
 REPAK_LINUX_SHA256 = '933bdb8e26f34e8fd70ea50201efca39df041de58aa83b1cd6eb83da124a2046'
 
 SYSTEM_GENERAL = (
-    '将《模拟火车世界 7》文本 src 译为地道流畅的简体中文。'
+    '将《模拟火车世界》系列文本 src 译为地道流畅的简体中文。'
     '参考语境 ctx 与强制术语 terms；可选 ref 为德文参考，冲突时以英文 src 为准。'
     '避免直译翻译腔，勿擅自加英文括号注释；冷门字母代码原样保留，禁用英文半角双引号 "，原样保留全部数字、单位与 ⟦T数字⟧ 占位符。只输出 JSON。'
 )
@@ -323,8 +323,8 @@ _DRIVE_SYNC_LOCK = threading.Lock()
 _THREAD_LOCAL = threading.local()
 _PENDING_COUNTS: dict[Path, int] = defaultdict(int)
 _LAST_TM_FLUSH: dict[Path, float] = {}
-TM_SYNC_INTERVAL_SEC = 30.0
-TM_SYNC_BATCH_LINES = 80
+TM_SYNC_INTERVAL_SEC = 15.0
+TM_SYNC_BATCH_LINES = 20
 
 
 def _get_http_session():
@@ -1340,6 +1340,7 @@ def compute_work_plan(
         'tpl_groups': tpl_groups,
         'tpl_queue': tpl_queue,
         'individual_queue': individual_queue,
+        'isolated_extra_unresolved': isolated_extra_unresolved,
         'prompt_terms': prompt_terms,
         'match_terms': match_terms,
     }
@@ -1396,16 +1397,20 @@ def _extract_partial_json_rows(content: str) -> list[dict]:
 
 
 _THINK_BLOCK_RE = re.compile(r'<think>.*?</think>', re.S)
+_GEMMA_THINK_BLOCK_RE = re.compile(r'<\|channel>thought.*?<channel\|>', re.S)
 _CODE_FENCE_RE = re.compile(r'^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$', re.S | re.I)
 
 
 def _strip_thinking_and_fence(content: str) -> str:
-    """Strip any Qwen <think>...</think> block and outer Markdown JSON code fences."""
+    """Strip any Qwen <think> or Gemma <|channel>thought blocks and outer Markdown JSON fences."""
     if not content:
         return ''
     cleaned = _THINK_BLOCK_RE.sub('', content)
+    cleaned = _GEMMA_THINK_BLOCK_RE.sub('', cleaned)
     if '<think>' in cleaned:
         cleaned = cleaned.split('<think>', 1)[0]
+    if '<|channel>thought' in cleaned:
+        cleaned = cleaned.split('<|channel>thought', 1)[0]
     cleaned = cleaned.strip()
     m_fence = _CODE_FENCE_RE.match(cleaned)
     if m_fence:
@@ -1664,7 +1669,9 @@ def audit_current_state(
                     'zh': zh,
                 })
 
+    extra_unresolved = list(plan.get('isolated_extra_unresolved', []))
     unresolved_sids = [sid for sid in plan['selected_sids'] if sid not in plan['resolved_layers']]
+    item_meta = plan.get('item_meta', {})
     if csv_out is not None:
         rows = [
             {
@@ -1679,6 +1686,10 @@ def audit_current_state(
         for sid in unresolved_sids:
             if ('ai', sid) not in plan['rejected_by_key']:
                 rows.append({'kind': 'untranslated', 'key': sid, 'issues': 'untranslated', 'source': strings[sid]['s'], 'zh': ''})
+        for wid in extra_unresolved:
+            if ('ai', wid) not in plan['rejected_by_key'] and wid in item_meta:
+                base_sid = item_meta[wid][0]
+                rows.append({'kind': 'untranslated', 'key': wid, 'issues': 'untranslated', 'source': strings[base_sid]['s'], 'zh': ''})
         rows.extend(qa_warnings)
         buf = io.StringIO(newline='')
         w = csv.DictWriter(buf, ['kind', 'key', 'issues', 'source', 'zh'])
@@ -1693,7 +1704,7 @@ def audit_current_state(
         'hard_counts': dict(plan['rejected_counts']),
         'qa_warnings': qa_warnings,
         'warning_counts': dict(warn_counts),
-        'unresolved_count': len(unresolved_sids),
+        'unresolved_count': len(unresolved_sids) + len(extra_unresolved),
     }
 
 
@@ -1760,7 +1771,7 @@ def execute_translation_plan(
             st_reg, st_pak, st_ctx = station_scopes.get(ep_id, ('global', '', 'GLOBAL'))
             masked, saved = mask_protected(ep)
             row = {'id': pos, 'ctx': st_ctx, 'src': masked}
-            terms = match_terms_for(ep, st_reg, st_pak)
+            terms = match_terms_for(masked, st_reg, st_pak)
             if terms:
                 row['terms'] = terms
             rej = rejected_by_key.get(('station', ep_id))
@@ -1905,7 +1916,7 @@ def execute_translation_plan(
             row = {'id': pos, 'ctx': ctx_use, 'src': masked}
             if use_german_ref and rec.get('de'):
                 row['ref'] = rec['de']
-            terms = match_terms_for(rec['s'], region, pak_name)
+            terms = match_terms_for(masked, region, pak_name)
             if terms:
                 row['terms'] = terms
             rej = rejected_by_key.get(('ai', wid)) or rejected_by_key.get(('ai', sid))
@@ -2048,7 +2059,7 @@ def run_audit_and_repair(
         f'硬伤驳回 {len(before["hard_defects"]):,} 条 {before["hard_counts"]} | 待补总数 {before["unresolved_count"]:,} 条'
     )
 
-    if bp['station_queue'] or bp['tpl_queue'] or bp['individual_queue'] or bp['decomposed']:
+    if bp['station_queue'] or bp['tpl_queue'] or bp['individual_queue'] or bp['decomposed'] or bp.get('decomposed_tracks'):
         execute_translation_plan(
             strings, dlc_tables, mod_tables, official_mem, glossary,
             endpoint_url=endpoint_url,
@@ -2075,7 +2086,7 @@ def run_audit_and_repair(
 
 
 SYSTEM_CRITIC = (
-    '你是《模拟火车世界 7》铁路本地化审校员。对照语境 ctx、术语 terms、原文 src（可选 ref 冲突时以 src 为准）与当前译文 cur：\n'
+    '你是《模拟火车世界》系列铁路本地化审校员。对照语境 ctx、术语 terms、原文 src（可选 ref 冲突时以 src 为准）与当前译文 cur：\n'
     '重点核查：1) 漏译整句/定语/数字；2) 控制与反义陷阱（Unisolate=解除隔离、Deactivate=关闭停用、Up/Down、Left/Right、Left Bumper=左肩键、Low Cool=制冷低档、Shoes=受电靴、AC=交流电/空调按 ctx 区分）；'
     '3) 软告警提示 hint（如裸留外文词或冗余英文括号）；4) 生硬翻译腔。\n'
     '若 cur 已准确自然：ok=true，zh 原样返回 cur，note 留空。仅当确有错误或可明显改善时设 ok=false，zh 输出修正后简体中文（禁半角 "，原样保留 ⟦T数字⟧），note 简述原因。'
@@ -2448,9 +2459,9 @@ def run_ai_review(
         def _rev_row(wid, pos):
             sid, pak_name, region, ctx_label, _tm_k = item_meta[wid]
             rec = strings[sid]
-            src_masked, src_saved = mask_protected(rec['s'])
+            src_masked, src_saved = mask_protected(rec['s'], include_rail_codes=False)
             cur_raw = resolved_scoped.get((pak_name, sid), plan['resolved'][sid])
-            cur_masked, _ = mask_protected(cur_raw)
+            cur_masked, _ = mask_protected(cur_raw, include_rail_codes=False)
             ctx_use = f'{ctx_label} | Passenger EMU/DMU' if is_passenger_vehicle_card(rec['s']) else ctx_label
             row = {'id': pos, 'ctx': ctx_use, 'src': src_masked, 'cur': cur_masked}
             if use_german_ref and rec.get('de'):
@@ -2695,7 +2706,7 @@ def start_llama_server(
     base_url = f'http://127.0.0.1:{port}'
 
     host_ram_mib = _detect_host_ram_mib()
-    cache_ram_mib = 4096 if host_ram_mib >= 20000 else (2048 if host_ram_mib >= 12000 else 0)
+    cache_ram_mib = 16384 if host_ram_mib >= 40000 else (8192 if host_ram_mib >= 24000 else (4096 if host_ram_mib >= 16000 else 0))
     req_slots = max(1, min(4, int(PARALLEL_SLOTS if parallel_slots is None else parallel_slots)))
     model_cache = LOCAL_CACHE / 'hf-gguf'
 
@@ -2721,6 +2732,9 @@ def start_llama_server(
             ))
         if free_mib >= 21500:
             p_q4m = []
+            if req_slots >= 3:
+                l4_np3_12k = ['-np', '3', '-c', '12288', '-ctk', 'q8_0', '-ctv', 'q8_0', '-fa', 'on', '-b', '1024', '-ub', '512']
+                p_q4m.append(('L4-27B-Q4M-NP3-12K', ['--no-mmproj', '--cache-ram', str(cache_ram_mib)] + l4_np3_12k, 3))
             if req_slots >= 2:
                 p_q4m.append(('L4-27B-Q4M-NP2-12K', ['--no-mmproj', '--cache-ram', str(cache_ram_mib)] + l4_np2_12k, min(req_slots, 2)))
                 p_q4m.append(('L4-27B-Q4M-NP2-8K', ['--no-mmproj', '--cache-ram', str(cache_ram_mib)] + l4_np2_8k, 2))
@@ -2831,57 +2845,62 @@ print(
     f'范围内原文 {len(plan["selected_sids"]):,} 条:\n'
     f'  已命中合格缓存/复用/规则: {len(plan["resolved_layers"]):,} 条 {dict(plan["layer_counts"])}\n'
     f'  自动核对检出并待返修的缓存坏条目: {len(plan["rejected_cache"]):,} 条 {dict(plan["rejected_counts"])}\n'
-    f'  待译 1) 独立站名/地名: {len(plan["station_queue"]):,} 条 (驱动 {len(plan["decomposed"]):,} 条班次)\n'
+    f'  待译 1) 独立站名/地名: {len(plan["station_queue"]):,} 条 (驱动 {len(plan["decomposed"]):,} 条班次 / {len(plan.get("decomposed_tracks", {})):,} 条股道)\n'
     f'  待译 2) 数字模板代表: {len(plan["tpl_queue"]):,} 条\n'
-    f'  待译 3) 独立长短句: {len(plan["individual_queue"]):,} 条'
+    f'  待译 3) 独立长短句: {len(plan["individual_queue"]):,} 条 (含多领域隔离副项 {len(plan.get("isolated_extra_unresolved", [])):,} 条)'
 )
+
+_preview_item_meta = plan['item_meta']
+
+def _preview_base_sid(wid: str) -> str:
+    return _preview_item_meta[wid][0] if wid in _preview_item_meta else wid
 
 sample_ids = []
 for phrase in ('Neckartalbahn', 'Class 70', 'Medway Valley', 'South Yorkshire', 'Doncaster'):
-    hit = next((sid for sid in plan['individual_queue'] + list(plan['decomposed']) if phrase in STRINGS[sid]['s']), None)
+    hit = next((wid for wid in plan['individual_queue'] + list(plan['decomposed']) if phrase in STRINGS[_preview_base_sid(wid)]['s']), None)
     if hit and hit not in sample_ids:
         sample_ids.append(hit)
-for sid in plan['individual_queue'][:PREVIEW_ROWS]:
+for wid in plan['individual_queue'][:PREVIEW_ROWS]:
     if len(sample_ids) >= PREVIEW_ROWS:
         break
-    if sid not in sample_ids:
-        sample_ids.append(sid)
+    if wid not in sample_ids:
+        sample_ids.append(wid)
 
 preview_rows_out = []
 if sample_ids:
     _preview_match_terms_for = plan['match_terms_for']
-    _preview_item_meta = plan['item_meta']
     _preview_use_ref = bool(globals().get('USE_GERMAN_REF', False))
 
     @memoize_row_builder
-    def _preview_row(sid, pos):
-        rec = STRINGS[sid]
-        _sid, pak_n, reg_n, ctx_lbl, _tm_k = _preview_item_meta[sid]
+    def _preview_row(wid, pos):
+        base_sid, pak_n, reg_n, ctx_lbl, _tm_k = _preview_item_meta[wid]
+        rec = STRINGS[base_sid]
         masked, saved = mask_protected(rec['s'])
-        row = {'id': pos, 'ctx': ctx_lbl, 'src': masked}
+        ctx_use = f'{ctx_lbl} | Passenger EMU/DMU' if is_passenger_vehicle_card(rec['s']) else ctx_lbl
+        row = {'id': pos, 'ctx': ctx_use, 'src': masked}
         if _preview_use_ref and rec.get('de'):
             row['ref'] = rec['de']
-        terms = _preview_match_terms_for(rec['s'], reg_n, pak_n)
+        terms = _preview_match_terms_for(masked, reg_n, pak_n)
         if terms:
             row['terms'] = terms
-        rej = plan['rejected_by_key'].get(('ai', sid))
+        rej = plan['rejected_by_key'].get(('ai', wid)) or plan['rejected_by_key'].get(('ai', base_sid))
         if rej:
             row['prev_bad'] = rej['prev_bad']
             row['defect'] = rej['defect']
         return row, saved
 
-    def _preview_val(sid, zh, saved):
-        src = STRINGS[sid]['s']
+    def _preview_val(wid, zh, saved):
+        src = STRINGS[_preview_base_sid(wid)]['s']
         unmasked = unmask_protected(zh, saved)
         if not unmasked:
             return None
         unmasked = normalize_zh_punctuation(src, unmasked)
         return unmasked if is_acceptable_translation(src, unmasked, mode='general') else None
 
-    preview_repair = [sid for sid in sample_ids if ('ai', sid) in plan['rejected_by_key']]
-    preview_fresh = [sid for sid in sample_ids if ('ai', sid) not in plan['rejected_by_key']]
-    def _preview_fb(sid, bad_zh):
-        return describe_defects(STRINGS[sid]['s'], bad_zh) or '上次试译未通过质检，请针对 defect 完整重译'
+    preview_repair = [wid for wid in sample_ids if ('ai', wid) in plan['rejected_by_key'] or ('ai', _preview_base_sid(wid)) in plan['rejected_by_key']]
+    preview_fresh = [wid for wid in sample_ids if wid not in preview_repair]
+    def _preview_fb(wid, bad_zh):
+        return describe_defects(STRINGS[_preview_base_sid(wid)]['s'], bad_zh) or '上次试译未通过质检，请针对 defect 完整重译'
 
     ans = {}
     if preview_repair:
@@ -2891,12 +2910,22 @@ if sample_ids:
     now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
     append_jsonl_tm(
         AI_TM_PATH,
-        [{'k': _preview_item_meta[sid][4], 'sid': sid, 'ctx': _preview_item_meta[sid][1], 's': STRINGS[sid]['s'], 'zh': zh, 'run': RUN_TAG, 'sess': SESSION_ID, 'model': chosen, 'ts': now_iso}
-         for sid, zh in ans.items()],
+        [{
+            'k': _preview_item_meta[wid][4],
+            'sid': _preview_item_meta[wid][0],
+            'ctx': _preview_item_meta[wid][1],
+            's': STRINGS[_preview_item_meta[wid][0]]['s'],
+            'zh': zh,
+            'run': RUN_TAG,
+            'sess': SESSION_ID,
+            'model': chosen,
+            'ts': now_iso,
+        } for wid, zh in ans.items()],
         force_sync=True,
     )
-    for sid in sample_ids:
-        preview_rows_out.append({'原文': STRINGS[sid]['s'], '参考德文': STRINGS[sid].get('de', ''), '简体中文': ans.get(sid, '待重试')})
+    for wid in sample_ids:
+        base_sid = _preview_base_sid(wid)
+        preview_rows_out.append({'原文': STRINGS[base_sid]['s'], '参考德文': STRINGS[base_sid].get('de', ''), '简体中文': ans.get(wid, '待重试')})
     display(pd.DataFrame(preview_rows_out))
     if not ans:
         raise RuntimeError('试译未返回有效结构化输出，请检查第 3 节日志。')
@@ -2938,7 +2967,10 @@ if globals().get('AI_REVIEW_ENABLED', False):
         STRINGS, DLC_TABLES, MOD_TABLES, OFFICIAL_MEM, GLOSSARY,
         reuse_drive_tm=REUSE_DRIVE_TM, run_tag=RUN_TAG, session_id=SESSION_ID,
     )
-    remaining_count = sum(sid not in final_plan['resolved_layers'] for sid in final_plan['selected_sids'])
+    remaining_count = (
+        sum(sid not in final_plan['resolved_layers'] for sid in final_plan['selected_sids'])
+        + len(final_plan.get('isolated_extra_unresolved', []))
+    )
 else:
     final_plan = audit_repair_res['after']['plan']
     remaining_count = audit_repair_res['after']['unresolved_count']
@@ -3086,17 +3118,23 @@ def pack_outputs(
             return literal
         src = strings[sid]['s']
         layer = resolved_layers.get(sid, '')
+        paks_list = strings[sid].get('paks') or ()
+        allow_unscoped = not (
+            needs_context_isolated_tm(src)
+            and (len(paks_list) > 1 or (is_polysemous_ctx_term(src) and len(src.split()) <= 2))
+        )
         scoped_hit = resolved_scoped.get((pak_name, sid))
-        if layer in ('manual_override', 'curated_override', 'resume_current_run', 'drive_tm', 'service_assembled', 'track_assembled', 'formation_composed', 'template_expanded', 'imported_pak_mem') and (scoped_hit is not None or sid in resolved):
-            zh = normalize_zh_punctuation(src, scoped_hit if scoped_hit is not None else resolved[sid])
+        cand_zh = scoped_hit if scoped_hit is not None else (resolved.get(sid) if allow_unscoped else None)
+        if layer in ('manual_override', 'curated_override', 'resume_current_run', 'drive_tm', 'service_assembled', 'track_assembled', 'formation_composed', 'template_expanded', 'imported_pak_mem') and cand_zh is not None:
+            zh = normalize_zh_punctuation(src, cand_zh)
             record_qa(pak_name, slot, key, src, zh)
             return zh
         if use_imported_paks and not pak_is_forced(pak_name) and (slot, key) in imported_slot_key:
             zh = normalize_zh_punctuation(src, imported_slot_key[(slot, key)])
             record_qa(pak_name, slot, key, src, zh)
             return zh
-        if scoped_hit is not None or sid in resolved:
-            zh = normalize_zh_punctuation(src, scoped_hit if scoped_hit is not None else resolved[sid])
+        if cand_zh is not None:
+            zh = normalize_zh_punctuation(src, cand_zh)
             record_qa(pak_name, slot, key, src, zh)
             return zh
         missing_total += 1
@@ -3141,14 +3179,18 @@ def pack_outputs(
         auto_heal = bool(globals().get('AUTO_HEAL_DRIVE_TM', True))
         ok_ai = (lambda s, t: is_acceptable_translation(s, t, mode='general')) if auto_heal else is_valid_translation
         new_zh = old_zh
+        mod_tm_k = tm_key_for_item(sid, source, mod_name) if (sid and source) else sid
+        allow_mod_global = not (source and is_polysemous_ctx_term(source) and len(source.split()) <= 2)
+        ai_act_hit = active_ai.get(mod_tm_k) or (active_ai.get(sid) if (sid and allow_mod_global) else None)
+        ai_hist_hit = hist_ai.get(mod_tm_k) or (hist_ai.get(sid) if (sid and allow_mod_global) else None)
         if source and source in manual_map and is_valid_translation(source, manual_map[source]):
             new_zh = manual_map[source]
         elif source and source in BUILTIN_TERM_OVERRIDES and is_valid_translation(source, BUILTIN_TERM_OVERRIDES[source]):
             new_zh = BUILTIN_TERM_OVERRIDES[source]
-        elif sid and sid in active_ai and (not source or ok_ai(source, active_ai[sid])):
-            new_zh = active_ai[sid]
-        elif reuse_drive_tm and not forced and sid and sid in hist_ai and (not source or ok_ai(source, hist_ai[sid])):
-            new_zh = hist_ai[sid]
+        elif ai_act_hit is not None and (not source or ok_ai(source, ai_act_hit)):
+            new_zh = ai_act_hit
+        elif reuse_drive_tm and not forced and ai_hist_hit is not None and (not source or ok_ai(source, ai_hist_hit)):
+            new_zh = ai_hist_hit
         elif use_imported_paks and not forced and (
             (slot, key) in imported_raw_slot_key
             or (host_slot_ref and (host_slot_ref, key) in imported_raw_slot_key)
@@ -3172,6 +3214,13 @@ def pack_outputs(
                     assembled = assemble_service(source, svc_parts, o_zh, d_zh)
                     if assembled:
                         return [key, h, sid, source, normalize_zh_punctuation(source, assembled)]
+            trk_parts = decompose_location_track(source)
+            if trk_parts is not None:
+                p_map = {pl: resolve_station_ep(pl, forced) for pl in trk_parts.get('places', ())}
+                if all(p_map.values()):
+                    assembled_trk = assemble_location_track(source, trk_parts, p_map)
+                    if assembled_trk:
+                        return [key, h, sid, source, normalize_zh_punctuation(source, assembled_trk)]
             matched_terms = match_terms(source)
             tpl_plan = make_template(source, '', matched_terms)
             if tpl_plan is not None:
