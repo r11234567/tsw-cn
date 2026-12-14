@@ -1786,7 +1786,7 @@ def run_audit_and_repair(
     active_slots: int = 1,
     bundle_mode: str | None = None,
     scope: str = SCOPE,
-    reuse_drive_tm: bool = True,
+    reuse_drive_tm: bool | None = None,
     reuse_official_tm: bool = REUSE_OFFICIAL_TM,
     use_glossary_exact: bool = USE_GLOSSARY_EXACT,
     use_imported_paks: bool = USE_IMPORTED_PAKS,
@@ -1801,13 +1801,14 @@ def run_audit_and_repair(
 ) -> dict:
     """Two-phase workflow: 1) Audit TM & report defects -> 2) Repair only defective/missing -> 3) Purge bad cache & re-audit."""
     effective_mode = bundle_mode or globals().get('BUNDLE_MODE', 'full')
+    effective_reuse = bool(globals().get('REUSE_DRIVE_TM', True)) if reuse_drive_tm is None else reuse_drive_tm
     effective_prune = bool(prune_stale)
     if effective_prune and not can_prune_stale(effective_mode, scope):
         print(f'[安全拦截] 当前处于 mode={effective_mode!r}, scope={scope!r}，已自动跳过清理历史失效条目（仅在 full + all 模式下允许清理）')
         effective_prune = False
     common_kw = dict(
         scope=scope,
-        reuse_drive_tm=reuse_drive_tm,
+        reuse_drive_tm=effective_reuse,
         reuse_official_tm=reuse_official_tm,
         use_glossary_exact=use_glossary_exact,
         use_imported_paks=use_imported_paks,
@@ -2151,7 +2152,7 @@ def run_ai_review(
     reasoning_effort: str | None = None,
     skip_done: bool | None = None,
     scope: str = SCOPE,
-    reuse_drive_tm: bool = True,
+    reuse_drive_tm: bool | None = None,
     reuse_official_tm: bool = REUSE_OFFICIAL_TM,
     use_glossary_exact: bool = USE_GLOSSARY_EXACT,
     use_imported_paks: bool = USE_IMPORTED_PAKS,
@@ -2173,11 +2174,12 @@ def run_ai_review(
     ).strip().lower()
     r_thinking_on = r_effort not in ('off', '', 'none', 'false')
     r_skip = bool(globals().get('AI_REVIEW_SKIP_DONE', True) if skip_done is None else skip_done)
+    effective_reuse = bool(globals().get('REUSE_DRIVE_TM', True)) if reuse_drive_tm is None else reuse_drive_tm
 
     plan = compute_work_plan(
         strings, dlc_tables, mod_tables, official_mem, glossary,
         scope=scope,
-        reuse_drive_tm=reuse_drive_tm,
+        reuse_drive_tm=effective_reuse,
         auto_heal_drive_tm=True,
         reuse_official_tm=reuse_official_tm,
         use_glossary_exact=use_glossary_exact,
@@ -2524,7 +2526,10 @@ for attempt, (prof_name, extra_args, slots) in enumerate(profiles, 1):
 from IPython.display import display
 import pandas as pd
 
-plan = compute_work_plan(STRINGS, DLC_TABLES, MOD_TABLES, OFFICIAL_MEM, GLOSSARY)
+plan = compute_work_plan(
+    STRINGS, DLC_TABLES, MOD_TABLES, OFFICIAL_MEM, GLOSSARY,
+    reuse_drive_tm=REUSE_DRIVE_TM, run_tag=RUN_TAG, session_id=SESSION_ID,
+)
 print(
     f'范围内原文 {len(plan["selected_sids"]):,} 条:\n'
     f'  已命中合格缓存/复用/规则: {len(plan["resolved_layers"]):,} 条 {dict(plan["layer_counts"])}\n'
@@ -2607,6 +2612,9 @@ audit_repair_res = run_audit_and_repair(
     req_headers=headers,
     active_slots=active_slots,
     bundle_mode=BUNDLE_MODE,
+    reuse_drive_tm=REUSE_DRIVE_TM,
+    run_tag=RUN_TAG,
+    session_id=SESSION_ID,
     prune_stale=bool(globals().get('PRUNE_LIBRARY_TO_CURRENT', False)),
     tqdm_cls=tqdm,
 )
@@ -2618,9 +2626,15 @@ if globals().get('AI_REVIEW_ENABLED', False):
         model_name=chosen,
         req_headers=headers,
         active_slots=active_slots,
+        reuse_drive_tm=REUSE_DRIVE_TM,
+        run_tag=RUN_TAG,
+        session_id=SESSION_ID,
         tqdm_cls=tqdm,
     )
-    final_plan = compute_work_plan(STRINGS, DLC_TABLES, MOD_TABLES, OFFICIAL_MEM, GLOSSARY)
+    final_plan = compute_work_plan(
+        STRINGS, DLC_TABLES, MOD_TABLES, OFFICIAL_MEM, GLOSSARY,
+        reuse_drive_tm=REUSE_DRIVE_TM, run_tag=RUN_TAG, session_id=SESSION_ID,
+    )
     remaining_count = sum(sid not in final_plan['resolved_layers'] for sid in final_plan['selected_sids'])
 else:
     final_plan = audit_repair_res['after']['plan']
@@ -3014,7 +3028,10 @@ def pack_outputs(
 
 
 # %% pack_run
-outputs = pack_outputs(STRINGS, DLC_TABLES, MOD_TABLES, OFFICIAL_MEM, GLOSSARY)
+outputs = pack_outputs(
+    STRINGS, DLC_TABLES, MOD_TABLES, OFFICIAL_MEM, GLOSSARY,
+    reuse_drive_tm=REUSE_DRIVE_TM, run_tag=RUN_TAG, session_id=SESSION_ID,
+)
 if IN_COLAB:
     for p in outputs:
         files.download(str(p))

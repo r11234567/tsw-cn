@@ -2341,6 +2341,23 @@ class StudioTests(unittest.TestCase):
                 self.assertEqual(review_reqs[0]['max_tokens'], 2800)
                 self.assertIn('response_format', review_reqs[0])
                 self.assertNotIn('response_format', review_reqs[1])
+
+                # run_audit_and_repair honors REUSE_DRIVE_TM=False from globals when reuse_drive_tm is omitted
+                ws_fresh = root / 'fresh_ws'
+                ns2 = load_colab_engine(ws_fresh)
+                ns2['REUSE_DRIVE_TM'] = False
+                s_win = 'Open Cab Window'
+                sid_w = text_ops.text_sha16(s_win)
+                ns2['append_jsonl_tm'](ns2['AI_TM_PATH'], [{'k': sid_w, 's': s_win, 'zh': '旧译打开司机室车窗', 'run': 'old-run'}], force_sync=True)
+                strings_w = {sid_w: {'s': s_win, 'de': '', 'scopes': ['dlc'], 'paks': ['DLC1']}}
+                dlc_w = {'DLC1.locres': {'pak': 'DLC1', 'entries': [['NS/W0', locres.native_hash(s_win), None, sid_w]]}}
+                ar = ns2['run_audit_and_repair'](
+                    strings_w, dlc_w, mod_tables, {}, {},
+                    endpoint_url=url, model_name='qwen4', req_headers={},
+                    active_slots=1, scope='dlc', run_tag='fresh-new',
+                )
+                self.assertEqual(ar['before']['plan']['layer_counts'].get('drive_tm', 0), 0)
+                self.assertEqual(ar['after']['plan']['resolved'][sid_w], '测试译文_0')
             finally:
                 srv.shutdown()
                 srv.server_close()
