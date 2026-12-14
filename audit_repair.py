@@ -322,6 +322,7 @@ def _load_colab_namespace(
         'STATION_BATCH_ROWS': 20,
         'MAX_BATCH_CHARS': 1200,
         'USE_TEMPLATE_COMPRESSION': False,
+        'USE_GERMAN_REF': False,
         'AI_REVIEW_ENABLED': ai_review,
         'AI_REVIEW_SCOPE': ai_review_scope,
         'AI_REVIEW_MIN_CHARS': ai_review_min_chars,

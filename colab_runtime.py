@@ -24,6 +24,7 @@ ALLOW_PARTIAL_PACK = True  # True: 允许在未 100% 翻完时先打包已翻译
 MODEL = 'qwen4'  # 'qwen4' (自动按显存选 Q4_K_M / UD-IQ4_XS) | 'qwen4-l4' (强制 UD-IQ4_XS)
 PARALLEL_SLOTS = 2  # 并发槽位数 (1~4)；L4 推荐 2 路并发 (-np 2 -c 12288, 单槽 6144 tokens, 更稳且防长句截断)；A100 可设 3~4
 USE_TEMPLATE_COMPRESSION = False  # False(默认): 不拆数字模板，完整上下文直译质量更高；仍保留精确去重与站名统一
+USE_GERMAN_REF = False  # False(推荐): 纯据英文原文翻译，避免德文意译/从句语序带偏（如 Saturday Night Crawl）并省约 35% 输入 token；需德文参考改 True
 RESPONSE_FORMAT_MODE = 'llama.cpp'  # 'llama.cpp' | 'openai'
 BATCH_ROWS = 10
 STATION_BATCH_ROWS = 20
@@ -160,7 +161,8 @@ REPAK_LINUX_SHA256 = '933bdb8e26f34e8fd70ea50201efca39df041de58aa83b1cd6eb83da12
 
 SYSTEM_GENERAL = (
     '将《模拟火车世界 7》文本 src 译为地道、流畅、完整的简体中文；不得省略定语、步骤或数值。'
-    '输入中 terms 为强制术语；可选 ref 为官方德文参考，若与 src 语义冲突须严格以英文 src 为准。'
+    '输入中 terms 为强制术语；可选 ref 为德文参考，若与 src 语义冲突须严格以英文 src 为准。'
+    '彻底去除英文翻译腔：按自然中文重组语序，避免“在我们能……之前”“被正确设置好”“在某地受阻”等生硬直译从句或被动式（如“Before we can move anywhere, the cab needs to be set up”译“发车前须先完成司机室准备”，标题“Blocked at Camden”译“卡姆登受阻”，动词短语须保留原意如“Saturday Night Crawl”译“周六夜缓行”）；机车驾驶室统一译“司机室”。'
     '译文须为自然纯中文，严禁在站名、地名或运营商后自行追加英文括号注释（原文无括号时直接输出纯中文，如“伦敦地铁”“东南铁路”“温布利”，禁止“伦敦地铁（London Underground）”“温布利（Wembley）”）；'
     'between A and B 译为“在 A 与 B 之间运行”（严禁译作“往返于/往返……之间”，也不用“从 A 开往 B”以免双向复用描述翻反）；停站后缀 `(N Stop/Stops)` 统一译作“（经停 N 站）”。'
     'Freightliner 运营商译“福莱特莱纳”（终端站名如 London Gateway Frghtliner 译“伦敦门户港货运集装箱站”），GBRf/EWS/DRS 保留简称，勿译“货运班列”或“英国铁路货运公司”；special service 译“专列”，ECS service 译“空车回送列车/回送空车”，空车译“空车/空载列车”（如“驾驶这列伦敦地铁空车”）；私营运营商后禁止叠写“英铁”。'
@@ -745,7 +747,7 @@ def resolve_glossary_and_terms(
         if en_s in ('Switch', 'Switches') and zh_s == '道岔':
             continue
         off_zh = official_mem.get(text_sha16(en_s)) if (reuse_official_tm and official_mem) else None
-        if off_zh and en_s not in override_keys:
+        if off_zh and en_s not in override_keys and off_zh != zh_s + '站':
             merged[en_s] = off_zh
         else:
             merged[en_s] = zh_s
@@ -1039,11 +1041,12 @@ def compute_work_plan(
     tpl_queue: list[str] = []
 
     if use_template_compression:
+        use_german_ref_tpl = bool(globals().get('USE_GERMAN_REF', False))
         tpl_groups_all: dict[str, list[str]] = defaultdict(list)
         for sid in remaining_after_svc:
             rec = strings[sid]
             matched_terms = match_terms(rec['s'])
-            plan = make_template(rec['s'], rec.get('de', ''), matched_terms)
+            plan = make_template(rec['s'], rec.get('de', '') if use_german_ref_tpl else '', matched_terms)
             if plan is not None:
                 tpl_plans[sid] = plan
                 tpl_groups_all[plan['key']].append(sid)
@@ -1588,12 +1591,14 @@ def execute_translation_plan(
             stage3_queue.append(sid)
 
     if stage3_queue:
+        use_german_ref = bool(globals().get('USE_GERMAN_REF', False))
+
         @memoize_row_builder
         def _ind_row(sid, pos):
             rec = strings[sid]
             masked, saved = mask_protected(rec['s'])
             row = {'id': pos, 'src': masked}
-            if rec.get('de'):
+            if use_german_ref and rec.get('de'):
                 row['ref'] = rec['de']
             terms = match_terms(rec['s'])
             if terms:
@@ -1739,9 +1744,9 @@ def run_audit_and_repair(
 
 SYSTEM_CRITIC = (
     '你是《模拟火车世界 7》资深铁路本地化审校员。逐条对照原文 src（可选 ref 为官方德文参考，冲突时以 src 为准）与当前译文 cur：\n'
-    '检查：1) 漏译整句、定语或数字；2) 语境误译（HEADLIGHTS=前照灯非标志灯、车载 Switches 页=开关非道岔、MU=重联、Cross City=伯明翰跨城线、Southeastern=东南铁路非东南高铁线、between A and B 应译“在 A 与 B 之间运行”并禁用“往返于/往返……之间”、special service=专列、R.M.T.=皇家邮政货运站、ECS service=空车回送列车、左右翻反）；'
+    '检查：1) 漏译整句、定语或数字；2) 语境误译（HEADLIGHTS=前照灯非标志灯、车载 Switches 页=开关非道岔、MU=重联、Cab=司机室、Cross City=伯明翰跨城线、Southeastern=东南铁路非东南高铁线、between A and B 应译“在 A 与 B 之间运行”并禁用“往返于/往返……之间”、special service=专列、R.M.T.=皇家邮政货运站、ECS service=空车回送列车、左右翻反）；'
     '机车牌卡须用“运营商/品牌+涂装中文+型号+型[机车/动车组]”（Freightliner 译“福莱特莱纳”，London Gateway Frghtliner 译“伦敦门户港货运集装箱站”，GBRf/EWS/DRS 直接保留简称，私营运营商后不叠写“英铁”）或冷门代号原样保留 `Class ...`（禁 `375/3 型 SEB` 及“奥地利联邦铁路”）；\n'
-    '3) 译文须自然流畅，原文不含括号时删掉站名/地名/运营商后冗余的英文括号注释，裸留外文词、人名地名与 hint 冲突或生硬机翻（如“空载的伦敦地铁列车”改作“伦敦地铁空车”）。\n'
+    '3) 译文须流畅地道：删去“在我们能……之前”“在某地受阻”等直译翻译腔及冗余英文括号注释，裸留外文词、人名地名与 hint 冲突或生硬机翻（如“空载的伦敦地铁列车”改作“伦敦地铁空车”）。\n'
     '若 cur 已准确自然：ok=true，zh 原样返回 cur，note 留空。仅当确有错误或可明显改善时设 ok=false，zh 输出修正后简体中文（禁半角 "，原样保留 ⟦T数字⟧），note 简述原因。'
 )
 
@@ -2025,6 +2030,7 @@ def run_ai_review(
 
     if candidates:
         match_terms = plan['match_terms']
+        use_german_ref = bool(globals().get('USE_GERMAN_REF', False))
 
         @memoize_row_builder
         def _rev_row(sid, pos):
@@ -2033,7 +2039,7 @@ def run_ai_review(
             cur_raw = plan['resolved'][sid]
             cur_masked, _ = mask_protected(cur_raw)
             row = {'id': pos, 'src': src_masked, 'cur': cur_masked}
-            if rec.get('de'):
+            if use_german_ref and rec.get('de'):
                 row['ref'] = rec['de']
             terms = match_terms(rec['s'])
             if terms:
@@ -2336,13 +2342,14 @@ for sid in plan['individual_queue'][:PREVIEW_ROWS]:
 preview_rows_out = []
 if sample_ids:
     _preview_match_terms = plan['match_terms']
+    _preview_use_ref = bool(globals().get('USE_GERMAN_REF', False))
 
     @memoize_row_builder
     def _preview_row(sid, pos):
         rec = STRINGS[sid]
         masked, saved = mask_protected(rec['s'])
         row = {'id': pos, 'src': masked}
-        if rec.get('de'):
+        if _preview_use_ref and rec.get('de'):
             row['ref'] = rec['de']
         terms = _preview_match_terms(rec['s'])
         if terms:

@@ -371,6 +371,7 @@ _HAN_HALF_PUNCT_RE = re.compile(r'(?<=[\u3400-\u9fff])([,;!\?])(?:[^\S\r\n]+|(?=
 _HALF_TO_FULL_PUNCT = {',': '，', ';': '；', '!': '！', '?': '？'}
 _SRC_STOP_SUFFIX_RE = re.compile(r'\(\s*\d+\s+stops?\s*\)', re.I)
 _ZH_STOP_SUFFIX_RE = re.compile(r'[（(]\s*(?:(\d+)\s*站(?:停靠|停车|停)|(?:经停|停靠|停)\s*(\d+)\s*站)\s*[）)]')
+_ZH_MONTH_DAY_SPACE_RE = re.compile(r'(?<=\d)[^\S\r\n]+(?=[月日])')
 
 
 def normalize_zh_punctuation(source: str, target: str) -> str:
@@ -388,6 +389,7 @@ def normalize_zh_punctuation(source: str, target: str) -> str:
     s = _PUNCT_SPACE_BEFORE_RE.sub(r'\1', s)
     s = _PUNCT_SPACE_AFTER_OPEN_RE.sub(r'\1', s)
     s = _PUNCT_SPACE_AFTER_CLOSE_RE.sub(r'\1', s)
+    s = _ZH_MONTH_DAY_SPACE_RE.sub('', s)
     if isinstance(source, str) and _SRC_STOP_SUFFIX_RE.search(source):
         s = _ZH_STOP_SUFFIX_RE.sub(lambda m: f'（经停 {m.group(1) or m.group(2)} 站）', s)
     restored = unmask_protected(s, saved)
@@ -521,6 +523,7 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'\bspecial\s+service\b', re.I), re.compile(r'特殊(?:列车|班次|服务)'), 'special service（德文 Sonderzug）应译为“专列”，勿直译为“特殊列车/特殊服务”'),
     (re.compile(r'\bR\.M\.T\.', re.I), re.compile(r'\bR\.M\.T\.'), 'R.M.T. 为皇家邮政货运站（Royal Mail Terminal），请译作“皇家邮政货运站”，勿保留 R.M.T. 或硬加“站”'),
     (re.compile(r'\bECS\s+service\b', re.I), re.compile(r'空车转线|空客车底(?:服务|转线)'), 'ECS service（Leerzug）应译为“空车回送列车”或“回送空车”，勿译作“空车转线列车/空客车底服务”'),
+    (re.compile(r'\bMedway\s+Valley\b', re.I), re.compile(r'梅德韦谷'), 'Medway Valley 请统一译作“梅德韦河谷”（如“梅德韦河谷线”），勿漏掉“河”字'),
 ]
 
 _REASON_HINTS = {

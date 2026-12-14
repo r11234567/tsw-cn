@@ -82,6 +82,7 @@ def load_colab_engine(work_root: Path):
         'REUSE_DRIVE_TM': False,
         'AUTO_HEAL_DRIVE_TM': True,
         'USE_TEMPLATE_COMPRESSION': False,
+        'USE_GERMAN_REF': False,
         'REUSE_OFFICIAL_TM': True,
         'BATCH_ROWS': 10,
         'STATION_BATCH_ROWS': 20,
@@ -1858,6 +1859,78 @@ class StudioTests(unittest.TestCase):
             self.assertEqual(hist2.get(k1), '崩溃测试一')
             self.assertEqual(hist2.get(k2), '中断恢复二')
             self.assertFalse(flushing.is_file())
+
+    def test_ref_off_city_terms_month_spacing_and_medway_valley(self):
+        # 1. Month/day spacing normalization & Medway Valley consistency gate
+        self.assertEqual(
+            text_ops.normalize_zh_punctuation('Doncaster Static - Apr/Dec (FKA)', '唐卡斯特静态编组 - 4 月/12 月 （FKA）'),
+            '唐卡斯特静态编组 - 4月/12月（FKA）',
+        )
+        self.assertEqual(
+            text_ops.normalize_zh_punctuation('Completed on 15 Jan 2024', '2024 年 1 月 15 日完成'),
+            '2024 年 1月 15日完成',
+        )
+        self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons('Medway Valley Line', '梅德韦谷线'))
+        self.assertEqual(text_ops.hard_rejection_reasons('Medway Valley Line', '梅德韦河谷线'), [])
+
+        # 2. Config default USE_GERMAN_REF=False & official_mem 'XX站' does not pollute city prompt_terms
+        src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
+        cfg_ns = {}
+        exec(src.split('# %% config\n', 1)[1].split('# %% load', 1)[0], cfg_ns)
+        self.assertFalse(cfg_ns['USE_GERMAN_REF'])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ns = load_colab_engine(root)
+            self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['Cab'], '司机室')
+            self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['Medway Valley Line'], '梅德韦河谷线')
+
+            exact_map, compiled = ns['resolve_glossary_and_terms'](
+                {'Doncaster': '唐卡斯特'},
+                {},
+                official_mem={text_ops.text_sha16('Doncaster'): '唐卡斯特站'},
+                reuse_official_tm=True,
+            )
+            terms_dict = {t[1]: t[2] for t in compiled}
+            self.assertEqual(terms_dict['Doncaster'], '唐卡斯特')
+            self.assertEqual(exact_map['Doncaster'], '唐卡斯特')
+
+            # 3. Execute translation plan with USE_GERMAN_REF=False -> 'ref' MUST NOT be sent
+            seen_items = []
+
+            class NoRefHandler(BaseHTTPRequestHandler):
+                def do_POST(self):
+                    body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))))
+                    items = json.loads(body['messages'][1]['content'])
+                    seen_items.extend(items)
+                    rows = [{'id': it['id'], 'zh': '周六夜缓行'} for it in items]
+                    payload = json.dumps({'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps({'rows': rows})}}]})
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.end_headers()
+                    self.wfile.write(payload.encode('utf-8'))
+
+                def log_message(self, *args):
+                    pass
+
+            srv = ThreadingHTTPServer(('127.0.0.1', 0), NoRefHandler)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                s_crawl = 'Saturday Night Crawl'
+                sid = text_ops.text_sha16(s_crawl)
+                strings = {sid: {'s': s_crawl, 'de': 'Samstagnacht-Fahrt', 'scopes': ['dlc'], 'paks': ['DLC1']}}
+                dlc_tables = {'DLC1.locres': {'pak': 'DLC1', 'entries': [['NS/K1', locres.native_hash(s_crawl), None, sid]]}}
+                ns['execute_translation_plan'](
+                    strings, dlc_tables, {'core_path': 'CSXHeavyHaul.locres', 'stock_core': [], 'mods': {}}, {}, {},
+                    endpoint_url=f'http://127.0.0.1:{srv.server_port}', model_name='qwen4', req_headers={},
+                    scope='dlc', reuse_drive_tm=False,
+                )
+                self.assertEqual(len(seen_items), 1)
+                self.assertNotIn('ref', seen_items[0])
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == '__main__':
