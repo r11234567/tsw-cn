@@ -56,6 +56,12 @@ python .\extract_pack.py --changed-mods
 python .\glossary_workbench.py export --input .\output\TSW7-Clean-Input.zip --out-dir .\output\glossary_prompts --dlc LiberecStaraPaka
 python .\glossary_workbench.py import --dlc LiberecStaraPaka --json .\checked_liberec.json
 
+# 纯人工本地攒语料闭环：按 DLC / Mod 导出 EN/ZH TXT -> 手工填完 ZH -> 免 GPU 直接打包 .pak
+python .\export_pending.py export --input .\output\TSW7-Clean-Input.zip --out-dir .\output\pending_export
+python .\pack_from_txt.py --input .\output\TSW7-Clean-Input.zip --txt-dir .\output\pending_export --out-dir .\output\local_paks
+# 可选：只打包已填写过 ZH 的包 / 汇总 manual_overrides.csv / 复用已有 .pak 作为底座
+python .\pack_from_txt.py --only-touched --import-pak .\zhcn\TSW7-ZH-DLC.pak
+
 # 额外选项：不借助参考库定位官翻问题键 / 强制补全所有官方表零碎英文缩写
 python .\extract_pack.py --no-fix-ref
 python .\extract_pack.py --dlc-scope all-gaps
@@ -111,6 +117,7 @@ python audit_repair.py --repair --work-root /content/drive/MyDrive/TSW7-LocStudi
 ## 目录说明
 
 - `extract_pack.py`：Windows 端全自动 PAK 扫描、增量缓存、三层词典打包与内容寻址 ZIP 提取器。
+- `export_pending.py` & `pack_from_txt.py`：按 DLC / Mod 一包一 `.txt` 导出待译 `EN:/ZH:` 语料、回导 `manual_overrides.csv` 及本机免 GPU 直接打包 `.pak`。
 - `glossary_workbench.py`：零付费网页旗舰辅助脚本，按 DLC 导出未知地名/车型/缩写核查清单并导回 `dictionaries/L3_dlc/`。
 - `dictionaries/`：三层静态词典（`L1_global.json` 全局铁律、`L2_region/*.json` 国别隔离词表、`L3_dlc/*.json` 单 DLC 专有词表）。
 - `locres.py`：Unreal `.locres`（v0–v3 读、v1 写）、`FCrc::StrCrc32` 哈希与 `.uexp` GUID `FText` 解析器。

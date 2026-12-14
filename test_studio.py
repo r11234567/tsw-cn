@@ -3110,3 +3110,102 @@ class StudioTests(unittest.TestCase):
             self.assertEqual(rows[s_dlc], '打开车门')
             self.assertEqual(rows[s_multi], '第1行\n第2行 \\ 校验')
             self.assertEqual(rows[s_mod], '自定义客车 [空载]')
+
+    def test_pack_from_txt_local_dlc_mod_scoped_and_only_touched(self):
+        import csv
+        from zipfile import ZipFile
+        import export_pending
+        import pack_from_txt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            in_zip = root / 'in.zip'
+            txt_dir = root / 'pending'
+            out_dir = root / 'local_paks'
+            out_touched = root / 'local_touched'
+
+            s_tanks = 'Tanks'
+            s_drive = 'Drive train'
+            s_off = 'Emergency Brake'
+            s_mod = 'Custom Coach [Empty]'
+            sid_tk = text_ops.text_sha16(s_tanks)
+            sid_dr = text_ops.text_sha16(s_drive)
+            sid_of = text_ops.text_sha16(s_off)
+            sid_md = text_ops.text_sha16(s_mod)
+
+            strings = {
+                sid_tk: {'s': s_tanks, 'de': '', 'scopes': ['dlc'], 'paks': ['CL-Military', 'CL-Gas']},
+                sid_dr: {'s': s_drive, 'de': '', 'scopes': ['dlc'], 'paks': ['CL-Gas']},
+                sid_of: {'s': s_off, 'de': '', 'scopes': ['dlc'], 'paks': ['CL-Gas']},
+                sid_md: {'s': s_mod, 'de': '', 'scopes': ['mod'], 'paks': ['Mod_X']},
+            }
+            dlc_tables = {
+                'Mil.locres': {'pak': 'CL-Military', 'entries': [['M/T', locres.native_hash(s_tanks), None, sid_tk]]},
+                'Gas.locres': {
+                    'pak': 'CL-Gas',
+                    'entries': [
+                        ['G/T', locres.native_hash(s_tanks), None, sid_tk],
+                        ['G/D', locres.native_hash(s_drive), None, sid_dr],
+                        ['G/O', locres.native_hash(s_off), None, sid_of],
+                    ],
+                },
+            }
+            mod_tables = {
+                'core_path': 'TS2Prototype/Content/Localization/CSXHeavyHaul/zh/CSXHeavyHaul.locres',
+                'stock_core': [],
+                'mods': {
+                    'Mod_X': {'tables': [], 'core_additions': [['K/M', locres.native_hash(s_mod), sid_md]]},
+                },
+            }
+            with ZipFile(in_zip, 'w') as zf:
+                zf.writestr('meta.json', json.dumps({'bundle_mode': 'full'}))
+                zf.writestr('glossary.json', json.dumps({}))
+                zf.writestr('curated_overrides.json', json.dumps({}))
+                zf.writestr('official_memory.json', json.dumps({sid_of: '紧急制动'}))
+                zf.writestr('strings.json', json.dumps(strings))
+                zf.writestr('dlc_tables.json', json.dumps(dlc_tables))
+                zf.writestr('mod_tables.json', json.dumps(mod_tables))
+
+            export_pending.export_pending(in_zip, txt_dir)
+            mil_p = txt_dir / 'txt_by_dlc' / 'CL-Military.txt'
+            gas_p = txt_dir / 'txt_by_dlc' / 'CL-Gas.txt'
+            mod_p = txt_dir / 'txt_by_mod' / 'Mod_X.txt'
+
+            mil_p.write_text(mil_p.read_text(encoding='utf-8').replace('EN: Tanks\nZH: ', 'EN: Tanks\nZH: 坦克'), encoding='utf-8')
+            gas_txt = gas_p.read_text(encoding='utf-8').replace('EN: Tanks\nZH: ', 'EN: Tanks\nZH: 罐车').replace(
+                'EN: Drive train\nZH: ', 'EN: Drive train\nZH: 驾驶列车'
+            )
+            gas_p.write_text(gas_txt, encoding='utf-8')
+            mod_p.write_text(
+                mod_p.read_text(encoding='utf-8').replace('EN: Custom Coach [Empty]\nZH: ', 'EN: Custom Coach [Empty]\nZH: 自定义客车 [空载]'),
+                encoding='utf-8',
+            )
+
+            res = pack_from_txt.pack_from_txt(in_zip, txt_dir, out_dir, repak_bin=REPAK)
+            self.assertEqual([p.name for p in res['built_paks']], ['TSW7-ZH-DLC.pak', 'TSW7-ZH-Mods.pak'])
+            self.assertEqual(res['conflicts'], 1)  # Tanks differs cleanly between CL-Military & CL-Gas
+
+            # Saved non-conflicting corpus CSV has Drive train & Custom Coach, excludes conflicted Tanks
+            with res['manual_csv'].open('r', encoding='utf-8-sig', newline='') as f:
+                saved_manual = {r['source']: r['zh'] for r in csv.DictReader(f)}
+            self.assertEqual(saved_manual, {'Drive train': '驾驶列车', 'Custom Coach [Empty]': '自定义客车 [空载]'})
+
+            # Unpack DLC + Mods PAKs and check per-DLC Tanks isolation, manual override, official memory, and Mod output
+            unp_dlc = root / 'unp_dlc'
+            subprocess.run([str(REPAK), 'unpack', str(out_dir / 'TSW7-ZH-DLC.pak'), '-o', str(unp_dlc), '-q'], check=True)
+            self.assertEqual(locres.read(unp_dlc / 'Mil.locres')['M/T'][1], '坦克')
+            gas_loc = locres.read(unp_dlc / 'Gas.locres')
+            self.assertEqual(gas_loc['G/T'][1], '罐车')
+            self.assertEqual(gas_loc['G/D'][1], '驾驶列车')
+            self.assertEqual(gas_loc['G/O'][1], '紧急制动')
+
+            unp_mod = root / 'unp_mod'
+            subprocess.run([str(REPAK), 'unpack', str(out_dir / 'TSW7-ZH-Mods.pak'), '-o', str(unp_mod), '-q'], check=True)
+            mod_zh_loc = next(p for p in unp_mod.rglob('*.locres') if '/zh/' in p.as_posix().lower() or '/zh-hans/' in p.as_posix().lower())
+            self.assertEqual(locres.read(mod_zh_loc)['K/M'][1], '自定义客车 [空载]')
+
+            # --only-touched skips untouched DLCs (leave CL-Military blank)
+            mil_p.write_text('EN: Tanks\nZH: \n\n', encoding='utf-8')
+            res_t = pack_from_txt.pack_from_txt(in_zip, txt_dir, out_touched, only_touched=True, repak_bin=REPAK)
+            listed_dlc = subprocess.check_output([str(REPAK), 'list', str(out_touched / 'TSW7-ZH-DLC.pak')], text=True, encoding='utf-8').splitlines()
+            self.assertEqual(listed_dlc, ['Gas.locres'])
