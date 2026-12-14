@@ -76,9 +76,21 @@ def load_colab_engine(work_root: Path):
         'is_boilerplate_drive_service_desc': text_ops.is_boilerplate_drive_service_desc,
         'is_prefixed_non_service_title': text_ops.is_prefixed_non_service_title,
         'is_natural_prose_for_review': text_ops.is_natural_prose_for_review,
+        'RAIL_CODE_RE': text_ops.RAIL_CODE_RE,
+        'MASK_TOKEN_RE': text_ops.MASK_TOKEN_RE,
+        'decompose_location_track': text_ops.decompose_location_track,
+        'assemble_location_track': text_ops.assemble_location_track,
+        'try_compose_formation': text_ops.try_compose_formation,
+        'infer_pak_region_context': text_ops.infer_pak_region_context,
+        'needs_context_isolated_tm': text_ops.needs_context_isolated_tm,
+        'is_polysemous_ctx_term': text_ops.is_polysemous_ctx_term,
+        'clustering_stem_key': text_ops.clustering_stem_key,
+        'is_high_risk_review_item': text_ops.is_high_risk_review_item,
         'IN_COLAB': False,
         'ZIP_CURATED_OVERRIDES': json.loads((ROOT / 'curated_overrides.json').read_text(encoding='utf-8')),
+        'ZIP_DICTIONARIES': {},
         'CURATED_OVERRIDES_PATH': work_root / 'library' / 'curated_overrides.json',
+        'DICTIONARIES_DIR': work_root / 'library' / 'dictionaries',
         # Config defaults
         'SCOPE': 'all',
         'BUNDLE_MODE': 'full',
@@ -104,7 +116,8 @@ def load_colab_engine(work_root: Path):
         'ALLOW_PARTIAL_PACK': True,
         'MAX_BATCH_CHARS': 1200,
         'AI_REVIEW_ENABLED': True,
-        'AI_REVIEW_SCOPE': 'prose',
+        'AI_REVIEW_MODEL': 'gemma4-31b',
+        'AI_REVIEW_SCOPE': 'risky',
         'AI_REVIEW_MIN_CHARS': 55,
         'AI_REVIEW_MIN_WORDS': 8,
         'AI_REVIEW_BATCH_ROWS': 4,
@@ -865,7 +878,8 @@ class StudioTests(unittest.TestCase):
         self.assertIn('untranslated_foreign_place', text_ops.hard_rejection_reasons('Liberec - Stará Paka', '利贝雷茨 - Stará Paka'))
         self.assertIn('untranslated_foreign_place', text_ops.hard_rejection_reasons('Stará Paka 2 - Kostalov 2', 'Stará Paka 站 2 道 - Kostalov 站 2 道'))
         self.assertIn('untranslated_foreign_place', text_ops.hard_rejection_reasons('Drive through Malá Skála.', '驶过 Malá Skála 站。'))
-        self.assertIn('unsolicited_paren_gloss', text_ops.hard_rejection_reasons('Drive to Stará Paka.', '驾驶前往斯塔拉帕卡（Stará Paka）。'))
+        self.assertIn('unsolicited_paren_gloss', text_ops.audit_translation('Drive to Stará Paka.', '驾驶前往斯塔拉帕卡（Stará Paka）。'))
+        self.assertEqual(text_ops.hard_rejection_reasons('Drive to Stará Paka.', '驾驶前往斯塔拉帕卡（Stará Paka）。'), [])
         self.assertEqual(
             text_ops.hard_rejection_reasons(
                 'Drive this Southeastern passenger service between Strood and Paddock Wood.',
@@ -879,41 +893,48 @@ class StudioTests(unittest.TestCase):
         )
         self.assertIn('斯特鲁德', drift_res['sid1'][0])
 
-        # 9. General bare_foreign_word / unsolicited_paren_gloss / Freightliner-GBRf-Southeastern / awkward_vehicle_card / inconsistent_oebb
+        # 9. General bare_foreign_word / unsolicited_paren_gloss (soft QA warnings routed to Pass-2 Critic) / Freightliner-GBRf-Southeastern / awkward_vehicle_card / inconsistent_oebb
         self.assertIn(
             'bare_foreign_word',
-            text_ops.hard_rejection_reasons(
+            text_ops.audit_translation(
                 'Drive this Hull Trains Service from Doncaster to Selby.',
                 '驾驶这趟 Hull Trains 列车，从唐卡斯特站开往塞尔比。',
             ),
         )
         self.assertIn(
             'bare_foreign_word',
-            text_ops.hard_rejection_reasons(
+            text_ops.audit_translation(
                 'Almtalbahn: Wels - Grünau im Almtal',
                 '阿尔姆河谷铁路：韦尔斯—格林瑙 im 阿尔姆谷',
             ),
         )
         self.assertIn(
             'bare_foreign_word',
-            text_ops.hard_rejection_reasons(
+            text_ops.audit_translation(
                 '1D11 0708 Birmingham Int to Holyhead',
                 '1D11 0708 伯明翰Int — 霍利黑德',
             ),
         )
         self.assertIn(
             'unsolicited_paren_gloss',
-            text_ops.hard_rejection_reasons(
+            text_ops.audit_translation(
                 'Drive this empty London Underground train from Kilburn High Road.',
                 '驾驶这趟空载的伦敦地铁（London Underground）列车，从基尔本高路站（Kilburn High Road）出发。',
             ),
         )
         self.assertIn(
             'unsolicited_paren_gloss',
-            text_ops.hard_rejection_reasons(
+            text_ops.audit_translation(
                 '6M72 1855 Doncaster Up Decoy to Carlisle N.Y.',
                 '6M72 1855 唐卡斯特上行迪科伊调车场（Doncaster Up Decoy）— 卡莱尔新编组场',
             ),
+        )
+        self.assertEqual(
+            text_ops.hard_rejection_reasons(
+                'Drive this Hull Trains Service from Doncaster to Selby.',
+                '驾驶这趟 Hull Trains 列车，从唐卡斯特站开往塞尔比。',
+            ),
+            [],
         )
         self.assertIn(
             'domain_mistranslation',
@@ -936,11 +957,12 @@ class StudioTests(unittest.TestCase):
                 '乘坐东南高铁线 375/3 型动车组游览肯特郡。',
             ),
         )
-        defect_desc = text_ops.describe_defects(
-            'Drive this Southeastern ECS service around Maidstone West.',
-            '驾驶这趟 Southeastern 空客车底服务，在梅德斯通西站周边运行。',
-        )
-        self.assertIn('Southeastern', defect_desc)
+        s_ecs = 'Drive this Southeastern ECS service around Maidstone West.'
+        z_ecs = '驾驶这趟 Southeastern 空客车底服务，在梅德斯通西站周边运行。'
+        defect_desc = text_ops.describe_defects(s_ecs, z_ecs)
+        self.assertIn('空车回送列车', defect_desc)
+        soft_desc = text_ops.describe_defects(s_ecs, z_ecs, reasons=text_ops.audit_translation(s_ecs, z_ecs))
+        self.assertIn('Southeastern', soft_desc)
         # Clean Chinese prose, Freightliner/GBRf brand names, short (EMD) glosses, source parens, & pure vehicle codes pass
         self.assertEqual(
             text_ops.hard_rejection_reasons(
@@ -993,6 +1015,13 @@ class StudioTests(unittest.TestCase):
         )
         self.assertIn(
             'bare_foreign_word',
+            text_ops.audit_translation(
+                '4M43: London Gateway Frghtliner to Lawley Street F.L.T.',
+                '4M43: Freightliner 伦敦门户站至劳利街货运集装箱站',
+            ),
+        )
+        self.assertIn(
+            'domain_mistranslation',
             text_ops.hard_rejection_reasons(
                 '4M43: London Gateway Frghtliner to Lawley Street F.L.T.',
                 '4M43: Freightliner 伦敦门户站至劳利街货运集装箱站',
@@ -1795,12 +1824,14 @@ class StudioTests(unittest.TestCase):
         )
         self.assertIn(
             'bare_foreign_word',
-            text_ops.hard_rejection_reasons('1986 Cargo Line', '1986 货运 Line'),
+            text_ops.audit_translation('1986 Cargo Line', '1986 货运 Line'),
         )
+        self.assertEqual(text_ops.hard_rejection_reasons('1986 Cargo Line', '1986 货运 Line'), [])
         self.assertIn(
             'unsolicited_paren_gloss',
-            text_ops.hard_rejection_reasons('2024 Timetable', '2024 时刻表（Timetable）'),
+            text_ops.audit_translation('2024 Timetable', '2024 时刻表（Timetable）'),
         )
+        self.assertEqual(text_ops.hard_rejection_reasons('2024 Timetable', '2024 时刻表（Timetable）'), [])
         for genuine_veh in ('Class 375/3 SEB', 'ÖBB 5022', '375/3 SEB', '66010 Freightliner x20 HKA [Loaded]'):
             self.assertTrue(text_ops.is_verbatim_exempt_vehicle_code(genuine_veh), genuine_veh)
 
@@ -2330,6 +2361,7 @@ class StudioTests(unittest.TestCase):
                     strings, dlc_tables, mod_tables, {}, {},
                     endpoint_url=url, model_name='qwen4', req_headers={},
                     active_slots=1, scope='dlc', reuse_drive_tm=True,
+                    review_scope='prose',
                 )
                 self.assertEqual(rev['fixed'], 1)
                 self.assertEqual(rev['changes'][0]['new_zh'], '1P07 - 周六夜缓行')
@@ -2373,3 +2405,277 @@ class StudioTests(unittest.TestCase):
             self.assertEqual(cfg_ns['AI_REVIEW_REASONING_EFFORT'], 'low')
             self.assertEqual(cfg_ns['AI_REVIEW_REASONING_BUDGET'], 512)
             self.assertIn("'--reasoning', 'auto', '--reasoning-budget'", rt_src)
+
+    def test_v3_dense_pipeline_tiered_dicts_ctx_tm_tracks_formations_and_clustering(self):
+        import glossary_workbench
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from zipfile import ZipFile
+
+        # 1) Config defaults: Qwen3.8-27B + Gemma 4 31B, neither loads mmproj, risky review scope
+        rt_src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
+        cfg_ns = {}
+        exec(rt_src.split('# %% config\n', 1)[1].split('# %% load', 1)[0], cfg_ns)
+        self.assertEqual(cfg_ns['MODEL'], 'qwen3.8-27b')
+        self.assertEqual(cfg_ns['AI_REVIEW_MODEL'], 'gemma4-31b')
+        self.assertEqual(cfg_ns['AI_REVIEW_SCOPE'], 'risky')
+        self.assertEqual(cfg_ns['PARALLEL_SLOTS'], 2)
+        self.assertIn("'--no-mmproj'", rt_src)
+
+        # 2) Pit 1: bare_foreign_word & unsolicited_paren_gloss soft-flagged (NOT hard rejected)
+        s_dispatch = 'Befehl 2 ausführen und Sperrfahrt bis Signal 52.'
+        t_dispatch = '执行 Befehl 2 并作为 Sperrfahrt 越过 52 号信号机。'
+        self.assertEqual(text_ops.hard_rejection_reasons(s_dispatch, t_dispatch), [])
+        self.assertIn('bare_foreign_word', text_ops.audit_translation(s_dispatch, t_dispatch))
+        self.assertEqual(text_ops.hard_rejection_reasons('Enable ZugBeSy now.', '立即启用列车控制系统（ZugBeSy）。'), [])
+        self.assertIn('unsolicited_paren_gloss', text_ops.audit_translation('Enable ZugBeSy now.', '立即启用列车控制系统（ZugBeSy）。'))
+
+        # 3) Anti-trap deterministic hard gates + formation multiplier digit check
+        anti_trap_cases = [
+            ('Unisolate Brake', '隔离制动系统'),
+            ('Deactivate Cab', '激活司机室'),
+            ('Press Left Bumper to zoom', '按下左后杠缩放视角'),
+            ('Shoes Down', '鞋跟放下'),
+            ('Low Cool', '冷却液液位低'),
+            ('Mk2D BFK', 'Mk2D 牛肉货车'),
+            ('15x Roos [Wood]', '2 列 Roos 木材车'),
+        ]
+        for s_bad, z_bad in anti_trap_cases:
+            self.assertTrue(text_ops.hard_rejection_reasons(s_bad, z_bad), f'Expected hard rejection for {s_bad!r} -> {z_bad!r}')
+        self.assertEqual(text_ops.hard_rejection_reasons('Unisolate Brake', '解除制动隔离'), [])
+        self.assertEqual(text_ops.hard_rejection_reasons('Deactivate Cab', '停用司机室'), [])
+        self.assertEqual(text_ops.hard_rejection_reasons('Shoes Down', '集电靴降下'), [])
+        self.assertEqual(text_ops.hard_rejection_reasons('Low Cool', '制冷低档'), [])
+        self.assertEqual(text_ops.hard_rejection_reasons('2x CD 750 + 15x Roos [Wood]', '2× CD 750 + 15× Roos 敞车【原木】'), [])
+
+        # 4) Rail code masking (NA 7-letter train codes, signal IDs, wagon codes; preserves normal caps)
+        masked_na, tok_na = text_ops.mask_protected('Operate ZLPKLAC ahead of HWATBAR past Signal NL5473.')
+        self.assertEqual({v for _, v in tok_na}, {'ZLPKLAC', 'HWATBAR', 'NL5473'})
+        self.assertEqual(text_ops.unmask_protected(masked_na, tok_na), 'Operate ZLPKLAC ahead of HWATBAR past Signal NL5473.')
+        masked_sig, tok_sig = text_ops.mask_protected('Wait at H-BARKAI for 1x Roos [Wood].')
+        sig_vals = {v for _, v in tok_sig}
+        self.assertIn('H-BARKAI', sig_vals)
+        self.assertIn('Roos', sig_vals)
+        masked_caps, tok_caps = text_ops.mask_protected('THROTTLE AND BRAKE CONTROLS')
+        self.assertEqual(tok_caps, [])
+        self.assertEqual(masked_caps, 'THROTTLE AND BRAKE CONTROLS')
+
+        # 5) Structured takeover: track/platform/portal decomposition + deterministic formation assembly
+        s_cz_trk = 'Hodkovice nad Mohelkou kolej 2 - Liberec kolej 10'
+        dec_cz = text_ops.decompose_location_track(s_cz_trk)
+        self.assertIsNotNone(dec_cz)
+        self.assertEqual(dec_cz['places'], ['Hodkovice nad Mohelkou', 'Liberec'])
+        self.assertEqual(
+            text_ops.assemble_location_track(s_cz_trk, dec_cz, {'Hodkovice nad Mohelkou': '莫赫尔卡河畔霍德科维采', 'Liberec': '利贝雷茨'}),
+            '莫赫尔卡河畔霍德科维采 2 道 — 利贝雷茨 10 道',
+        )
+        s_plat = 'London Euston Platform 7'
+        dec_plat = text_ops.decompose_location_track(s_plat)
+        self.assertEqual(text_ops.assemble_location_track(s_plat, dec_plat, {'London Euston': '伦敦尤斯顿'}), '伦敦尤斯顿 7 号站台')
+        s_portal = 'Portal - From Chatterley'
+        dec_portal = text_ops.decompose_location_track(s_portal)
+        self.assertEqual(text_ops.assemble_location_track(s_portal, dec_portal, {'Chatterley': '查特利'}), '传送门 - 来自查特利')
+
+        static_dicts = glossary_workbench.load_static_dictionaries()
+        cz_lookup = {
+            **static_dicts.get('L1', {}),
+            **static_dicts.get('L2', {}).get('cz', {}),
+            **static_dicts.get('L3', {}).get('LiberecStaraPaka', {}),
+        }
+        form_zh = text_ops.try_compose_formation('2x CD 750 + 15x Roos [Wood]', cz_lookup)
+        self.assertIsNotNone(form_zh)
+        self.assertIn('2 辆', form_zh)
+        self.assertIn('15 辆', form_zh)
+        self.assertIn('[木材]', form_zh)
+
+        # 6) Pit 2 ctx inference + context-isolated TM + scoped L2/L3 dicts + Stage 1->3 feedback + stem clustering
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ns = load_colab_engine(root)
+            self.assertLessEqual(len(ns['SYSTEM_GENERAL']), 320)
+            ns['ZIP_DICTIONARIES'] = static_dicts
+
+            s_afreight = 'AFREIGHT'
+            s_tanks = 'Tanks'
+            s_open = 'Open Electric Compartment Doors'
+            s_close = 'Close Electric Compartment Doors'
+            s_service = '1H15: Strood to Paddock Wood'
+            s_prose_with_stn = 'Proceed toward Paddock Wood before clearing the signal.'
+            s_short_unisolate = 'Unisolate Valve'
+            sid_af = text_ops.text_sha16(s_afreight)
+            sid_tk = text_ops.text_sha16(s_tanks)
+            sid_op = text_ops.text_sha16(s_open)
+            sid_cl = text_ops.text_sha16(s_close)
+            sid_sv = text_ops.text_sha16(s_service)
+            sid_pr = text_ops.text_sha16(s_prose_with_stn)
+            sid_un = text_ops.text_sha16(s_short_unisolate)
+
+            strings = {
+                sid_af: {'s': s_afreight, 'de': '', 'scopes': ['dlc'], 'paks': ['Neckartalbahn']},
+                sid_tk: {'s': s_tanks, 'de': '', 'scopes': ['dlc'], 'paks': ['CL-Military', 'CL-Gas']},
+                sid_op: {'s': s_open, 'de': '', 'scopes': ['dlc'], 'paks': ['MedwayValleyLine']},
+                sid_cl: {'s': s_close, 'de': '', 'scopes': ['dlc'], 'paks': ['MedwayValleyLine']},
+                sid_sv: {'s': s_service, 'de': '', 'scopes': ['dlc'], 'paks': ['MedwayValleyLine']},
+                sid_pr: {'s': s_prose_with_stn, 'de': '', 'scopes': ['dlc'], 'paks': ['MedwayValleyLine']},
+                sid_un: {'s': s_short_unisolate, 'de': '', 'scopes': ['dlc'], 'paks': ['MedwayValleyLine']},
+            }
+            dlc_tables = {
+                'Neckar.locres': {'pak': 'Neckartalbahn', 'entries': [['N/A', locres.native_hash(s_afreight), None, sid_af]]},
+                'Mil.locres': {'pak': 'CL-Military', 'entries': [['M/T', locres.native_hash(s_tanks), None, sid_tk]]},
+                'Gas.locres': {'pak': 'CL-Gas', 'entries': [['G/T', locres.native_hash(s_tanks), None, sid_tk]]},
+                'Medway.locres': {
+                    'pak': 'MedwayValleyLine',
+                    'entries': [
+                        ['M/1', locres.native_hash(s_open), None, sid_op],
+                        ['M/2', locres.native_hash(s_close), None, sid_cl],
+                        ['M/3', locres.native_hash(s_service), None, sid_sv],
+                        ['M/4', locres.native_hash(s_prose_with_stn), None, sid_pr],
+                        ['M/5', locres.native_hash(s_short_unisolate), None, sid_un],
+                    ],
+                },
+            }
+            mod_tables = {'core_path': 'CSXHeavyHaul.locres', 'stock_core': [], 'mods': {}}
+            # Pre-seed scoped Drive TM: CL-Military already has Tanks=坦克, should NOT leak into CL-Gas!
+            ns['append_jsonl_tm'](ns['AI_TM_PATH'], [
+                {'k': f'CL-Military::{sid_tk}', 's': s_tanks, 'zh': '坦克', 'ctx_domain': 'CL-Military', 'run': 'r1'},
+                {'k': sid_af, 's': s_afreight, 'zh': 'AFREIGHT_DUMMY', 'run': 'r1'},
+            ], force_sync=True)
+
+            plan = ns['compute_work_plan'](strings, dlc_tables, mod_tables, {}, {}, scope='dlc', reuse_drive_tm=True)
+            # L3 Neckartalbahn dictionary wins directly for AFREIGHT!
+            self.assertEqual(plan['resolved'][sid_af], '惊魂货运')
+            # Pit 2: CL-Military reuses '坦克' while CL-Gas still waits in individual_queue with scoped work_id!
+            self.assertEqual(plan['resolved_scoped'].get(('CL-Military', sid_tk)), '坦克')
+            self.assertIn(f'CL-Gas::{sid_tk}', plan['individual_queue'])
+            self.assertNotIn(f'CL-Military::{sid_tk}', plan['individual_queue'])
+
+            # Stem clustering puts Open/Close Electric Compartment Doors side-by-side in individual_queue
+            pos_open = plan['individual_queue'].index(sid_op)
+            pos_close = plan['individual_queue'].index(sid_cl)
+            self.assertEqual(abs(pos_open - pos_close), 1)
+
+            # Verify no UK Freightliner leakage into German L2/L3 term matchers!
+            de_terms = plan['match_terms_for']('AFREIGHT Freight Train', 'de_at', 'Neckartalbahn')
+            self.assertNotIn('Freightliner', de_terms)
+
+            # Mock Qwen (thinking OFF) & Gemma 4 (thinking ON without reasoning_effort) HTTP execution
+            req_calls = []
+
+            class V3MockHandler(BaseHTTPRequestHandler):
+                def do_POST(self):
+                    body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))))
+                    req_calls.append(body)
+                    items = json.loads(body['messages'][1]['content'])
+                    if any('cur' in it for it in items):
+                        rows = [{'id': it['id'], 'ok': True, 'zh': it['cur'], 'note': ''} for it in items]
+                    else:
+                        rows = []
+                        for it in items:
+                            s = it['src']
+                            if s == 'Strood':
+                                zh = '斯特鲁德'
+                            elif s == 'Paddock Wood':
+                                zh = '帕多克伍德'
+                            elif s == s_tanks:
+                                zh = '罐车'
+                            elif s == s_open:
+                                zh = '打开电气隔间门'
+                            elif s == s_close:
+                                zh = '关闭电气隔间门'
+                            elif s == s_prose_with_stn:
+                                zh = '越过信号机前先驶向帕多克伍德。'
+                            elif s == s_short_unisolate:
+                                zh = '解除阀门隔离'
+                            else:
+                                zh = f'译_{s}'
+                            rows.append({'id': it['id'], 'zh': zh})
+                    content = json.dumps({'rows': rows}, ensure_ascii=False)
+                    payload = json.dumps({'choices': [{'finish_reason': 'stop', 'message': {'content': content}}]})
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.end_headers()
+                    self.wfile.write(payload.encode('utf-8'))
+
+                def log_message(self, *args):
+                    pass
+
+            srv = ThreadingHTTPServer(('127.0.0.1', 0), V3MockHandler)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                url = f'http://127.0.0.1:{srv.server_port}'
+                ex_res = ns['execute_translation_plan'](
+                    strings, dlc_tables, mod_tables, {}, {},
+                    endpoint_url=url, model_name='qwen3.8-27b', req_headers={},
+                    active_slots=1, scope='dlc', reuse_drive_tm=True,
+                )
+                # Stage 1 -> Stage 3 feedback injected 'Paddock Wood': '帕多克伍德' into Stage 3 prose request!
+                stage3_reqs = [
+                    it for req in req_calls for it in json.loads(req['messages'][1]['content'])
+                    if it.get('src') == s_prose_with_stn
+                ]
+                self.assertTrue(stage3_reqs)
+                self.assertEqual(stage3_reqs[0].get('terms', {}).get('Paddock Wood'), '帕多克伍德')
+                self.assertIn('ctx', stage3_reqs[0])
+
+                # Context-isolated Tanks resolution splits CL-Military vs CL-Gas cleanly
+                self.assertEqual(ex_res['resolved_scoped'].get(('CL-Military', sid_tk)), '坦克')
+                self.assertEqual(ex_res['resolved_scoped'].get(('CL-Gas', sid_tk)), '罐车')
+
+                # Pass-2 risky selection grabs short Unisolate trap + skips ordinary clean prose unless risky
+                plan_after = ns['compute_work_plan'](strings, dlc_tables, mod_tables, {}, {}, scope='dlc', reuse_drive_tm=True)
+                cands_risky, _, _ = ns['select_ai_review_candidates'](plan_after, strings, scope='risky', skip_done=False)
+                self.assertIn(sid_un, cands_risky)
+
+                # Heterogeneous Gemma 4 Pass-2 Critic sends {'enable_thinking': True} WITHOUT reasoning_effort!
+                pre_len = len(req_calls)
+                ns['run_ai_review'](
+                    strings, dlc_tables, mod_tables, {}, {},
+                    endpoint_url=url, model_name='gemma4-31b', req_headers={},
+                    active_slots=1, scope='dlc', reuse_drive_tm=True,
+                    review_scope='risky',
+                )
+                gemma_reqs = req_calls[pre_len:]
+                self.assertTrue(gemma_reqs)
+                self.assertEqual(gemma_reqs[0]['chat_template_kwargs'], {'enable_thinking': True})
+
+                # Pruning keeps context-isolated scoped keys (ctx_domain::sid) intact!
+                ns['compact_and_purge_tm'](strings, prune_stale=True)
+                ai_after_prune = ns['AI_TM_PATH'].read_text(encoding='utf-8')
+                self.assertIn(f'CL-Military::{sid_tk}', ai_after_prune)
+                self.assertIn(f'CL-Gas::{sid_tk}', ai_after_prune)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+        # 7) glossary_workbench export + import round-trip
+        with tempfile.TemporaryDirectory() as tmp:
+            wb_root = Path(tmp)
+            dict_root = wb_root / 'dictionaries'
+            zip_p = wb_root / 'sample.zip'
+            s1 = 'Stará Paka kolej 3'
+            s2 = 'CD 750 Brejlovec Special'
+            with ZipFile(zip_p, 'w') as zf:
+                zf.writestr('meta.json', json.dumps({'bundle_mode': 'full'}))
+                zf.writestr('glossary.json', json.dumps({}))
+                zf.writestr('curated_overrides.json', json.dumps({}))
+                zf.writestr('official_memory.json', json.dumps({}))
+                zf.writestr('strings.json', json.dumps({
+                    text_ops.text_sha16(s1): {'s': s1, 'de': '', 'scopes': ['dlc'], 'paks': ['TestCzRoute']},
+                    text_ops.text_sha16(s2): {'s': s2, 'de': '', 'scopes': ['dlc'], 'paks': ['TestCzRoute']},
+                }))
+                zf.writestr('dlc_tables.json', json.dumps({}))
+                zf.writestr('mod_tables.json', json.dumps({}))
+            exported = glossary_workbench.export_prompts(zip_p, wb_root / 'prompts', dlc_filter=['TestCzRoute'], dict_dir=dict_root)
+            self.assertEqual(len(exported), 1)
+            self.assertIn('Stará Paka', exported[0].read_text(encoding='utf-8'))
+
+            checked_json = wb_root / 'checked.json'
+            checked_json.write_text(json.dumps({
+                'Stará Paka': '斯塔拉帕卡',
+                'CD 750': '捷铁 750 型（眼镜蛇）',
+            }, ensure_ascii=False), encoding='utf-8')
+            saved_path, n_parsed, n_added = glossary_workbench.import_dlc_json('TestCzRoute', checked_json, dict_dir=dict_root)
+            self.assertEqual((n_parsed, n_added), (2, 2))
+            self.assertTrue(saved_path.is_file())
+            reloaded = glossary_workbench.load_static_dictionaries(dict_root)
+            self.assertEqual(reloaded['L3']['TestCzRoute']['CD 750'], '捷铁 750 型（眼镜蛇）')

@@ -38,6 +38,18 @@ TEMPLATE_TOKEN = re.compile(
 )
 VAR_TOKEN = re.compile(r'\b\d[A-Z]\d{2}\b|\b\d{2}:\d{2}\b|\b\d+\b')
 
+RAIL_CODE_RE = re.compile(
+    r'\b[GHMQSVZ]-[A-Z]{6}\b|'
+    r'\b[GHMQSVZ](?:[A-Z]{3}(?:BAR|WAT|SDG|LAC|SBD|KAI|LBE|CHI|WSP|ELP|LPK|VEC|ALT|ATG|MEM|KCK|BAK|STK|PHX|DEN|BEL|DAL|HOU|STL)|'
+    r'(?:BAR|WAT|SDG|LAC|SBD|KAI|LBE|CHI|WSP|ELP|LPK|AXT|HER|RAV|ALT|ATG|MEM|KCK)[A-Z]{3})\b|'
+    r'(?<=[Ss]ignal\s)[A-Z]{1,3}\d{2,5}[A-Z]?\b|'
+    r'\b(?:Bpmmbdzf|Bdmpee|BDmpsz|WLABmz|Bmpz|Bcmz|Ampz|WRmz|ABmz|Bmz|Amz|Da-k|Eanos|Shimmns|'
+    r'Habbiins|Habbins|Sdggmrss|Sdgkkmss|Sggmrss|Laaers|Tadgs|Falns|Uacns|Uagps|Zacns|Zaes|Zans|'
+    r'Roos|Eas|Fals|Rils|Hbis|Hbillns|FKA|FCA|FNA|HKA|HOA|IZA|MLA|JNA|KWA|HAA|HEA|TTA|TEA|FEA|'
+    r'FSA|VGA|PCA|JHA|IOA|MBA|MFA|BBA|PGA|BFK|BSO|TSO|DVT|DMSL|DMCL)\b'
+)
+MASK_TOKEN_RE = re.compile(f'(?:{TOKEN.pattern})|(?:{RAIL_CODE_RE.pattern})')
+
 _PREFIX_RE = re.compile(
     r'^(?:'
     r'\d[A-Z]\d{2}(?:\s+\d{2}:?\d{2})?(?:\s*[:\-]\s*|\s+)|'
@@ -198,7 +210,7 @@ def mask_protected(source: str):
         saved.append((marker, match.group()))
         return marker
 
-    return TOKEN.sub(_sub, source), saved
+    return MASK_TOKEN_RE.sub(_sub, source), saved
 
 
 def unmask_protected(target: str, saved: list[tuple[str, str]]):
@@ -339,6 +351,9 @@ def _extract_significant_src_numbers(source: str) -> set[str]:
         nums.add(_normalize_decimal(m.group(0)))
     no_dec = _DECIMAL_TOKEN_RE.sub(' ', cleaned)
     for n in _MULTI_NUM_RE.findall(no_dec):
+        nums.add(str(int(n)))
+    for m in re.finditer(r'(?<!\d)(\d+)\s*[x×](?![A-Za-z0-9])|(?<![A-Za-z0-9])[x×]\s*(\d+)(?!\d)', no_dec, re.I):
+        n = m.group(1) or m.group(2)
         nums.add(str(int(n)))
     return nums
 
@@ -550,6 +565,13 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'\bFKA\b'), re.compile(r'原(?:名|为|称)?[\u4e00-\u9fff]{2,}'), 'FKA 是英国铁路集装箱平车 TOPS 车型代码，请原样保留 FKA（如“（FKA）”），严禁按 Formerly Known As 译成“原……”'),
     (re.compile(r'\bM\.C\.T\.?', re.I), re.compile(r'马尔兰|M\.C\.T\.'), 'M.C.T. 为海运集装箱码头（Maritime Container Terminal），请译作“海运集装箱码头”'),
     (re.compile(r'\bTimetable\b', re.I), re.compile(r'运行图'), 'Timetable 在本游戏中统一译为“时刻表”，勿译作“运行图”'),
+    (re.compile(r'\bUnisolate\b', re.I), re.compile(r'^(?!.*(?:解除|取消|退出|恢复)).*隔离'), 'Unisolate 为“解除隔离/取消隔离”，严禁反译为“隔离”'),
+    (re.compile(r'\bDeactivate\b', re.I), re.compile(r'^(?!.*(?:停用|关闭|取消|解除|退出)).*(?:激活|启用)'), 'Deactivate 为“关闭/停用”，严禁反译为“激活/启用”'),
+    (re.compile(r'\bLeft\s+Bumper\b', re.I), re.compile(r'左(?:缓冲|保险杠|后杠|扳机)'), '手柄键位 Left Bumper 请统一译作“左肩键”'),
+    (re.compile(r'\bRight\s+Bumper\b', re.I), re.compile(r'右(?:缓冲|保险杠|后杠|扳机)'), '手柄键位 Right Bumper 请统一译作“右肩键”'),
+    (re.compile(r'\bShoes\s+(?:Down|Up)\b', re.I), re.compile(r'鞋跟|鞋子'), '第三轨铁路 Shoes 指“受电靴/集电靴”，非“鞋跟”'),
+    (re.compile(r'\bLow\s+Cool\b', re.I), re.compile(r'冷却液'), '空调档位 Low Cool 应译作“制冷低档”，非“冷却液”'),
+    (re.compile(r'\bBFK\b'), re.compile(r'牛肉'), 'Mk2D BFK 为英铁一等带守车室客车代码，请原样保留 BFK，勿译作“牛肉”'),
 ]
 
 _REASON_HINTS = {
@@ -718,12 +740,6 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
         if '奥地利联邦铁路' in zs or re.match(r'^ÖBB\s+\d+', zs):
             reasons.append('inconsistent_oebb')
 
-    if find_bare_foreign_words(ss, zs):
-        reasons.append('bare_foreign_word')
-
-    if find_unsolicited_paren_glosses(ss, zs):
-        reasons.append('unsolicited_paren_gloss')
-
     for sp, tp, _hint in _DOMAIN_BAD_RULES:
         if sp.search(ss) and tp.search(zs):
             reasons.append('domain_mistranslation')
@@ -808,6 +824,10 @@ def audit_translation(source: str, target: str) -> list[str]:
     for tag in hard_rejection_reasons(source, target):
         if tag not in issues and tag != 'invalid_basic':
             issues.append(tag)
+    if 'bare_foreign_word' not in issues and find_bare_foreign_words(source, target):
+        issues.append('bare_foreign_word')
+    if 'unsolicited_paren_gloss' not in issues and find_unsolicited_paren_glosses(source, target):
+        issues.append('unsolicited_paren_gloss')
     if 'sentence_dropped' not in issues and check_sentence_drop(source, target, max_ratio=0.28):
         issues.append('sentence_dropped')
     return issues
@@ -846,3 +866,244 @@ def is_natural_prose_for_review(source: str, min_chars: int = 55, min_words: int
         and len(_PROSE_WORD_RE.findall(s)) >= min_words
         and decompose_service(source) is None
     )
+
+
+_PORTAL_RE = re.compile(r'^Portal\s*-\s*(From|To)\s+(.+)$', re.I)
+_TRACK_PAIR_RE = re.compile(r'^(.+?)\s+kolej\s+([0-9]+[A-Za-z]?)\s*(?:-|—|–)\s*(.+?)\s+kolej\s+([0-9]+[A-Za-z]?)$', re.I)
+_TRACK_BARE_RE = re.compile(r'^(kolej|Platform|Siding|Track)\s+([0-9]+[A-Za-z]?)$', re.I)
+_TRACK_PLACE_RE = re.compile(r'^(.+?)\s+(kolej|Platform|Siding|Track)\s+([0-9]+[A-Za-z]?)$', re.I)
+_TRACK_TYPE_ZH = {'kolej': '道', 'platform': '号站台', 'siding': '号存车线', 'track': '号股道'}
+
+
+def decompose_location_track(source: str) -> dict | None:
+    """Atomically split Portal / kolej / Platform / Siding / Track strings into pure place names + fixed suffix templates."""
+    if not source or '\n' in source or '\r' in source or len(source) > 140:
+        return None
+    s = source.strip()
+    if not s or TOKEN.search(s):
+        return None
+
+    m_portal = _PORTAL_RE.match(s)
+    if m_portal:
+        place = m_portal.group(2).strip()
+        if 2 <= len(place) <= 65 and any(c.isalpha() for c in place) and not _SENTENCE_WORD_RE.search(place) and not place.endswith(('.', '!', '?')):
+            return {'kind': 'portal', 'dir': m_portal.group(1).lower(), 'places': [place]}
+
+    m_pair = _TRACK_PAIR_RE.match(s)
+    if m_pair:
+        p1, n1, p2, n2 = m_pair.group(1).strip(), m_pair.group(2), m_pair.group(3).strip(), m_pair.group(4)
+        if all(2 <= len(p) <= 65 and any(c.isalpha() for c in p) and not _SENTENCE_WORD_RE.search(p) and not p.endswith(('.', '!', '?')) for p in (p1, p2)):
+            return {'kind': 'track_pair', 'places': [p1, p2], 'n1': n1, 'n2': n2}
+
+    m_bare = _TRACK_BARE_RE.match(s)
+    if m_bare:
+        return {'kind': 'track_bare', 'places': [], 'unit': m_bare.group(1).lower(), 'num': m_bare.group(2)}
+
+    if _PREFIX_RE.match(s):
+        return None
+    m_trk = _TRACK_PLACE_RE.match(s)
+    if m_trk:
+        place, unit, num = m_trk.group(1).strip(), m_trk.group(2).lower(), m_trk.group(3)
+        if 2 <= len(place) <= 65 and any(c.isalpha() for c in place) and not _SENTENCE_WORD_RE.search(place) and not place.endswith(('.', '!', '?')):
+            return {'kind': 'track_place', 'places': [place], 'unit': unit, 'num': num}
+    return None
+
+
+def assemble_location_track(source: str, parts: dict, place_map: dict[str, str]) -> str | None:
+    """Reassemble a decomposed Portal/track item once its place atom(s) are translated."""
+    lead_len = len(source) - len(source.lstrip(' '))
+    trail_len = len(source) - len(source.rstrip(' '))
+    lead_ws = source[:lead_len] if lead_len else ''
+    trail_ws = source[len(source) - trail_len:] if trail_len else ''
+    kind = parts['kind']
+    if kind == 'portal':
+        pl = place_map.get(parts['places'][0])
+        if not pl:
+            return None
+        verb = '来自' if parts['dir'] == 'from' else '前往'
+        res = f'{lead_ws}传送门 - {verb}{pl.strip()}{trail_ws}'
+    elif kind == 'track_pair':
+        p1 = place_map.get(parts['places'][0])
+        p2 = place_map.get(parts['places'][1])
+        if not p1 or not p2:
+            return None
+        res = f"{lead_ws}{p1.strip()} {parts['n1']} 道 — {p2.strip()} {parts['n2']} 道{trail_ws}"
+    elif kind == 'track_bare':
+        res = f"{lead_ws}{parts['num']} {_TRACK_TYPE_ZH[parts['unit']]}{trail_ws}"
+    elif kind == 'track_place':
+        pl = place_map.get(parts['places'][0])
+        if not pl:
+            return None
+        res = f"{lead_ws}{pl.strip()} {parts['num']} {_TRACK_TYPE_ZH[parts['unit']]}{trail_ws}"
+    else:
+        return None
+    return res if is_valid_translation(source, res) else None
+
+
+_FORMATION_TAG_RE = re.compile(r'\s*\[([^\[\]]+)\]\s*$')
+_FORMATION_TAG_ZH = {
+    'empty': '[空载]',
+    'loaded': '[满载]',
+    'unloaded': '[空载]',
+    'wood': '[木材]',
+    'coal': '[煤炭]',
+    'aggregates': '[骨料]',
+    'clean ballast': '[净道砟]',
+    'dirty ballast': '[废道砟]',
+    'sleepers': '[轨枕]',
+    'down loaded': '[下行满载]',
+    'up loaded': '[上行满载]',
+    'down empty': '[下行空载]',
+    'up empty': '[上行空载]',
+    'nuclear': '[核燃料]',
+    'military': '[军用]',
+}
+_FORMATION_DETECT_RE = re.compile(r'\s\+\s|\b\d+\s*[x×]\b|\b[x×]\s*\d+\b', re.I)
+_FORMATION_PRE_RE = re.compile(r'^(\d+)\s*[x×]\s+(.+)$', re.I)
+_FORMATION_POST_RE = re.compile(r'^(.+?)\s+[x×]\s*(\d+)$', re.I)
+_FORMATION_SUFFIX_UNIT_RE = re.compile(r'^(.*?)\s+(wagons?|coaches?|cars?)$', re.I)
+
+
+def try_compose_formation(source: str, term_lookup: dict[str, str]) -> str | None:
+    """Deterministically compose consist/formation formulas when every unit and tag resolves cleanly."""
+    if not source or '\n' in source or '\r' in source or len(source) > 140 or TOKEN.search(source):
+        return None
+    s = source.strip()
+    if not _FORMATION_DETECT_RE.search(s):
+        return None
+    low_lookup = {k.strip().lower(): v.strip() for k, v in term_lookup.items() if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()}
+    segs = [seg.strip() for seg in s.split(' + ')]
+    out_segs: list[str] = []
+    for seg in segs:
+        if not seg:
+            return None
+        tag_zh = ''
+        m_tag = _FORMATION_TAG_RE.search(seg)
+        if m_tag:
+            tag_key = m_tag.group(1).strip().lower()
+            if tag_key not in _FORMATION_TAG_ZH:
+                return None
+            tag_zh = ' ' + _FORMATION_TAG_ZH[tag_key]
+            seg = seg[:m_tag.start()].strip()
+
+        count = None
+        pos = ''
+        m_pre = _FORMATION_PRE_RE.match(seg)
+        if m_pre:
+            count, seg, pos = int(m_pre.group(1)), m_pre.group(2).strip(), 'pre'
+        else:
+            m_post = _FORMATION_POST_RE.match(seg)
+            if m_post:
+                seg, count, pos = m_post.group(1).strip(), int(m_post.group(2)), 'post'
+
+        # Check full segment first (in case term_lookup already maps e.g. 'MLA Wagons' or 'Light Locomotive')
+        unit_zh = low_lookup.get(seg.lower())
+        if unit_zh is None:
+            m_suf = _FORMATION_SUFFIX_UNIT_RE.match(seg)
+            if m_suf:
+                base, suf = m_suf.group(1).strip(), m_suf.group(2).lower()
+                suf_zh = '货车' if suf.startswith('wagon') else ('客车' if suf.startswith('coach') else '车厢')
+                base_zh = low_lookup.get(base.lower()) or (base if RAIL_CODE_RE.fullmatch(base) else None)
+                if base_zh:
+                    unit_zh = f'{base_zh} {suf_zh}'
+            elif RAIL_CODE_RE.fullmatch(seg):
+                unit_zh = seg
+        if not unit_zh:
+            return None
+
+        if pos == 'pre':
+            out_segs.append(f'{count} 辆 {unit_zh}{tag_zh}')
+        elif pos == 'post':
+            out_segs.append(f'{unit_zh} ×{count}{tag_zh}')
+        else:
+            out_segs.append(f'{unit_zh}{tag_zh}')
+    result = ' + '.join(out_segs)
+    return result if is_valid_translation(source, result) else None
+
+
+_REGION_CZ_RE = re.compile(r'(?:liberec|stara\s*paka|vsim_cz|\bcz\b|cd\d{3})', re.I)
+_REGION_US_RE = re.compile(r'(?:santafe|cajon|bnsf|sandpatch|horseshoe|clinchfield|sherman|harlem|peninsula|\bus\b)', re.I)
+_REGION_DE_RE = re.compile(r'(?:neckartal|nurnberg|nuremberg|kassel|koln|aachen|spessart|almtal|austria|oebb|öbb|eurofima|westbahn|\bdb\b|\bbr101\b|\bbr145\b|\bbr193\b|\bbr204\b|\bbr412\b|\be94\b|sbn|srm|vbrg|dresden|flirt)', re.I)
+_REGION_UK_RE = re.compile(r'(?:wcml|crewe|preston|manchester|birmingham|cross.?city|medway|faversham|paddington|thames|ecw|london|southeastern|great.?western|gwr|tpe|tfw|emr|colas|freightliner|class\s*\d{2,3}|\bcl-|\bhst\b)', re.I)
+_REGION_BADGE = {'uk': 'UK', 'de_at': 'DE-AT', 'us': 'US', 'cz': 'CZ', 'global': 'GLOBAL'}
+
+
+def infer_pak_region_context(paks: list[str], namespace: str = '') -> tuple[str, str, str]:
+    """Infer (region, ctx_domain, ctx_label) from pak names and optional locres namespace."""
+    joined = ' '.join(paks or ())
+    if _REGION_CZ_RE.search(joined):
+        region = 'cz'
+    elif _REGION_US_RE.search(joined):
+        region = 'us'
+    elif _REGION_DE_RE.search(joined):
+        region = 'de_at'
+    elif _REGION_UK_RE.search(joined):
+        region = 'uk'
+    else:
+        region = 'global'
+    ctx_domain = paks[0] if paks else region
+    badge = _REGION_BADGE[region]
+    ns_s = (namespace or '').strip()
+    if ns_s and ns_s.lower() not in ctx_domain.lower() and len(ns_s) <= 32:
+        ctx_label = f'{badge} | {ctx_domain} | {ns_s}'
+    else:
+        ctx_label = f'{badge} | {ctx_domain}'
+    return region, ctx_domain, ctx_label
+
+
+_POLYSEMOUS_CTX_WORD_RE = re.compile(
+    r'\b(?:tanks?|gas|ac|blind|switch(?:es)?|bar|shoes?|nv|cool|mode|plate|guard|stock|bell|horn|fan)\b',
+    re.I,
+)
+
+
+def needs_context_isolated_tm(source: str) -> bool:
+    """Return True for short (<25 char) or polysemous (<=45 char) strings whose AI TM cache isolates by DLC domain."""
+    s = (source or '').strip()
+    return len(s) < 25 or (len(s) <= 45 and bool(_POLYSEMOUS_CTX_WORD_RE.search(s)))
+
+
+def is_polysemous_ctx_term(source: str) -> bool:
+    """Return True when source contains a short-context polysemous word that must never fall back to global TM."""
+    s = (source or '').strip()
+    return len(s) <= 45 and bool(_POLYSEMOUS_CTX_WORD_RE.search(s))
+
+
+_STEM_LEAD_VERB_RE = re.compile(
+    r'^(?:open|close|lock|unlock|enable|disable|raise|lower|start|stop|apply|release|set|select|switch|turn|move|press|hold|pull|push|activate|deactivate|isolate|unisolate)\b\s*',
+    re.I,
+)
+_STEM_TRAIL_STATE_RE = re.compile(
+    r'(?:\s*[-:,(\[]\s*(?:part\s*\d+|on|off|up|down|left|right|bright|dim|high|low|auto|manual|normal|full|empty|loaded)\s*[\])]?|\s+\b(?:on|off|up|down|left|right|bright|dim|high|low|auto|manual|normal|full|empty|loaded|\d+)\b)+\s*[.!?]*$',
+    re.I,
+)
+
+
+def clustering_stem_key(source: str) -> str:
+    """Normalize away leading verbs and trailing toggle states so related UI/control strings batch together."""
+    s = re.sub(r'\s+', ' ', (source or '').strip())
+    s = _STEM_LEAD_VERB_RE.sub('', s)
+    s = _STEM_TRAIL_STATE_RE.sub('', s)
+    return s.strip(' .,:;-_()[]').lower() or (source or '').strip().lower()
+
+
+_HIGH_RISK_CONTROL_RE = re.compile(
+    r'\b(?:unisolate|deactivate|isolate|bumper|trigger|shoes?|ac\b|cool|blind|switch(?:es)?|limit\s+of\s+shunt|possession|hpt|climb\s+up|bell)\b|'
+    r'\b(?:up|down|left|right)\b',
+    re.I,
+)
+_ACRONYM_OR_PAREN_RE = re.compile(r'\b[A-Z]{2,5}\b|\([^)]{2,24}\)')
+
+
+def is_high_risk_review_item(source: str) -> bool:
+    """Identify short trap instructions, acronym/code-bearing strings, and creative non-route titles for Pass-2 Critic."""
+    s = (source or '').strip()
+    if not s or decompose_service(s) is not None or decompose_location_track(s) is not None:
+        return False
+    if is_prefixed_non_service_title(s):
+        return True
+    if len(s) <= 100 and _HIGH_RISK_CONTROL_RE.search(s):
+        return True
+    if len(s) <= 120 and _ACRONYM_OR_PAREN_RE.search(s):
+        return True
+    return False

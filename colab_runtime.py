@@ -10,7 +10,7 @@ USE_GLOSSARY_EXACT = True  # True: 与官方记忆无冲突的术语表整句命
 USE_IMPORTED_PAKS = False  # True: 自动读取 Drive imports/ 里上传的任意 .pak 并按原文哈希校验拼装
 FORCE_RETRANSLATE_PAKS = []  # 当 REUSE_DRIVE_TM=True 时生效，如 ['Neckartalbahn'] 或 ['ALL']
 RESUME_CURRENT_RUN = True  # True: 即使强制重译，断线重连后仍续跑同一 RUN_TAG 的进度
-RUN_TAG = 'fresh-20261213'  # 每次想从零强制重译时改个新名字；断线续跑保持不变
+RUN_TAG = 'v3-dense-20261214'  # 每次想从零强制重译时改个新名字；断线续跑保持不变
 
 # --- 删除/清理与增量拼接 ---
 EXCLUDE_DLC_PAKS = []  # 打包时排除指定 DLC，例如 ['RivieraLine']
@@ -20,27 +20,28 @@ PRUNE_LIBRARY_TO_CURRENT = False  # True: 打包前自动备份并清理 ai_tm.j
 MERGE_PREVIOUS_MODS = True  # mods_delta 模式下保留未更新 Mod 的已有汉化，合并出完整 TSW7-ZH-Mods.pak
 ALLOW_PARTIAL_PACK = True  # True: 允许在未 100% 翻完时先打包已翻译部分进游戏试玩
 
-# --- 模型、质量策略与并发（L4 稳态高吞吐・高质量优先配置） ---
-MODEL = 'qwen4'  # 'qwen4' (自动按显存选 Q4_K_M / UD-IQ4_XS) | 'qwen4-l4' (强制 UD-IQ4_XS)
-PARALLEL_SLOTS = 2  # 并发槽位数 (1~4)；L4 推荐 2 路并发 (-np 2 -c 12288, 单槽 6144 tokens, 更稳且防长句截断)；A100 可设 3~4
-USE_TEMPLATE_COMPRESSION = False  # False(默认): 不拆数字模板，完整上下文直译质量更高；仍保留精确去重与站名统一
-USE_GERMAN_REF = False  # False(推荐): 纯据英文原文翻译，避免德文意译/从句语序带偏（如 Saturday Night Crawl）并省约 35% 输入 token；需德文参考改 True
+# --- 模型、质量策略与并发（L4 22.5 GiB 稠密 27B 主力 + 异构 31B 二审，均纯文本不载 mmproj） ---
+MODEL = 'qwen3.8-27b'  # 'qwen3.8-27b'(推荐: L4 稠密 27B 主力，--no-mmproj) | 'qwen4'(旧版 3B 激活 MoE) | 'gemma4-31b' | 'gemma4-12b'
+AI_REVIEW_MODEL = 'gemma4-31b'  # 'gemma4-31b'(推荐: 异构 Gemma 4 31B 二审，--no-mmproj) | 'same'(沿用主力不切换) | 'gemma4-12b'
+PARALLEL_SLOTS = 2  # 并发槽位数 (1~4)；L4 27B 推荐 2 路并发 (-np 2 -c 12288/-c 8192)；31B 显存吃紧时自动降级到 1 路
+USE_TEMPLATE_COMPRESSION = False  # False(默认): 不拆数字模板，完整上下文直译质量更高；仍保留精确去重、股道/编组规则与站名统一
+USE_GERMAN_REF = False  # False(推荐): 纯据英文原文翻译，避免德文意译/从句语序带偏并省约 35% 输入 token；需德文参考改 True
 RESPONSE_FORMAT_MODE = 'llama.cpp'  # 'llama.cpp' | 'openai'
 BATCH_ROWS = 10
 STATION_BATCH_ROWS = 20
 MAX_BATCH_CHARS = 1200
 PREVIEW_ROWS = 12
 
-# --- AI 二审校对（方案 B+：默认对长句/教程/创意短标题启用 Qwen4 原生 low 思考精细核对；仅约 +0.3x~0.5x 耗时） ---
-AI_REVIEW_ENABLED = True       # True(推荐): 开启 Qwen4 low 思考精准二审（语感最佳且控制 <=1.5x）；False: 跳过二审，仅跑硬伤自动返修
-AI_REVIEW_SCOPE = 'prose'      # 'prose'(推荐: 长散文>=55字且>=8词 + 创意带车次短标题 + 告警项，跳过模板发车句) | 'flagged'(仅审告警/地名漂移项) | 'all'(全量非班次文本)
+# --- AI 二审校对（默认翻转审“高危短指令/缩写代码/创意标题 + 软告警”；Gemma 4 31B 异构精审） ---
+AI_REVIEW_ENABLED = True       # True(推荐): 开启异构高精度二审（默认仅审高危短指令与告警项）；False: 跳过二审，仅跑硬伤自动返修
+AI_REVIEW_SCOPE = 'risky'      # 'risky'(推荐: 反义陷阱短指令/缩写括号/创意标题+软告警项) | 'prose'(长散文) | 'flagged'(仅告警) | 'all'
 AI_REVIEW_MIN_CHARS = 55       # 'prose' 模式下进入二审的最短英文字符数（自动过滤短标签/编组名）
 AI_REVIEW_MIN_WORDS = 8        # 'prose' 模式下进入二审的最少英文词数
 AI_REVIEW_BATCH_ROWS = 4       # 二审每批条数（配合 low 思考防止长思考截断）
 AI_REVIEW_REASONING_EFFORT = 'low'  # 'low'(推荐) | 'off'(关闭思考二审)
 AI_REVIEW_REASONING_BUDGET = 512    # llama-server 原生思考硬上限（防个别条目死循环，仅二审会开启思考）
-AI_REVIEW_TEMPERATURE = 0.6    # Qwen4 low 思考推荐温度
-AI_REVIEW_TOP_P = 0.95         # Qwen4 low 思考推荐 top_p
+AI_REVIEW_TEMPERATURE = 0.6    # 二审低思考推荐温度
+AI_REVIEW_TOP_P = 0.95         # 二审推荐 top_p
 AI_REVIEW_SKIP_DONE = True     # True: 跳过 library/ai_review_done.jsonl 中已审过的条目（支持断线续审）
 
 TERM_OVERRIDES = {}  # 例如 {'Strood': '斯特鲁德'}
@@ -104,6 +105,7 @@ TEMPLATE_TM_PATH = LIB_DIR / 'template_tm.jsonl'
 MOD_STATE_PATH = LIB_DIR / 'mod_state.json'
 AI_REVIEW_DONE_PATH = LIB_DIR / 'ai_review_done.jsonl'
 CURATED_OVERRIDES_PATH = LIB_DIR / 'curated_overrides.json'
+DICTIONARIES_DIR = LIB_DIR / 'dictionaries'
 
 if SCOPE not in ('all', 'dlc', 'mods'):
     raise ValueError('SCOPE 请选择 all、dlc 或 mods。')
@@ -138,6 +140,7 @@ with ZipFile(INPUT_FILE) as _zf:
     META = json.loads(_zf.read('meta.json'))
     GLOSSARY = json.loads(_zf.read('glossary.json'))
     ZIP_CURATED_OVERRIDES = json.loads(_zf.read('curated_overrides.json')) if 'curated_overrides.json' in _zip_names else {}
+    ZIP_DICTIONARIES = json.loads(_zf.read('dictionaries.json')) if 'dictionaries.json' in _zip_names else {}
     OFFICIAL_MEM = json.loads(_zf.read('official_memory.json'))
     STRINGS = json.loads(_zf.read('strings.json'))
     DLC_TABLES = json.loads(_zf.read('dlc_tables.json'))
@@ -165,32 +168,19 @@ REPAK_LINUX_URL = 'https://github.com/trumank/repak/releases/download/v0.2.3/rep
 REPAK_LINUX_SHA256 = '933bdb8e26f34e8fd70ea50201efca39df041de58aa83b1cd6eb83da124a2046'
 
 SYSTEM_GENERAL = (
-    '将《模拟火车世界 7》文本 src 译为地道、流畅、完整的简体中文；不得省略定语、步骤或数值。'
-    '输入中 terms 为强制术语；可选 ref 为德文参考，若与 src 语义冲突须严格以英文 src 为准。'
-    '彻底去除英文翻译腔：按自然中文重组语序，避免“在我们能……之前”“被正确设置好”“在某地受阻”等生硬直译从句或被动式（如“Before we can move anywhere, the cab needs to be set up”译“发车前须先完成司机室准备”，标题“Blocked at Camden”译“卡姆登受阻”，动词短语须保留原意如“Saturday Night Crawl”译“周六夜缓行”）；机车驾驶室统一译“司机室”。'
-    '译文须为自然纯中文，严禁在站名、地名或运营商后自行追加英文括号注释（原文无括号时直接输出纯中文，如“伦敦地铁”“东南铁路”“温布利”，禁止“伦敦地铁（London Underground）”“温布利（Wembley）”）；'
-    'between A and B 译为“在 A 与 B 之间运行”（严禁译作“往返于/往返……之间”，也不用“从 A 开往 B”以免双向复用描述翻反）；停站后缀 `(N Stop/Stops)` 统一译作“（经停 N 站）”。'
-    'Freightliner 运营商译“福莱特莱纳”（终端站名如 London Gateway Frghtliner 译“伦敦门户港货运集装箱站”），GBRf/EWS/DRS 保留简称，勿译“货运班列”或“英国铁路货运公司”；special service 译“专列”，ECS service 译“空车回送列车/回送空车”，空车译“空车/空载列车”（如“驾驶这列伦敦地铁空车”）；私营运营商后禁止叠写“英铁”。'
-    'Cross City 译“伯明翰跨城线”，WCML 译“西海岸干线”，ÖBB 统一译“奥铁”；约定技术缩写（PZB/LZB/AWS/ICE/TGV 等）可保留。'
-    '机车牌卡须严格二选一：(A)“运营商/品牌 + 涂装中文 + 型号 + 型[机车/动车组]”；(B)冷门代号原样保留完整英文（如 `Class 375/3 SEB`），严禁拼贴“XX 型 AB”。'
-    '禁用英文半角双引号 "（改用“”或《》），原样保留全部数字、编组后缀与 ⟦T数字⟧ 占位符。只输出 JSON。'
+    '将《模拟火车世界 7》文本 src 译为地道流畅的简体中文。'
+    '参考语境 ctx 与强制术语 terms；可选 ref 为德文参考，冲突时以英文 src 为准。'
+    '避免直译翻译腔，勿擅自加英文括号注释；冷门字母代码原样保留，禁用英文半角双引号 "，原样保留全部数字、单位与 ⟦T数字⟧ 占位符。只输出 JSON。'
 )
 SYSTEM_STATION = (
-    '你是《模拟火车世界 7》铁路站名与地名翻译专家。请将英国、欧洲或北美铁路车站、车辆段、调车场或地名译为规范、简洁的纯简体中文，直接输出纯中文译名本身，严禁在中文后附加英文括号注释。'
-    '禁止裸留未翻译的外文地名或后缀（如 Int、Spa、nad、Vlečka、nádraží、im Almtal）；'
-    'Depot/Yard/Sidings/Junction/Hbf/Bf 按铁路习惯译为车辆段/调车场/存车线/枢纽/总站/站；'
-    '缩写及货运终端规范：C.S.=客车存车线、F.L.T./Freightliner Terminal=货运集装箱站、London Gateway Frghtliner=伦敦门户港货运集装箱站、R.M.T.=皇家邮政货运站、P.S.=发电厂、Car. M.D.=客车检修段、T.M.D.=机务检修段、DRS/GBRf=货运公司简称。'
-    '禁用英文半角双引号 "（改用“”），原样保留 ⟦T数字⟧。只输出 JSON。'
+    '你是铁路站名与地名翻译专家。将车站、车辆段、调车场或地名 src 译为简洁规范的纯简体中文，'
+    '严禁添加多余英文括号注释或未译外文后缀；仅在必要时参考 ctx/terms，禁用半角 "，原样保留 ⟦T数字⟧。只输出 JSON。'
 )
 SYSTEM_TEMPLATE = (
-    SYSTEM_GENERAL + '本批使用数字模板，⟦T数字⟧ 代表可变车次号、时间或数字。'
-    '每个 ⟦T数字⟧ 必须恰好出现一次（可按中文习惯调整语序）；原文型号中残余数字（如 S3、Mk2D）请原样保留，禁止凭空增删数字。'
+    SYSTEM_GENERAL + '⟦T数字⟧ 为可变编号/时间，每个须恰好出现一次；型号内残余数字原样保留。'
 )
 SYSTEM_REPAIR = (
-    SYSTEM_GENERAL
-    + '\n本批为缺陷返修：输入含 prev_bad（上次错误译文）与 defect（具体问题）。'
-    '请针对 defect 彻底修复：删除冗余英文括号注释，把“往返于/往返……之间”改回“在 A 与 B 之间运行”；'
-    'Freightliner 译“福莱特莱纳”（伦敦门户港货运集装箱站不作“伦敦门户站”），私营运营商不与“英铁”叠写；special service 译“专列”，R.M.T. 译“皇家邮政货运站”，ECS service 译“空车回送列车/回送空车”，勿留裸外文或生硬“XX 型 AB”牌卡，禁输出半角双引号 "。'
+    SYSTEM_GENERAL + '\n本批含 prev_bad 与 defect（上次错因），请彻底修补 defect 后重译。'
 )
 
 CURATED_OVERRIDES_RAW_URL = 'https://raw.githubusercontent.com/r11234567/tsw-cn/main/curated_overrides.json'
@@ -439,7 +429,9 @@ def prune_library_to_current(strings: dict, tm_path: Path | None = None) -> int:
             rec = json.loads(s)
         except Exception:
             continue
-        if rec.get('k') in strings:
+        raw_k = rec.get('k', '')
+        base_sid = rec.get('sid') or (raw_k.split('::', 1)[1] if isinstance(raw_k, str) and '::' in raw_k else raw_k)
+        if base_sid in strings:
             kept_lines.append(s)
         else:
             removed += 1
@@ -504,8 +496,9 @@ def compact_and_purge_tm(
 
     def _keep_ai(rec: dict) -> bool:
         k, zh = rec.get('k', ''), rec.get('zh', '')
-        src = strings[k]['s'] if k in strings else rec.get('s', '')
-        if prune_stale and k not in strings:
+        base_sid = rec.get('sid') or (k.split('::', 1)[1] if isinstance(k, str) and '::' in k else k)
+        src = strings[base_sid]['s'] if base_sid in strings else rec.get('s', '')
+        if prune_stale and base_sid not in strings:
             return False
         if not isinstance(zh, str) or not zh.strip():
             return False
@@ -750,13 +743,16 @@ def resolve_glossary_and_terms(
     term_overrides: dict,
     official_mem: dict | None = None,
     reuse_official_tm: bool = True,
+    extra_overrides: dict[str, str] | None = None,
+    use_builtin_overrides: bool = True,
 ) -> tuple[dict[str, str], list[tuple[re.Pattern, str, str]]]:
     """
-    Reconcile glossary against official_mem (when reuse_official_tm=True), BUILTIN_TERM_OVERRIDES,
+    Reconcile glossary against official_mem (when reuse_official_tm=True), tiered/curated overrides,
     and user TERM_OVERRIDES. Returns (exact_glossary_map, compiled_prompt_terms).
     """
     user_override_keys = {k.strip() for k in term_overrides if k.strip()}
-    override_keys = user_override_keys | set(BUILTIN_TERM_OVERRIDES)
+    base_curated = BUILTIN_TERM_OVERRIDES if use_builtin_overrides else {}
+    override_keys = user_override_keys | set(base_curated) | set(extra_overrides or {})
     merged = {}
     exact_map = {}
 
@@ -773,7 +769,7 @@ def resolve_glossary_and_terms(
             merged[en_s] = zh_s
             exact_map[en_s] = zh_s
 
-    for source_dict in (BUILTIN_TERM_OVERRIDES, term_overrides):
+    for source_dict in (base_curated, extra_overrides or {}, term_overrides):
         for en, zh in source_dict.items():
             en_s, zh_s = en.strip(), zh.strip()
             if en_s and zh_s:
@@ -786,6 +782,71 @@ def resolve_glossary_and_terms(
         if en_s.lower() not in _PROMPT_TERM_STOPWORDS or en_s in user_override_keys
     ]
     return exact_map, compiled
+
+
+def _clean_dict_kv(raw: dict) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        str(k).strip(): str(v).strip().replace('"', '“')
+        for k, v in raw.items()
+        if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
+    }
+
+
+def load_tiered_dictionaries(
+    zip_dicts: dict | None = None,
+    drive_dir: Path | None = None,
+    legacy_curated: dict[str, str] | None = None,
+) -> dict:
+    """Merge L1/L2/L3 static dictionaries from ZIP + Drive overrides + non-region legacy curated items."""
+    base = globals().get('ZIP_DICTIONARIES', {}) if zip_dicts is None else zip_dicts
+    l1 = _clean_dict_kv(base.get('L1', {})) if isinstance(base, dict) else {}
+    l2: dict[str, dict[str, str]] = {
+        r: _clean_dict_kv(d)
+        for r, d in ((base.get('L2') or {}).items() if isinstance(base, dict) else ())
+    }
+    l3: dict[str, dict[str, str]] = {
+        k: _clean_dict_kv(d)
+        for k, d in ((base.get('L3') or {}).items() if isinstance(base, dict) else ())
+    }
+
+    ddir = drive_dir if drive_dir is not None else globals().get('DICTIONARIES_DIR')
+    if isinstance(ddir, Path) and ddir.is_dir():
+        l1_p = ddir / 'L1_global.json'
+        if l1_p.is_file():
+            try:
+                l1.update(_clean_dict_kv(json.loads(l1_p.read_text(encoding='utf-8'))))
+            except Exception:
+                pass
+        for p in sorted((ddir / 'L2_region').glob('*.json')) if (ddir / 'L2_region').is_dir() else ():
+            try:
+                l2.setdefault(p.stem, {}).update(_clean_dict_kv(json.loads(p.read_text(encoding='utf-8'))))
+            except Exception:
+                pass
+        for p in sorted((ddir / 'L3_dlc').glob('*.json')) if (ddir / 'L3_dlc').is_dir() else ():
+            try:
+                l3.setdefault(p.stem, {}).update(_clean_dict_kv(json.loads(p.read_text(encoding='utf-8'))))
+            except Exception:
+                pass
+
+    regional_keys = {k for d in list(l2.values()) + list(l3.values()) for k in d}
+    curated_src = globals().get('BUILTIN_TERM_OVERRIDES', {}) if legacy_curated is None else legacy_curated
+    if curated_src:
+        if not l1 and not l2 and not l3:
+            l1.update(_clean_dict_kv(curated_src))
+        else:
+            for k, v in _clean_dict_kv(curated_src).items():
+                if k not in regional_keys and k not in l1:
+                    l1[k] = v
+    return {'L1': l1, 'L2': l2, 'L3': l3}
+
+
+def tm_key_for_item(sid: str, src: str, ctx_domain: str = '') -> str:
+    """Isolate TM keys by DLC domain for short/polysemous strings to prevent cross-DLC semantic bleed."""
+    if ctx_domain and needs_context_isolated_tm(src):
+        return f'{ctx_domain}::{sid}'
+    return sid
 
 
 def _is_short_upper_acronym(term: str) -> bool:
@@ -912,12 +973,40 @@ def compute_work_plan(
         return False
 
     active_overrides = term_overrides if term_overrides is not None else TERM_OVERRIDES
-    curated_exact_keys = set(BUILTIN_TERM_OVERRIDES) | {k.strip() for k in active_overrides if k.strip()}
+    user_override_keys = {k.strip() for k in active_overrides if k.strip()}
+    tiered_dicts = load_tiered_dictionaries(legacy_curated=BUILTIN_TERM_OVERRIDES)
     manual_map = load_manual_overrides(MANUAL_CSV, active_overrides)
     glossary_exact_map, prompt_terms = resolve_glossary_and_terms(
-        glossary, active_overrides, official_mem=official_mem, reuse_official_tm=reuse_official_tm
+        glossary, active_overrides, official_mem=official_mem, reuse_official_tm=reuse_official_tm,
+        extra_overrides=tiered_dicts['L1'], use_builtin_overrides=False,
     )
     match_terms = build_term_matcher(prompt_terms)
+
+    _stage1_station_terms: dict[str, str] = {}
+    _scoped_cache: dict[tuple[str, str], tuple[dict[str, str], object, dict[str, str], set[str]]] = {}
+
+    def scope_bundle_for(region: str, pak: str):
+        cache_k = (region, pak)
+        hit = _scoped_cache.get(cache_k)
+        if hit is not None:
+            return hit
+        scoped_ovr: dict[str, str] = {}
+        scoped_ovr.update(tiered_dicts['L1'])
+        scoped_ovr.update(tiered_dicts['L2'].get(region, {}))
+        scoped_ovr.update(tiered_dicts['L3'].get(pak, {}))
+        scoped_ovr.update(_stage1_station_terms)
+        scoped_ovr.update(active_overrides)
+        cur_keys = set(scoped_ovr) | user_override_keys
+        exact_m, comp = resolve_glossary_and_terms(
+            glossary, active_overrides, official_mem=official_mem, reuse_official_tm=reuse_official_tm,
+            extra_overrides=scoped_ovr, use_builtin_overrides=False,
+        )
+        bundle = (exact_m, build_term_matcher(comp), scoped_ovr, cur_keys)
+        _scoped_cache[cache_k] = bundle
+        return bundle
+
+    def match_terms_for(src_text: str, region: str = 'global', pak: str = '') -> dict[str, str]:
+        return scope_bundle_for(region, pak)[1](src_text)
 
     hist_ai, run_ai, sess_ai = load_jsonl_tm(AI_TM_PATH, run_tag, session_id)
     hist_sta, run_sta, sess_sta = load_jsonl_tm(STATION_TM_PATH, run_tag, session_id)
@@ -962,91 +1051,140 @@ def compute_work_plan(
         rejected_by_key[(kind, item_key)] = info
 
     resolved_strings: dict[str, str] = {}
+    resolved_scoped: dict[tuple[str, str], str] = {}
     resolved_layers: dict[str, str] = {}
     layer_counts = Counter()
+    item_meta: dict[str, tuple[str, str, str, str, str]] = {}  # work_id -> (sid, pak, region, ctx_label, tm_key)
+    isolated_extra_unresolved: list[str] = []
+
+    def _lookup_ai_tm(tm_map: dict[str, str], tm_k: str, sid: str, allow_global_fallback: bool) -> str | None:
+        if tm_k in tm_map:
+            return tm_map[tm_k]
+        if allow_global_fallback and sid in tm_map:
+            return tm_map[sid]
+        return None
 
     for sid in selected_sids:
-        src = strings[sid]['s']
+        rec = strings[sid]
+        src = rec['s']
+        ns_hint = rec.get('ns', '')
+        paks = rec.get('paks') or ['global']
         forced = is_forced_sid(sid)
-        if src in manual_map and is_valid_translation(src, manual_map[src]):
-            resolved_strings[sid] = manual_map[src]
-            resolved_layers[sid] = 'manual_override'
-            layer_counts['manual_override'] += 1
-            continue
-        if src in BUILTIN_TERM_OVERRIDES and is_valid_translation(src, BUILTIN_TERM_OVERRIDES[src]):
-            if sid in active_ai and not _tm_accepts(src, active_ai[sid], 'general'):
-                _record_rejected('ai', sid, src, active_ai[sid], 'general')
-            elif reuse_drive_tm and not forced and sid in hist_ai and not _tm_accepts(src, hist_ai[sid], 'general'):
-                _record_rejected('ai', sid, src, hist_ai[sid], 'general')
-            resolved_strings[sid] = BUILTIN_TERM_OVERRIDES[src]
-            resolved_layers[sid] = 'curated_override'
-            layer_counts['curated_override'] += 1
-            continue
-        if sid in active_ai:
-            if _tm_accepts(src, active_ai[sid], 'general'):
-                resolved_strings[sid] = active_ai[sid]
-                resolved_layers[sid] = 'resume_current_run'
-                layer_counts['resume_current_run'] += 1
-                continue
-            _record_rejected('ai', sid, src, active_ai[sid], 'general')
-        elif reuse_drive_tm and not forced and sid in hist_ai:
-            if _tm_accepts(src, hist_ai[sid], 'general'):
-                resolved_strings[sid] = hist_ai[sid]
-                resolved_layers[sid] = 'drive_tm'
-                layer_counts['drive_tm'] += 1
-                continue
-            _record_rejected('ai', sid, src, hist_ai[sid], 'general')
+        is_iso = needs_context_isolated_tm(src)
+        allow_global = not (is_iso and (len(paks) > 1 or (is_polysemous_ctx_term(src) and len(src.split()) <= 2)))
 
-        if use_imported_paks and not forced and sid in imported_text_mem and is_valid_translation(src, imported_text_mem[sid]):
-            resolved_strings[sid] = imported_text_mem[sid]
-            resolved_layers[sid] = 'imported_pak_mem'
-            layer_counts['imported_pak_mem'] += 1
-        elif use_imported_paks and not forced and sid in imported_full_sids:
-            resolved_layers[sid] = 'imported_pak_key_covered'
-            layer_counts['imported_pak_key_covered'] += 1
-        elif use_glossary_exact and not forced and src in curated_exact_keys and src in glossary_exact_map and is_valid_translation(src, glossary_exact_map[src]):
-            resolved_strings[sid] = glossary_exact_map[src]
-            resolved_layers[sid] = 'glossary_exact'
-            layer_counts['glossary_exact'] += 1
-        elif reuse_official_tm and not forced and sid in official_mem and _tm_accepts(src, official_mem[sid], 'general') and not _official_is_station_suffixed(src, official_mem[sid], glossary_exact_map):
-            resolved_strings[sid] = official_mem[sid]
-            resolved_layers[sid] = 'official_mem'
-            layer_counts['official_mem'] += 1
-        elif use_glossary_exact and not forced and src in glossary_exact_map and is_valid_translation(src, glossary_exact_map[src]):
-            resolved_strings[sid] = glossary_exact_map[src]
-            resolved_layers[sid] = 'glossary_exact'
-            layer_counts['glossary_exact'] += 1
+        pak_slots = [paks[0]]
+        if is_iso and len(paks) > 1:
+            for p_extra in paks[1:]:
+                if p_extra not in pak_slots:
+                    pak_slots.append(p_extra)
 
-    # Stage 1: Service decomposition (prefix-required)
+        for idx_p, pak_name in enumerate(pak_slots):
+            region, ctx_domain, ctx_label = infer_pak_region_context([pak_name], ns_hint)
+            work_id = sid if idx_p == 0 else f'{ctx_domain}::{sid}'
+            tm_k = tm_key_for_item(sid, src, ctx_domain)
+            item_meta[work_id] = (sid, pak_name, region, ctx_label, tm_k)
+            scoped_exact_m, _, scoped_ovr, scoped_cur_keys = scope_bundle_for(region, pak_name)
+
+            zh_hit = None
+            layer_hit = None
+
+            if src in manual_map and is_valid_translation(src, manual_map[src]):
+                zh_hit, layer_hit = manual_map[src], 'manual_override'
+            elif src in scoped_ovr and is_valid_translation(src, scoped_ovr[src]):
+                cached_act = _lookup_ai_tm(active_ai, tm_k, sid, allow_global)
+                cached_hist = _lookup_ai_tm(hist_ai, tm_k, sid, allow_global)
+                if cached_act is not None and not _tm_accepts(src, cached_act, 'general'):
+                    _record_rejected('ai', work_id, src, cached_act, 'general')
+                elif reuse_drive_tm and not forced and cached_hist is not None and not _tm_accepts(src, cached_hist, 'general'):
+                    _record_rejected('ai', work_id, src, cached_hist, 'general')
+                zh_hit, layer_hit = scoped_ovr[src], 'curated_override'
+            else:
+                cached_act = _lookup_ai_tm(active_ai, tm_k, sid, allow_global)
+                if cached_act is not None:
+                    if _tm_accepts(src, cached_act, 'general'):
+                        zh_hit, layer_hit = cached_act, 'resume_current_run'
+                    else:
+                        _record_rejected('ai', work_id, src, cached_act, 'general')
+                elif reuse_drive_tm and not forced:
+                    cached_hist = _lookup_ai_tm(hist_ai, tm_k, sid, allow_global)
+                    if cached_hist is not None:
+                        if _tm_accepts(src, cached_hist, 'general'):
+                            zh_hit, layer_hit = cached_hist, 'drive_tm'
+                        else:
+                            _record_rejected('ai', work_id, src, cached_hist, 'general')
+
+                if zh_hit is None:
+                    if use_imported_paks and not forced and sid in imported_text_mem and is_valid_translation(src, imported_text_mem[sid]):
+                        zh_hit, layer_hit = imported_text_mem[sid], 'imported_pak_mem'
+                    elif use_imported_paks and not forced and sid in imported_full_sids:
+                        layer_hit = 'imported_pak_key_covered'
+                    elif use_glossary_exact and not forced and src in scoped_cur_keys and src in scoped_exact_m and is_valid_translation(src, scoped_exact_m[src]):
+                        zh_hit, layer_hit = scoped_exact_m[src], 'glossary_exact'
+                    elif reuse_official_tm and not forced and sid in official_mem and _tm_accepts(src, official_mem[sid], 'general') and not _official_is_station_suffixed(src, official_mem[sid], scoped_exact_m):
+                        zh_hit, layer_hit = official_mem[sid], 'official_mem'
+                    elif use_glossary_exact and not forced and src in scoped_exact_m and is_valid_translation(src, scoped_exact_m[src]):
+                        zh_hit, layer_hit = scoped_exact_m[src], 'glossary_exact'
+                    else:
+                        form_zh = try_compose_formation(src, scoped_exact_m)
+                        if form_zh and _tm_accepts(src, form_zh, 'general'):
+                            zh_hit, layer_hit = form_zh, 'formation_composed'
+
+            if zh_hit is not None:
+                resolved_scoped[(pak_name, sid)] = zh_hit
+                if idx_p == 0:
+                    resolved_strings[sid] = zh_hit
+            if idx_p == 0 and layer_hit is not None:
+                resolved_layers[sid] = layer_hit
+                layer_counts[layer_hit] += 1
+            elif idx_p > 0 and layer_hit is None:
+                isolated_extra_unresolved.append(work_id)
+
+    # Stage 1: Service + Track/Platform/Siding/Portal atomic decomposition
     unresolved = [sid for sid in selected_sids if sid not in resolved_layers]
     decomposed: dict[str, dict] = {}
+    decomposed_tracks: dict[str, dict] = {}
     station_texts: dict[str, str] = {}
     station_forced: dict[str, bool] = {}
+    station_scopes: dict[str, tuple[str, str, str]] = {}
 
     for sid in unresolved:
-        parts = decompose_service(strings[sid]['s'])
-        if parts is None:
-            continue
-        decomposed[sid] = parts
+        _, pak_name, region, ctx_label, _ = item_meta[sid]
+        src = strings[sid]['s']
         forced = is_forced_sid(sid)
-        for ep in (parts['origin'], parts['destination']):
-            ep_id = text_sha16(ep)
-            station_texts[ep_id] = ep
-            station_forced[ep_id] = station_forced.get(ep_id, False) or forced
+        parts = decompose_service(src)
+        if parts is not None:
+            decomposed[sid] = parts
+            for ep in (parts['origin'], parts['destination']):
+                ep_id = text_sha16(ep)
+                station_texts[ep_id] = ep
+                station_forced[ep_id] = station_forced.get(ep_id, False) or forced
+                station_scopes.setdefault(ep_id, (region, pak_name, ctx_label))
+            continue
+        t_parts = decompose_location_track(src)
+        if t_parts is not None:
+            decomposed_tracks[sid] = t_parts
+            for pl in t_parts.get('places', ()):
+                ep_id = text_sha16(pl)
+                station_texts[ep_id] = pl
+                station_forced[ep_id] = station_forced.get(ep_id, False) or forced
+                station_scopes.setdefault(ep_id, (region, pak_name, ctx_label))
 
     station_resolved: dict[str, str] = {}
     station_queue: list[str] = []
     for ep_id, ep in sorted(station_texts.items()):
         forced = station_forced[ep_id]
+        st_reg, st_pak, _ = station_scopes[ep_id]
+        st_exact_m, _, st_ovr, st_cur_keys = scope_bundle_for(st_reg, st_pak)
         if ep in manual_map and is_valid_translation(ep, manual_map[ep]):
             station_resolved[ep_id] = manual_map[ep]
             continue
-        if ep in BUILTIN_TERM_OVERRIDES and is_valid_translation(ep, BUILTIN_TERM_OVERRIDES[ep]):
+        if ep in st_ovr and is_valid_translation(ep, st_ovr[ep]):
             if ep_id in active_sta and not _tm_accepts(ep, active_sta[ep_id], 'station'):
                 _record_rejected('station', ep_id, ep, active_sta[ep_id], 'station')
             elif reuse_drive_tm and not forced and ep_id in hist_sta and not _tm_accepts(ep, hist_sta[ep_id], 'station'):
                 _record_rejected('station', ep_id, ep, hist_sta[ep_id], 'station')
-            station_resolved[ep_id] = BUILTIN_TERM_OVERRIDES[ep]
+            station_resolved[ep_id] = st_ovr[ep]
             continue
         if ep_id in active_sta:
             if _tm_accepts(ep, active_sta[ep_id], 'station'):
@@ -1061,12 +1199,12 @@ def compute_work_plan(
 
         if use_imported_paks and not forced and ep_id in imported_text_mem and is_valid_translation(ep, imported_text_mem[ep_id]):
             station_resolved[ep_id] = imported_text_mem[ep_id]
-        elif use_glossary_exact and not forced and ep in curated_exact_keys and ep in glossary_exact_map and is_valid_translation(ep, glossary_exact_map[ep]):
-            station_resolved[ep_id] = glossary_exact_map[ep]
-        elif reuse_official_tm and not forced and ep_id in official_mem and _tm_accepts(ep, official_mem[ep_id], 'station') and not _official_is_station_suffixed(ep, official_mem[ep_id], glossary_exact_map):
+        elif use_glossary_exact and not forced and ep in st_cur_keys and ep in st_exact_m and is_valid_translation(ep, st_exact_m[ep]):
+            station_resolved[ep_id] = st_exact_m[ep]
+        elif reuse_official_tm and not forced and ep_id in official_mem and _tm_accepts(ep, official_mem[ep_id], 'station') and not _official_is_station_suffixed(ep, official_mem[ep_id], st_exact_m):
             station_resolved[ep_id] = official_mem[ep_id]
-        elif use_glossary_exact and not forced and ep in glossary_exact_map and is_valid_translation(ep, glossary_exact_map[ep]):
-            station_resolved[ep_id] = glossary_exact_map[ep]
+        elif use_glossary_exact and not forced and ep in st_exact_m and is_valid_translation(ep, st_exact_m[ep]):
+            station_resolved[ep_id] = st_exact_m[ep]
         else:
             station_queue.append(ep_id)
 
@@ -1078,12 +1216,42 @@ def compute_work_plan(
             res = assemble_service(strings[sid]['s'], parts, o_zh, d_zh)
             if res and _tm_accepts(strings[sid]['s'], res, 'general'):
                 resolved_strings[sid] = res
+                resolved_scoped[(item_meta[sid][1], sid)] = res
                 resolved_layers[sid] = 'service_assembled'
                 assembled_count += 1
     layer_counts['service_assembled'] += assembled_count
 
+    track_assembled_count = 0
+    for sid, t_parts in list(decomposed_tracks.items()):
+        place_map = {pl: station_resolved[text_sha16(pl)] for pl in t_parts.get('places', ()) if text_sha16(pl) in station_resolved}
+        if len(place_map) == len(t_parts.get('places', ())):
+            res = assemble_location_track(strings[sid]['s'], t_parts, place_map)
+            if res and _tm_accepts(strings[sid]['s'], res, 'general'):
+                resolved_strings[sid] = res
+                resolved_scoped[(item_meta[sid][1], sid)] = res
+                resolved_layers[sid] = 'track_assembled'
+                track_assembled_count += 1
+    if track_assembled_count:
+        layer_counts['track_assembled'] += track_assembled_count
+
+    def add_stage1_station_terms(ep_zh_map: dict[str, str]) -> None:
+        added = False
+        for ep_id, zh in ep_zh_map.items():
+            ep = station_texts.get(ep_id, '').strip()
+            zh_s = (zh or '').strip()
+            if len(ep) >= 4 and ep.lower() not in _PROMPT_TERM_STOPWORDS and HAN.search(zh_s) and _stage1_station_terms.get(ep) != zh_s:
+                _stage1_station_terms[ep] = zh_s
+                added = True
+        if added:
+            _scoped_cache.clear()
+
+    add_stage1_station_terms(station_resolved)
+
     # Stage 2: Template compression (optional; skipped when USE_TEMPLATE_COMPRESSION=False for higher quality)
-    remaining_after_svc = [sid for sid in unresolved if sid not in resolved_layers and sid not in decomposed]
+    remaining_after_svc = [
+        sid for sid in unresolved
+        if sid not in resolved_layers and sid not in decomposed and sid not in decomposed_tracks
+    ]
     tpl_plans: dict[str, dict] = {}
     tpl_groups: dict[str, list[str]] = {}
     tpl_queue: list[str] = []
@@ -1093,7 +1261,8 @@ def compute_work_plan(
         tpl_groups_all: dict[str, list[str]] = defaultdict(list)
         for sid in remaining_after_svc:
             rec = strings[sid]
-            matched_terms = match_terms(rec['s'])
+            _, pak_n, reg_n, _, _ = item_meta[sid]
+            matched_terms = match_terms_for(rec['s'], reg_n, pak_n)
             plan = make_template(rec['s'], rec.get('de', '') if use_german_ref_tpl else '', matched_terms)
             if plan is not None:
                 tpl_plans[sid] = plan
@@ -1123,6 +1292,7 @@ def compute_work_plan(
                 restored = restore_template(strings[sid]['s'], tpl_plans[sid]['literals'], zh_pat)
                 if restored:
                     resolved_strings[sid] = restored
+                    resolved_scoped[(item_meta[sid][1], sid)] = restored
                     resolved_layers[sid] = 'template_expanded'
                     tpl_expanded_count += 1
         layer_counts['template_expanded'] += tpl_expanded_count
@@ -1131,11 +1301,12 @@ def compute_work_plan(
     individual_queue = [
         sid for sid in remaining_after_svc
         if sid not in resolved_layers and sid not in tpl_queued_sids
-    ]
+    ] + isolated_extra_unresolved
 
     return {
         'selected_sids': selected_sids,
         'resolved': resolved_strings,
+        'resolved_scoped': resolved_scoped,
         'resolved_layers': resolved_layers,
         'layer_counts': layer_counts,
         'rejected_cache': rejected_cache,
@@ -1146,6 +1317,11 @@ def compute_work_plan(
         'imported_text_mem': imported_text_mem,
         'manual_map': manual_map,
         'glossary_exact_map': glossary_exact_map,
+        'tiered_dicts': tiered_dicts,
+        'scope_bundle_for': scope_bundle_for,
+        'match_terms_for': match_terms_for,
+        'add_stage1_station_terms': add_stage1_station_terms,
+        'item_meta': item_meta,
         'hist_ai': hist_ai,
         'active_ai': active_ai,
         'hist_sta': hist_sta,
@@ -1155,7 +1331,9 @@ def compute_work_plan(
         'forced_set': forced_set,
         'force_all': force_all,
         'decomposed': decomposed,
+        'decomposed_tracks': decomposed_tracks,
         'station_texts': station_texts,
+        'station_scopes': station_scopes,
         'station_resolved': station_resolved,
         'station_queue': station_queue,
         'tpl_plans': tpl_plans,
@@ -1566,8 +1744,9 @@ def execute_translation_plan(
         term_overrides=term_overrides,
         repak_bin=repak_bin,
     )
-    prompt_terms = plan['prompt_terms']
-    match_terms = plan['match_terms']
+    match_terms_for = plan['match_terms_for']
+    item_meta = plan['item_meta']
+    station_scopes = plan['station_scopes']
     rejected_by_key = plan['rejected_by_key']
 
     def _gate(src_text: str, zh_text: str, mode: str) -> bool:
@@ -1578,9 +1757,10 @@ def execute_translation_plan(
         @memoize_row_builder
         def _sta_row(ep_id, pos):
             ep = plan['station_texts'][ep_id]
+            st_reg, st_pak, st_ctx = station_scopes.get(ep_id, ('global', '', 'GLOBAL'))
             masked, saved = mask_protected(ep)
-            row = {'id': pos, 'src': masked}
-            terms = match_terms(ep)
+            row = {'id': pos, 'ctx': st_ctx, 'src': masked}
+            terms = match_terms_for(ep, st_reg, st_pak)
             if terms:
                 row['terms'] = terms
             rej = rejected_by_key.get(('station', ep_id))
@@ -1640,6 +1820,20 @@ def execute_translation_plan(
             res = assemble_service(strings[sid]['s'], parts, o_zh, d_zh)
             if res and _gate(strings[sid]['s'], res, 'general'):
                 plan['resolved'][sid] = res
+                plan['resolved_scoped'][(item_meta[sid][1], sid)] = res
+
+    for sid, t_parts in plan['decomposed_tracks'].items():
+        if sid in plan['resolved']:
+            continue
+        place_map = {pl: plan['station_resolved'][text_sha16(pl)] for pl in t_parts.get('places', ()) if text_sha16(pl) in plan['station_resolved']}
+        if len(place_map) == len(t_parts.get('places', ())):
+            res = assemble_location_track(strings[sid]['s'], t_parts, place_map)
+            if res and _gate(strings[sid]['s'], res, 'general'):
+                plan['resolved'][sid] = res
+                plan['resolved_scoped'][(item_meta[sid][1], sid)] = res
+
+    # Stage 1 -> Stage 3 feedback: inject translated station names into Stage 3 scoped term matchers
+    plan['add_stage1_station_terms'](plan['station_resolved'])
 
     # Stage 2: Template Representatives
     tpl_fallback = []
@@ -1690,32 +1884,37 @@ def execute_translation_plan(
                 if sid not in plan['resolved']:
                     tpl_fallback.append(sid)
 
-    # Stage 3: Individual Strings + Fallbacks + AI Repairs
-    stage3_queue = [sid for sid in (plan['individual_queue'] + tpl_fallback) if sid not in plan['resolved'] and sid not in plan['resolved_layers']]
-    for sid in plan['decomposed']:
-        if sid not in plan['resolved'] and sid not in plan['resolved_layers'] and sid not in stage3_queue:
+    # Stage 3: Individual Strings + Fallbacks + AI Repairs (stem-clustered + ctx-isolated TM)
+    stage3_queue = [
+        wid for wid in (plan['individual_queue'] + tpl_fallback)
+        if wid in item_meta and (item_meta[wid][1], item_meta[wid][0]) not in plan['resolved_scoped']
+    ]
+    for sid in list(plan['decomposed']) + list(plan['decomposed_tracks']):
+        if sid in item_meta and (item_meta[sid][1], sid) not in plan['resolved_scoped'] and sid not in stage3_queue:
             stage3_queue.append(sid)
 
     if stage3_queue:
         use_german_ref = bool(globals().get('USE_GERMAN_REF', False))
 
         @memoize_row_builder
-        def _ind_row(sid, pos):
+        def _ind_row(wid, pos):
+            sid, pak_name, region, ctx_label, _tm_k = item_meta[wid]
             rec = strings[sid]
             masked, saved = mask_protected(rec['s'])
-            row = {'id': pos, 'src': masked}
+            row = {'id': pos, 'ctx': ctx_label, 'src': masked}
             if use_german_ref and rec.get('de'):
                 row['ref'] = rec['de']
-            terms = match_terms(rec['s'])
+            terms = match_terms_for(rec['s'], region, pak_name)
             if terms:
                 row['terms'] = terms
-            rej = rejected_by_key.get(('ai', sid))
+            rej = rejected_by_key.get(('ai', wid)) or rejected_by_key.get(('ai', sid))
             if rej:
                 row['prev_bad'] = rej['prev_bad']
                 row['defect'] = rej['defect']
             return row, saved
 
-        def _ind_val(sid, zh, saved):
+        def _ind_val(wid, zh, saved):
+            sid = item_meta[wid][0]
             src = strings[sid]['s']
             unmasked = unmask_protected(zh, saved)
             if not unmasked:
@@ -1723,22 +1922,36 @@ def execute_translation_plan(
             unmasked = normalize_zh_punctuation(src, unmasked)
             return unmasked if _gate(src, unmasked, 'general') else None
 
-        def _ind_fb(sid, bad_zh):
+        def _ind_fb(wid, bad_zh):
+            sid = item_meta[wid][0]
             return describe_defects(strings[sid]['s'], bad_zh) or '上次译文未通过占位符、数字或完整度校验，请完整准确重译'
 
         def _ind_worker(batch, sys_prompt):
             ans = translate_with_bisect(batch, _ind_row, _ind_val, sys_prompt, endpoint_url, model_name, req_headers, feedback_fn=_ind_fb)
             now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
-            append_jsonl_tm(
-                AI_TM_PATH,
-                [{'k': sid, 's': strings[sid]['s'], 'zh': zh, 'run': run_tag, 'sess': session_id, 'model': model_name, 'ts': now_iso}
-                 for sid, zh in ans.items()],
-            )
+            recs_out = []
+            for wid, zh in ans.items():
+                sid, pak_name, _reg, _lbl, tm_k = item_meta[wid]
+                recs_out.append({
+                    'k': tm_k, 'sid': sid, 'ctx': pak_name,
+                    's': strings[sid]['s'], 'zh': zh,
+                    'run': run_tag, 'sess': session_id, 'model': model_name, 'ts': now_iso,
+                })
+            append_jsonl_tm(AI_TM_PATH, recs_out)
             with _TM_LOCK:
-                plan['resolved'].update(ans)
+                for wid, zh in ans.items():
+                    sid, pak_name, _reg, _lbl, _tm_k = item_meta[wid]
+                    plan['resolved_scoped'][(pak_name, sid)] = zh
+                    if wid == sid:
+                        plan['resolved'][sid] = zh
 
-        ind_repair = [sid for sid in stage3_queue if ('ai', sid) in rejected_by_key]
-        ind_fresh = [sid for sid in stage3_queue if ('ai', sid) not in rejected_by_key]
+        def _stem_sort_key(wid: str):
+            sid, pak_name, region, _lbl, _tm_k = item_meta[wid]
+            src = strings[sid]['s']
+            return (region, pak_name, clustering_stem_key(src), src.lower())
+
+        ind_repair = sorted([wid for wid in stage3_queue if ('ai', wid) in rejected_by_key or ('ai', item_meta[wid][0]) in rejected_by_key], key=_stem_sort_key)
+        ind_fresh = sorted([wid for wid in stage3_queue if ('ai', wid) not in rejected_by_key and ('ai', item_meta[wid][0]) not in rejected_by_key], key=_stem_sort_key)
         try:
             for q_ids, prompt_use, label in (
                 (ind_repair, SYSTEM_REPAIR, '3/3 返修缺陷译文'),
@@ -1853,10 +2066,9 @@ def run_audit_and_repair(
 
 
 SYSTEM_CRITIC = (
-    '你是《模拟火车世界 7》资深铁路本地化审校员。逐条对照原文 src（可选 ref 为官方德文参考，冲突时以 src 为准）与当前译文 cur：\n'
-    '检查：1) 漏译整句、定语或数字；2) 语境误译（HEADLIGHTS=前照灯非标志灯、车载 Switches 页=开关非道岔、MU=重联、Cab=司机室、Cross City=伯明翰跨城线、Southeastern=东南铁路非东南高铁线、between A and B 应译“在 A 与 B 之间运行”并禁用“往返于/往返……之间”、special service=专列、R.M.T.=皇家邮政货运站、ECS service=空车回送列车、左右翻反）；'
-    '机车牌卡须用“运营商/品牌+涂装中文+型号+型[机车/动车组]”（Freightliner 译“福莱特莱纳”，London Gateway Frghtliner 译“伦敦门户港货运集装箱站”，GBRf/EWS/DRS 直接保留简称，私营运营商后不叠写“英铁”）或冷门代号原样保留 `Class ...`（禁 `375/3 型 SEB` 及“奥地利联邦铁路”）；\n'
-    '3) 译文须流畅地道：删去“在我们能……之前”“在某地受阻”等直译翻译腔及冗余英文括号注释，裸留外文词、人名地名与 hint 冲突或生硬机翻（如“空载的伦敦地铁列车”改作“伦敦地铁空车”）。\n'
+    '你是《模拟火车世界 7》铁路本地化审校员。对照语境 ctx、术语 terms、原文 src（可选 ref 冲突时以 src 为准）与当前译文 cur：\n'
+    '重点核查：1) 漏译整句/定语/数字；2) 控制与反义陷阱（Unisolate=解除隔离、Deactivate=关闭停用、Up/Down、Left/Right、Left Bumper=左肩键、Low Cool=制冷低档、Shoes=受电靴、AC=交流电/空调按 ctx 区分）；'
+    '3) 软告警提示 hint（如裸留外文词或冗余英文括号）；4) 生硬翻译腔。\n'
     '若 cur 已准确自然：ok=true，zh 原样返回 cur，note 留空。仅当确有错误或可明显改善时设 ok=false，zh 输出修正后简体中文（禁半角 "，原样保留 ⟦T数字⟧），note 简述原因。'
 )
 
@@ -1914,7 +2126,7 @@ def llm_review_batch(
     )
     user_content = json.dumps(items, ensure_ascii=False)
     if thinking_on:
-        chat_kwargs = {'enable_thinking': True, 'reasoning_effort': effort}
+        chat_kwargs = {'enable_thinking': True} if 'gemma' in model_name.lower() else {'enable_thinking': True, 'reasoning_effort': effort}
         temp = float(globals().get('AI_REVIEW_TEMPERATURE', 0.6)) if temperature is None else temperature
         tp = float(globals().get('AI_REVIEW_TOP_P', 0.95)) if top_p is None else top_p
         max_toks = 2800
@@ -2015,21 +2227,26 @@ def select_ai_review_candidates(
     plan: dict,
     strings: dict,
     *,
-    scope: str = 'prose',
+    scope: str = 'risky',
     min_chars: int = 55,
     min_words: int = 8,
     skip_done: bool = True,
     done_path: Path | None = None,
 ) -> tuple[list[str], dict[str, list[str]], dict[str, list[str]]]:
-    """Select candidate sids for pass-2 AI Critic Review and gather per-sid QA/station-drift hints."""
+    """Select candidate sids/work_ids for pass-2 AI Critic Review and gather per-item QA/station-drift hints."""
     canonical_stations = {}
-    for en, zh in BUILTIN_TERM_OVERRIDES.items():
-        if en in (
-            'Strood', 'Marlow', 'Stockport', 'Henley-on-Thames', 'Carlisle N.Y.',
-            'Carlisle New Yard', 'Grain Oil Terminal', 'West Coast Main Line',
-            'WCML', 'Cross City', 'Stará Paka', 'Liberec', 'Malá Skála', 'Železný Brod', 'Košťálov',
-        ):
+    tiered = plan.get('tiered_dicts', {})
+    for en, zh in (tiered.get('L1') or {}).items():
+        if len(en) >= 5 and HAN.search(zh):
             canonical_stations[en] = zh
+    for reg_dict in (tiered.get('L2') or {}).values():
+        for en, zh in reg_dict.items():
+            if len(en) >= 5 and HAN.search(zh) and '型' not in zh:
+                canonical_stations[en] = zh
+    for dlc_dict in (tiered.get('L3') or {}).values():
+        for en, zh in dlc_dict.items():
+            if len(en) >= 5 and HAN.search(zh):
+                canonical_stations[en] = zh
     for ep_id, ep in plan['station_texts'].items():
         if ep_id in plan['station_resolved']:
             canonical_stations[ep] = plan['station_resolved'][ep_id]
@@ -2037,16 +2254,24 @@ def select_ai_review_candidates(
     drift_map = find_station_consistency_issues(plan['resolved'], strings, canonical_stations)
     done_set = load_review_done(done_path) if skip_done else set()
 
+    item_meta = plan.get('item_meta', {})
+    resolved_scoped = plan.get('resolved_scoped', {})
+    work_ids = list(plan['selected_sids']) + [wid for wid in item_meta if '::' in wid]
+
     candidates: list[str] = []
     hints_by_sid: dict[str, list[str]] = {}
-    for sid in plan['selected_sids']:
-        if sid not in plan['resolved']:
+    for wid in work_ids:
+        if wid in item_meta:
+            sid, pak_name, _reg, _lbl, tm_k = item_meta[wid]
+        else:
+            sid, pak_name, tm_k = wid, '', wid
+        cur = resolved_scoped.get((pak_name, sid), plan['resolved'].get(sid))
+        if cur is None:
             continue
-        if plan['resolved_layers'].get(sid) in ('manual_override', 'curated_override'):
+        if wid == sid and plan['resolved_layers'].get(sid) in ('manual_override', 'curated_override', 'track_assembled', 'formation_composed'):
             continue
         src = strings[sid]['s']
-        cur = plan['resolved'][sid]
-        if skip_done and (sid, text_sha16(cur)) in done_set:
+        if skip_done and ((tm_k, text_sha16(cur)) in done_set or (wid == sid and (sid, text_sha16(cur)) in done_set)):
             continue
 
         soft = audit_translation(src, cur)
@@ -2056,6 +2281,8 @@ def select_ai_review_candidates(
 
         if scope == 'flagged':
             include = is_flagged
+        elif scope == 'risky':
+            include = is_flagged or is_high_risk_review_item(src)
         elif scope == 'prose':
             is_prefixed_title = is_prefixed_non_service_title(src)
             is_prose = is_natural_prose_for_review(src, min_chars=min_chars, min_words=min_words)
@@ -2064,16 +2291,16 @@ def select_ai_review_candidates(
         elif scope == 'all':
             include = is_flagged or (not is_service)
         else:
-            raise ValueError(f'无效的 AI_REVIEW_SCOPE: {scope!r} (可选 prose / flagged / all)')
+            raise ValueError(f'无效的 AI_REVIEW_SCOPE: {scope!r} (可选 risky / prose / flagged / all)')
 
         if not include:
             continue
-        candidates.append(sid)
+        candidates.append(wid)
         hints = list(drifts)
         if soft:
             hints.append('规则告警: ' + '|'.join(soft))
         if hints:
-            hints_by_sid[sid] = hints
+            hints_by_sid[wid] = hints
     return candidates, hints_by_sid, drift_map
 
 
@@ -2165,7 +2392,7 @@ def run_ai_review(
     tqdm_cls=None,
 ) -> dict:
     """Opt-in Pass-2 AI Critic Review: inspects existing translations in context and fixes semantic/contextual errors safely."""
-    r_scope = review_scope or globals().get('AI_REVIEW_SCOPE', 'prose')
+    r_scope = review_scope or globals().get('AI_REVIEW_SCOPE', 'risky')
     r_min_chars = int(globals().get('AI_REVIEW_MIN_CHARS', 55) if min_chars is None else min_chars)
     r_min_words = int(globals().get('AI_REVIEW_MIN_WORDS', 8) if min_words is None else min_words)
     r_batch = int(globals().get('AI_REVIEW_BATCH_ROWS', 4) if batch_rows is None else batch_rows)
@@ -2195,7 +2422,7 @@ def run_ai_review(
         plan, strings, scope=r_scope, min_chars=r_min_chars, min_words=r_min_words, skip_done=r_skip
     )
     print(
-        f'[AI二审启动] scope={r_scope} | thinking={r_effort if r_thinking_on else "off"} | '
+        f'[AI二审启动] model={model_name} | scope={r_scope} | thinking={r_effort if r_thinking_on else "off"} | '
         f'batch={r_batch} | 待审校 {len(candidates):,} 条 (地名统一提醒 {len(drift_map):,} 条)...'
     )
 
@@ -2203,27 +2430,31 @@ def run_ai_review(
     reviewed_total = 0
 
     if candidates:
-        match_terms = plan['match_terms']
+        match_terms_for = plan['match_terms_for']
+        item_meta = plan['item_meta']
+        resolved_scoped = plan['resolved_scoped']
         use_german_ref = bool(globals().get('USE_GERMAN_REF', False))
 
         @memoize_row_builder
-        def _rev_row(sid, pos):
+        def _rev_row(wid, pos):
+            sid, pak_name, region, ctx_label, _tm_k = item_meta[wid]
             rec = strings[sid]
             src_masked, src_saved = mask_protected(rec['s'])
-            cur_raw = plan['resolved'][sid]
+            cur_raw = resolved_scoped.get((pak_name, sid), plan['resolved'][sid])
             cur_masked, _ = mask_protected(cur_raw)
-            row = {'id': pos, 'src': src_masked, 'cur': cur_masked}
+            row = {'id': pos, 'ctx': ctx_label, 'src': src_masked, 'cur': cur_masked}
             if use_german_ref and rec.get('de'):
                 row['ref'] = rec['de']
-            terms = match_terms(rec['s'])
+            terms = match_terms_for(rec['s'], region, pak_name)
             if terms:
                 row['terms'] = terms
-            if sid in hints_by_sid:
-                row['hint'] = '；'.join(hints_by_sid[sid])
+            if wid in hints_by_sid:
+                row['hint'] = '；'.join(hints_by_sid[wid])
             return row, (src_saved, cur_raw)
 
-        def _rev_val(sid, res, tok):
+        def _rev_val(wid, res, tok):
             src_saved, cur_raw = tok
+            sid = item_meta[wid][0]
             src = strings[sid]['s']
             if res['ok']:
                 return {'ok': True, 'zh': cur_raw, 'note': ''}
@@ -2263,18 +2494,19 @@ def run_ai_review(
             tm_updates = []
             done_records = []
             local_changes = []
-            for sid, res in ans.items():
+            for wid, res in ans.items():
+                sid, pak_name, _reg, _lbl, tm_k = item_meta[wid]
                 final_zh = res['zh']
-                done_records.append({'k': sid, 'h': text_sha16(final_zh), 'ok': res['ok'], 'run': run_tag, 'ts': now_iso})
+                done_records.append({'k': tm_k, 'h': text_sha16(final_zh), 'ok': res['ok'], 'run': run_tag, 'ts': now_iso})
                 if not res['ok']:
-                    old_zh = plan['resolved'][sid]
+                    old_zh = resolved_scoped.get((pak_name, sid), plan['resolved'][sid])
                     tm_updates.append({
-                        'k': sid, 's': strings[sid]['s'], 'zh': final_zh,
+                        'k': tm_k, 'sid': sid, 'ctx': pak_name, 's': strings[sid]['s'], 'zh': final_zh,
                         'stage': 'ai_review', 'note': res['note'],
                         'run': run_tag, 'sess': session_id, 'model': model_name, 'ts': now_iso,
                     })
                     local_changes.append({
-                        'sid': sid, 'note': res['note'],
+                        'sid': sid, 'ctx': pak_name, 'note': res['note'],
                         'source': strings[sid]['s'], 'old_zh': old_zh, 'new_zh': final_zh,
                     })
             if tm_updates:
@@ -2285,7 +2517,12 @@ def run_ai_review(
                 reviewed_total += len(ans)
                 changes.extend(local_changes)
 
-        batches = list(make_batches(candidates, _rev_row, r_batch, max_chars=1400))
+        def _rev_sort_key(wid: str):
+            sid, pak_name, region, _lbl, _tm_k = item_meta[wid]
+            src = strings[sid]['s']
+            return (region, pak_name, clustering_stem_key(src), src.lower())
+
+        batches = list(make_batches(sorted(candidates, key=_rev_sort_key), _rev_row, r_batch, max_chars=1400))
         try:
             if r_thinking_on and batches:
                 _rev_worker(batches[0])
@@ -2307,7 +2544,7 @@ def run_ai_review(
 
     changes_csv = OUTPUT_DIR / 'ai_review_changes.csv'
     buf = io.StringIO(newline='')
-    w = csv.DictWriter(buf, ['sid', 'note', 'source', 'old_zh', 'new_zh'])
+    w = csv.DictWriter(buf, ['sid', 'ctx', 'note', 'source', 'old_zh', 'new_zh'])
     w.writeheader()
     w.writerows(changes)
     changes_csv.parent.mkdir(parents=True, exist_ok=True)
@@ -2391,8 +2628,9 @@ env['HF_HUB_DISABLE_TELEMETRY'] = '1'
 libdirs = sorted({str(p.parent) for p in install_dir.rglob('*.so*')})
 env['LD_LIBRARY_PATH'] = ':'.join(filter(None, libdirs + [env.get('LD_LIBRARY_PATH')]))
 
-if MODEL not in ('qwen4', 'qwen4-l4'):
-    raise ValueError(f'MODEL 请选择 qwen4 或 qwen4-l4，当前为 {MODEL!r}')
+if MODEL not in ('qwen3.8-27b', 'gemma4-31b', 'gemma4-12b', 'qwen4', 'qwen4-l4'):
+    raise ValueError(f'MODEL 请选择 qwen3.8-27b / gemma4-31b / gemma4-12b / qwen4，当前为 {MODEL!r}')
+
 
 def _detect_host_ram_mib() -> int:
     try:
@@ -2411,116 +2649,165 @@ def _detect_host_ram_mib() -> int:
     return 0
 
 
-host_ram_mib = _detect_host_ram_mib()
-cache_ram_mib = 4096 if host_ram_mib >= 20000 else (2048 if host_ram_mib >= 12000 else 0)
-req_slots = max(1, min(4, int(PARALLEL_SLOTS)))
-model_cache = LOCAL_CACHE / 'hf-gguf'
-
-if MODEL == 'qwen4' and free_mib >= 36000:
-    chosen = 'ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M'
-    slots_high = req_slots
-    llama_cache = Path(env.get('LLAMA_CACHE', Path.home() / '.cache' / 'llama.cpp'))
-    cached_q4 = sum(p.stat().st_size for p in llama_cache.glob('*Qwen4-35B-A3B*Q4_K_M*.gguf')) if llama_cache.is_dir() else 0
-    if shutil.disk_usage(LOCAL_CACHE).free < 38_000_000_000 - cached_q4:
-        raise RuntimeError('Colab 虚拟机磁盘空间不足 (Q4_K_M 约需 38 GB 可用磁盘)。')
-    profiles = [(
-        f'HighVRAM-NP{slots_high}',
-        ['-hf', 'ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M', '--no-mmproj', '-np', str(slots_high), '-c', str(max(6144, 4096 * slots_high)), '-fa', 'on', '--cache-ram', str(cache_ram_mib)],
-        slots_high,
-    )]
-else:
-    repo, quant = 'unsloth/Qwen4-35B-A3B-GGUF', 'UD-IQ4_XS'
-    revision = '9bf175881f7277a5721b020e78d42b0983b07cb1'
-    filenames = [f'{quant}/Qwen4-35B-A3B-{quant}-{i:05d}-of-00002.gguf' for i in (1, 2)]
+def _ensure_hf_gguf(repo: str, filenames: list[str], *, revision: str | None = None, required_bytes: int = 20_000_000_000, model_cache: Path) -> str:
     cached = [try_to_load_from_cache(repo, name, revision=revision, cache_dir=model_cache) for name in filenames]
     cached_bytes = sum(Path(p).stat().st_size for p in cached if isinstance(p, str))
-    if not all(isinstance(p, str) for p in cached) and shutil.disk_usage(LOCAL_CACHE).free < 34_000_000_000 - cached_bytes:
-        raise RuntimeError('Colab 虚拟机磁盘空间不足 (约需 34 GB 存放 Qwen4 权重)。')
-    weights = [hf_hub_download(repo, name, revision=revision, cache_dir=model_cache, token=False) for name in filenames]
-    chosen = f'{repo}:{quant}'
-    l4_base = ['-m', weights[0], '--load-mode', 'mmap', '--lazy-mode', 'on', '-ot', 'per_layer_token_embd=CPU', '--cache-ram', str(cache_ram_mib)]
-    if free_mib >= 21500:
-        slot_ladder = []
-        for s in (req_slots, 3, 2, 1):
-            if s <= req_slots and s not in slot_ladder:
-                slot_ladder.append(s)
-        profiles = []
-        for s in slot_ladder:
-            if s >= 3:
-                ctx = 4096 * s
-                profiles.append((
-                    f'L4-NP{s}',
-                    l4_base + ['-np', str(s), '-c', str(ctx), '-ctk', 'q8_0', '-ctv', 'q8_0', '-fa', 'on', '-b', '1024', '-ub', '512'],
-                    s,
-                ))
-            elif s == 2:
-                profiles.append((
-                    'L4-NP2',
-                    l4_base + ['-np', '2', '-c', '12288', '-ctk', 'q8_0', '-ctv', 'q8_0', '-fa', 'on', '-b', '1024', '-ub', '512'],
-                    2,
-                ))
-                profiles.append((
-                    'L4-NP2-8K',
-                    l4_base + ['-np', '2', '-c', '8192', '-ctk', 'q8_0', '-ctv', 'q8_0', '-fa', 'on', '-b', '512', '-ub', '256'],
-                    2,
-                ))
-            else:
-                profiles.append((
-                    'L4-NP1',
-                    l4_base + ['-np', '1', '-c', '6144', '-fa', 'on', '-b', '512', '-ub', '256'],
-                    1,
-                ))
-    else:
-        print(f'警告: 当前为 {gpu_name} ({free_mib} MiB < 21.5 GiB L4)，将退回 T4 CPU 专家卸载模式，速度较慢。', flush=True)
-        profiles = [
-            (f'T4-CPU{n}', l4_base + ['-np', '1', '-c', '4096', '-fa', 'auto', '--no-repack', '-b', '256', '-ub', '128', '--n-cpu-moe', str(n)], 1)
-            for n in (22, 28, 34)
-        ]
+    if not all(isinstance(p, str) for p in cached):
+        need = max(0, required_bytes - cached_bytes)
+        if shutil.disk_usage(LOCAL_CACHE).free < need:
+            # Prune other cached HF weights if switching models in the same runtime
+            if model_cache.is_dir():
+                for sub in model_cache.glob('models--*'):
+                    if repo.replace('/', '--') not in sub.name:
+                        shutil.rmtree(sub, ignore_errors=True)
+        if shutil.disk_usage(LOCAL_CACHE).free < need:
+            raise RuntimeError(f'Colab 虚拟机磁盘空间不足 (下载 {repo} 需要约 {need / 1e9:.1f} GB 可用空间)。')
+    weights = [
+        hf_hub_download(repo, name, revision=revision, cache_dir=model_cache, token=False)
+        for name in filenames
+    ]
+    return weights[0]
 
-_review_effort = str(globals().get('AI_REVIEW_REASONING_EFFORT', 'low')).strip().lower()
-_review_budget = max(64, int(globals().get('AI_REVIEW_REASONING_BUDGET', 512)))
-_reasoning_args = (
-    ['--reasoning', 'auto', '--reasoning-budget', str(_review_budget)]
-    if _review_effort not in ('off', '', 'none', 'false')
-    else ['--reasoning', 'off']
-)
 
-vram_error = re.compile(r'cuda[^\n]*out of memory|out of memory[^\n]*cuda|(?:failed|unable) to allocate[^\n]*cuda', re.I)
-active_slots = 1
-for attempt, (prof_name, extra_args, slots) in enumerate(profiles, 1):
-    log = LOCAL_CACHE / f'server-{prof_name.lower()}.log'
-    cmd = [
-        str(binary[0]), '--host', '127.0.0.1', '--port', str(port),
-        '--no-webui', '--device', 'CUDA0', '--fit', 'off', '-ngl', '999',
-        '--jinja', *_reasoning_args, '--alias', chosen,
-    ] + extra_args
-    print(f'正在启动 {gpu_name} | {free_mib:,} MiB | 配置 {prof_name} ({chosen})...', flush=True)
-    with log.open('w') as out_f:
-        server = subprocess.Popen(cmd, env=env, stdout=out_f, stderr=subprocess.STDOUT, start_new_session=True)
-    deadline = time.monotonic() + 45 * 60
-    started = False
-    try:
-        while server.poll() is None and time.monotonic() < deadline:
-            try:
-                if requests.get(base_url + '/health', timeout=3).ok:
-                    started = True
-                    break
-            except requests.RequestException:
-                pass
-            time.sleep(3)
-    except BaseException:
-        stop_server()
-        raise
-    if started:
-        active_slots = slots
-        print(f'模型已就绪: {prof_name} (并发槽位={active_slots})，日志 {log}', flush=True)
-        break
+def start_llama_server(
+    model_key: str,
+    *,
+    parallel_slots: int | None = None,
+    reasoning_effort: str | None = None,
+    reasoning_budget: int | None = None,
+) -> tuple[str, int]:
+    """Start (or restart) llama-server for the requested dense/MoE model with --no-mmproj and auto VRAM fallback."""
+    global server, chosen, active_slots, port, base_url
     stop_server()
-    tail = log.read_text(errors='replace')[-4000:]
-    if attempt < len(profiles) and vram_error.search(tail):
-        print(f'{prof_name} 显存不足，自动降级尝试 {profiles[attempt][0]}...', flush=True)
-        continue
-    raise RuntimeError(f'{prof_name} 启动失败:\n{tail}')
+    with socket.socket() as _sock:
+        _sock.bind(('127.0.0.1', 0))
+        port = _sock.getsockname()[1]
+    base_url = f'http://127.0.0.1:{port}'
+
+    host_ram_mib = _detect_host_ram_mib()
+    cache_ram_mib = 4096 if host_ram_mib >= 20000 else (2048 if host_ram_mib >= 12000 else 0)
+    req_slots = max(1, min(4, int(PARALLEL_SLOTS if parallel_slots is None else parallel_slots)))
+    model_cache = LOCAL_CACHE / 'hf-gguf'
+
+    review_eff = str(globals().get('AI_REVIEW_REASONING_EFFORT', 'low') if reasoning_effort is None else reasoning_effort).strip().lower()
+    review_bud = max(64, int(globals().get('AI_REVIEW_REASONING_BUDGET', 512) if reasoning_budget is None else reasoning_budget))
+    reasoning_args = (
+        ['--reasoning', 'auto', '--reasoning-budget', str(review_bud)]
+        if review_eff not in ('off', '', 'none', 'false')
+        else ['--reasoning', 'off']
+    )
+
+    # Candidate tiers: each entry is (repo, [filenames], revision, need_bytes, is_moe_cpu_fallback, [(prof_name, cli_args, slots)])
+    tiers = []
+    l4_np2_12k = ['-np', str(min(req_slots, 2)), '-c', '12288', '-ctk', 'q8_0', '-ctv', 'q8_0', '-fa', 'on', '-b', '1024', '-ub', '512']
+    l4_np2_8k = ['-np', '2', '-c', '8192', '-ctk', 'q8_0', '-ctv', 'q8_0', '-fa', 'on', '-b', '512', '-ub', '256']
+    l4_np1_6k = ['-np', '1', '-c', '6144', '-ctk', 'q8_0', '-ctv', 'q8_0', '-fa', 'on', '-b', '512', '-ub', '256']
+
+    if model_key == 'qwen3.8-27b':
+        if free_mib >= 36000:
+            tiers.append((
+                'unsloth/Qwen3.8-27B-GGUF', ['Qwen3.8-27B-UD-Q4_K_XL.gguf'], None, 20_000_000_000, False,
+                [(f'HighVRAM-27B-NP{req_slots}', ['--no-mmproj', '-np', str(req_slots), '-c', str(max(8192, 4096 * req_slots)), '-fa', 'on', '--cache-ram', str(cache_ram_mib)], req_slots)],
+            ))
+        if free_mib >= 21500:
+            p_q4m = []
+            if req_slots >= 2:
+                p_q4m.append(('L4-27B-Q4M-NP2-12K', ['--no-mmproj', '--cache-ram', str(cache_ram_mib)] + l4_np2_12k, min(req_slots, 2)))
+                p_q4m.append(('L4-27B-Q4M-NP2-8K', ['--no-mmproj', '--cache-ram', str(cache_ram_mib)] + l4_np2_8k, 2))
+            p_q4m.append(('L4-27B-Q4M-NP1-6K', ['--no-mmproj', '--cache-ram', str(cache_ram_mib)] + l4_np1_6k, 1))
+            tiers.append(('unsloth/Qwen3.8-27B-GGUF', ['Qwen3.8-27B-UD-Q4_K_M.gguf'], None, 18_500_000_000, False, p_q4m))
+        tiers.append((
+            'unsloth/Qwen3.8-27B-GGUF', ['Qwen3.8-27B-UD-IQ4_XS.gguf'], None, 16_000_000_000, False,
+            [
+                ('L4-27B-IQ4-NP2-8K', ['--no-mmproj', '--cache-ram', str(cache_ram_mib)] + l4_np2_8k, 2),
+                ('L4-27B-IQ4-NP1-6K', ['--no-mmproj', '--cache-ram', str(cache_ram_mib)] + l4_np1_6k, 1),
+            ] if free_mib >= 17500 else [
+                ('T4-27B-NP1', ['--no-mmproj', '-np', '1', '-c', '4096', '-fa', 'auto', '-b', '256', '-ub', '128', '--cache-ram', str(cache_ram_mib)], 1),
+            ],
+        ))
+    elif model_key == 'gemma4-31b':
+        if free_mib >= 36000:
+            tiers.append((
+                'unsloth/gemma-4-31B-it-GGUF', ['gemma-4-31B-it-UD-Q4_K_XL.gguf'], None, 21_000_000_000, False,
+                [(f'HighVRAM-31B-NP{req_slots}', ['--no-mmproj', '-np', str(req_slots), '-c', str(max(8192, 4096 * req_slots)), '-fa', 'on', '--cache-ram', str(cache_ram_mib)], req_slots)],
+            ))
+        tiers.append((
+            'unsloth/gemma-4-31B-it-GGUF', ['gemma-4-31B-it-IQ4_XS.gguf'], None, 18_000_000_000, False,
+            [
+                ('L4-31B-IQ4-NP2-8K', ['--no-mmproj', '--cache-ram', str(cache_ram_mib)] + l4_np2_8k, 2),
+                ('L4-31B-IQ4-NP1-6K', ['--no-mmproj', '--cache-ram', str(cache_ram_mib)] + l4_np1_6k, 1),
+            ],
+        ))
+        tiers.append((
+            'unsloth/gemma-4-31B-it-GGUF', ['gemma-4-31B-it-UD-Q3_K_XL.gguf'], None, 17_000_000_000, False,
+            [('L4-31B-Q3XL-NP1-6K', ['--no-mmproj', '--cache-ram', str(cache_ram_mib)] + l4_np1_6k, 1)],
+        ))
+    elif model_key == 'gemma4-12b':
+        tiers.append((
+            'unsloth/gemma-4-12b-it-GGUF', ['gemma-4-12b-it-Q4_K_M.gguf'], None, 10_000_000_000, False,
+            [
+                ('L4-12B-NP2-12K', ['--no-mmproj', '--cache-ram', str(cache_ram_mib)] + l4_np2_12k, min(req_slots, 2)),
+                ('L4-12B-NP1-6K', ['--no-mmproj', '--cache-ram', str(cache_ram_mib)] + l4_np1_6k, 1),
+            ],
+        ))
+    else:
+        rev = '9bf175881f7277a5721b020e78d42b0983b07cb1'
+        fnames = [f'UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-{i:05d}-of-00002.gguf' for i in (1, 2)]
+        moe_base = ['--no-mmproj', '--load-mode', 'mmap', '--lazy-mode', 'on', '-ot', 'per_layer_token_embd=CPU', '--cache-ram', str(cache_ram_mib)]
+        tiers.append((
+            'unsloth/Qwen4-35B-A3B-GGUF', fnames, rev, 34_000_000_000, True,
+            [
+                ('L4-Qwen4-NP2', moe_base + l4_np2_12k, min(req_slots, 2)),
+                ('L4-Qwen4-NP1', moe_base + l4_np1_6k, 1),
+            ] if free_mib >= 21500 else [
+                (f'T4-CPU{n}', moe_base + ['-np', '1', '-c', '4096', '-fa', 'auto', '--no-repack', '-b', '256', '-ub', '128', '--n-cpu-moe', str(n)], 1)
+                for n in (22, 28, 34)
+            ],
+        ))
+
+    vram_error = re.compile(r'cuda[^\n]*out of memory|out of memory[^\n]*cuda|(?:failed|unable) to allocate[^\n]*cuda', re.I)
+    last_err = ''
+    for repo, filenames, rev, req_bytes, _is_moe, profiles in tiers:
+        weight_path = _ensure_hf_gguf(repo, filenames, revision=rev, required_bytes=req_bytes, model_cache=model_cache)
+        chosen = f'{repo}:{filenames[0]}'
+        for idx_p, (prof_name, extra_args, slots) in enumerate(profiles):
+            log = LOCAL_CACHE / f'server-{prof_name.lower()}.log'
+            cmd = [
+                str(binary[0]), '--host', '127.0.0.1', '--port', str(port),
+                '--no-webui', '--device', 'CUDA0', '--fit', 'off', '-ngl', '999',
+                '--jinja', *reasoning_args, '--alias', chosen, '-m', weight_path,
+            ] + extra_args
+            print(f'正在启动 {gpu_name} | {free_mib:,} MiB | 配置 {prof_name} ({chosen})...', flush=True)
+            with log.open('w') as out_f:
+                server = subprocess.Popen(cmd, env=env, stdout=out_f, stderr=subprocess.STDOUT, start_new_session=True)
+            deadline = time.monotonic() + 45 * 60
+            started = False
+            try:
+                while server.poll() is None and time.monotonic() < deadline:
+                    try:
+                        if requests.get(base_url + '/health', timeout=3).ok:
+                            started = True
+                            break
+                    except requests.RequestException:
+                        pass
+                    time.sleep(3)
+            except BaseException:
+                stop_server()
+                raise
+            if started:
+                active_slots = slots
+                print(f'模型已就绪: {prof_name} (并发槽位={active_slots})，日志 {log}', flush=True)
+                return chosen, active_slots
+            stop_server()
+            last_err = log.read_text(errors='replace')[-4000:]
+            if vram_error.search(last_err):
+                print(f'{prof_name} 显存不足，自动降级尝试下一档配置...', flush=True)
+                continue
+            raise RuntimeError(f'{prof_name} 启动失败:\n{last_err}')
+    raise RuntimeError(f'{model_key} 所有显存配置均启动失败:\n{last_err}')
+
+
+chosen, active_slots = start_llama_server(MODEL)
 
 # %% preview
 from IPython.display import display
@@ -2552,17 +2839,19 @@ for sid in plan['individual_queue'][:PREVIEW_ROWS]:
 
 preview_rows_out = []
 if sample_ids:
-    _preview_match_terms = plan['match_terms']
+    _preview_match_terms_for = plan['match_terms_for']
+    _preview_item_meta = plan['item_meta']
     _preview_use_ref = bool(globals().get('USE_GERMAN_REF', False))
 
     @memoize_row_builder
     def _preview_row(sid, pos):
         rec = STRINGS[sid]
+        _sid, pak_n, reg_n, ctx_lbl, _tm_k = _preview_item_meta[sid]
         masked, saved = mask_protected(rec['s'])
-        row = {'id': pos, 'src': masked}
+        row = {'id': pos, 'ctx': ctx_lbl, 'src': masked}
         if _preview_use_ref and rec.get('de'):
             row['ref'] = rec['de']
-        terms = _preview_match_terms(rec['s'])
+        terms = _preview_match_terms_for(rec['s'], reg_n, pak_n)
         if terms:
             row['terms'] = terms
         rej = plan['rejected_by_key'].get(('ai', sid))
@@ -2592,7 +2881,7 @@ if sample_ids:
     now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
     append_jsonl_tm(
         AI_TM_PATH,
-        [{'k': sid, 's': STRINGS[sid]['s'], 'zh': zh, 'run': RUN_TAG, 'sess': SESSION_ID, 'model': chosen, 'ts': now_iso}
+        [{'k': _preview_item_meta[sid][4], 'sid': sid, 'ctx': _preview_item_meta[sid][1], 's': STRINGS[sid]['s'], 'zh': zh, 'run': RUN_TAG, 'sess': SESSION_ID, 'model': chosen, 'ts': now_iso}
          for sid, zh in ans.items()],
         force_sync=True,
     )
@@ -2620,6 +2909,10 @@ audit_repair_res = run_audit_and_repair(
 )
 ai_review_res = None
 if globals().get('AI_REVIEW_ENABLED', False):
+    _rev_model = str(globals().get('AI_REVIEW_MODEL', 'same')).strip()
+    if _rev_model and _rev_model != 'same' and _rev_model != MODEL:
+        print(f'[异构二审] 正在从主力 {MODEL} 切换至独立二审模型 {_rev_model} (--no-mmproj)...', flush=True)
+        chosen, active_slots = start_llama_server(_rev_model)
     ai_review_res = run_ai_review(
         STRINGS, DLC_TABLES, MOD_TABLES, OFFICIAL_MEM, GLOSSARY,
         endpoint_url=base_url,
@@ -2735,6 +3028,7 @@ def pack_outputs(
         repak_bin=repak_bin,
     )
     resolved = cur_plan['resolved']
+    resolved_scoped = cur_plan.get('resolved_scoped', {})
     resolved_layers = cur_plan['resolved_layers']
     imported_slot_key = cur_plan['imported_slot_key']
     imported_raw_slot_key = cur_plan['imported_raw_slot_key']
@@ -2782,16 +3076,17 @@ def pack_outputs(
             return literal
         src = strings[sid]['s']
         layer = resolved_layers.get(sid, '')
-        if layer in ('manual_override', 'curated_override', 'resume_current_run', 'drive_tm', 'service_assembled', 'template_expanded', 'imported_pak_mem'):
-            zh = normalize_zh_punctuation(src, resolved[sid])
+        scoped_hit = resolved_scoped.get((pak_name, sid))
+        if layer in ('manual_override', 'curated_override', 'resume_current_run', 'drive_tm', 'service_assembled', 'track_assembled', 'formation_composed', 'template_expanded', 'imported_pak_mem') and (scoped_hit is not None or sid in resolved):
+            zh = normalize_zh_punctuation(src, scoped_hit if scoped_hit is not None else resolved[sid])
             record_qa(pak_name, slot, key, src, zh)
             return zh
         if use_imported_paks and not pak_is_forced(pak_name) and (slot, key) in imported_slot_key:
             zh = normalize_zh_punctuation(src, imported_slot_key[(slot, key)])
             record_qa(pak_name, slot, key, src, zh)
             return zh
-        if sid in resolved:
-            zh = normalize_zh_punctuation(src, resolved[sid])
+        if scoped_hit is not None or sid in resolved:
+            zh = normalize_zh_punctuation(src, scoped_hit if scoped_hit is not None else resolved[sid])
             record_qa(pak_name, slot, key, src, zh)
             return zh
         missing_total += 1

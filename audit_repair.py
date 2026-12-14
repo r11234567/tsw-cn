@@ -195,7 +195,7 @@ def _load_colab_namespace(
     reuse_drive_tm: bool = True,
     prune_stale: bool = False,
     ai_review: bool = False,
-    ai_review_scope: str = 'prose',
+    ai_review_scope: str = 'risky',
     ai_review_min_chars: int = 55,
 ) -> dict:
     src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
@@ -263,9 +263,21 @@ def _load_colab_namespace(
         'is_boilerplate_drive_service_desc': text_ops.is_boilerplate_drive_service_desc,
         'is_prefixed_non_service_title': text_ops.is_prefixed_non_service_title,
         'is_natural_prose_for_review': text_ops.is_natural_prose_for_review,
+        'RAIL_CODE_RE': text_ops.RAIL_CODE_RE,
+        'MASK_TOKEN_RE': text_ops.MASK_TOKEN_RE,
+        'decompose_location_track': text_ops.decompose_location_track,
+        'assemble_location_track': text_ops.assemble_location_track,
+        'try_compose_formation': text_ops.try_compose_formation,
+        'infer_pak_region_context': text_ops.infer_pak_region_context,
+        'needs_context_isolated_tm': text_ops.needs_context_isolated_tm,
+        'is_polysemous_ctx_term': text_ops.is_polysemous_ctx_term,
+        'clustering_stem_key': text_ops.clustering_stem_key,
+        'is_high_risk_review_item': text_ops.is_high_risk_review_item,
         'IN_COLAB': False,
         'ZIP_CURATED_OVERRIDES': {},
+        'ZIP_DICTIONARIES': {},
         'CURATED_OVERRIDES_PATH': work_root / 'library' / 'curated_overrides.json',
+        'DICTIONARIES_DIR': work_root / 'library' / 'dictionaries',
         'SCOPE': scope,
         'BUNDLE_MODE': 'full',
         'INPUT_ZIP': input_zip_name,
@@ -292,6 +304,7 @@ def _load_colab_namespace(
         'USE_TEMPLATE_COMPRESSION': False,
         'USE_GERMAN_REF': False,
         'AI_REVIEW_ENABLED': ai_review,
+        'AI_REVIEW_MODEL': 'same',
         'AI_REVIEW_SCOPE': ai_review_scope,
         'AI_REVIEW_MIN_CHARS': ai_review_min_chars,
         'AI_REVIEW_MIN_WORDS': 8,
@@ -332,7 +345,7 @@ def audit_and_repair_workspace(
     scope: str = 'all',
     prune_stale: bool = False,
     ai_review: bool = False,
-    ai_review_scope: str = 'prose',
+    ai_review_scope: str = 'risky',
     ai_review_min_chars: int = 55,
     pack: bool = True,
     repak_bin: Path | None = None,
@@ -352,6 +365,10 @@ def audit_and_repair_workspace(
             zip_curated = json.loads((ROOT / 'curated_overrides.json').read_text(encoding='utf-8'))
         else:
             zip_curated = {}
+        if 'dictionaries.json' in zip_names:
+            zip_dictionaries = json.loads(zf.read('dictionaries.json'))
+        else:
+            zip_dictionaries = {}
         official_mem = json.loads(zf.read('official_memory.json'))
         strings = json.loads(zf.read('strings.json'))
         dlc_tables = json.loads(zf.read('dlc_tables.json'))
@@ -363,8 +380,10 @@ def audit_and_repair_workspace(
         }
 
     ns['ZIP_CURATED_OVERRIDES'] = zip_curated
+    ns['ZIP_DICTIONARIES'] = zip_dictionaries
     ns['DLC_BINARY_PATCHES'] = dlc_binary_patches
     ns['BUILTIN_TERM_OVERRIDES'] = ns['load_curated_overrides']()
+    ns['TIERED_DICTIONARIES'] = ns['load_tiered_dictionaries']()
 
     bundle_mode = meta.get('bundle_mode', 'full')
     active_mods = meta.get('active_mod_paks')
@@ -433,7 +452,7 @@ def main(argv=None):
     parser.add_argument('--scope', default='all', choices=['all', 'dlc', 'mods'], help='核对/修补范围')
     parser.add_argument('--prune', action='store_true', help='修补后清理失效旧条目与坏缓存条目')
     parser.add_argument('--ai-review', action='store_true', help='可选开启 AI 二审校对（需配合 --endpoint，查漏译/语境错译/地名漂移）')
-    parser.add_argument('--ai-review-scope', default='prose', choices=['prose', 'flagged', 'all'], help='AI 二审范围（默认 prose）')
+    parser.add_argument('--ai-review-scope', default='risky', choices=['risky', 'prose', 'flagged', 'all'], help='AI 二审范围（默认 risky）')
     parser.add_argument('--ai-review-min-chars', type=int, default=55, help='prose 模式下进入 AI 二审的最短英文字符数（默认 55）')
     parser.add_argument('--no-pack', action='store_true', help='仅核对修补 TM，不重打 .pak')
     args = parser.parse_args(argv)

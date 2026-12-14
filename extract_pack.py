@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parent
 REPAK = ROOT / 'tools' / 'repak.exe'
 GLOSSARY_CSV = ROOT / 'glossary.csv'
 CURATED_OVERRIDES_PATH = ROOT / 'curated_overrides.json'
+DICTIONARIES_DIR = ROOT / 'dictionaries'
 CACHE_DIR = ROOT / 'cache'
 INDEX_CACHE_PATH = CACHE_DIR / 'pak_index_cache.json'
 MOD_SNAPSHOT_PATH = CACHE_DIR / 'last_mod_snapshot.json'
@@ -122,6 +123,46 @@ def load_glossary() -> dict[str, str]:
             if len(row) >= 2 and row[0].strip() and row[1].strip():
                 rows[row[0].strip()] = row[1].strip()
     return rows
+
+
+def _clean_dict_kv(raw: dict) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        str(k).strip(): str(v).strip()
+        for k, v in raw.items()
+        if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
+    }
+
+
+def load_tiered_dictionaries() -> dict:
+    """Load L1_global, L2_region/*.json, and L3_dlc/*.json into a single JSON-serializable bundle."""
+    l1: dict[str, str] = {}
+    l1_path = DICTIONARIES_DIR / 'L1_global.json'
+    if l1_path.is_file():
+        try:
+            l1 = _clean_dict_kv(json.loads(l1_path.read_text(encoding='utf-8')))
+        except Exception:
+            l1 = {}
+
+    l2: dict[str, dict[str, str]] = {}
+    l2_dir = DICTIONARIES_DIR / 'L2_region'
+    if l2_dir.is_dir():
+        for p in sorted(l2_dir.glob('*.json')):
+            try:
+                l2[p.stem] = _clean_dict_kv(json.loads(p.read_text(encoding='utf-8')))
+            except Exception:
+                pass
+
+    l3: dict[str, dict[str, str]] = {}
+    l3_dir = DICTIONARIES_DIR / 'L3_dlc'
+    if l3_dir.is_dir():
+        for p in sorted(l3_dir.glob('*.json')):
+            try:
+                l3[p.stem] = _clean_dict_kv(json.loads(p.read_text(encoding='utf-8')))
+            except Exception:
+                pass
+    return {'L1': l1, 'L2': l2, 'L3': l3}
 
 
 def load_curated_overrides() -> dict[str, str]:
@@ -452,15 +493,28 @@ def main(argv=None):
 
     strings_map: dict[str, dict] = {}
 
-    def register_string(source: str, scope: str, pak_name: str, german: str = '') -> str:
+    def _extract_ns(key_str: str, pak_name: str) -> str:
+        if '/' not in key_str:
+            return ''
+        ns = key_str.split('/', 1)[0].strip()
+        if not ns or len(ns) > 32 or ns.lower() == pak_name.lower() or re.fullmatch(r'[0-9A-Fa-f]{16,32}', ns):
+            return ''
+        return ns
+
+    def register_string(source: str, scope: str, pak_name: str, german: str = '', key_str: str = '') -> str:
         sid = text_sha16(source)
+        ns = _extract_ns(key_str, pak_name)
         rec = strings_map.get(sid)
         if rec is None:
             rec = {'s': source, 'de': german if german and german != source else '', 'scopes': [scope], 'paks': [pak_name]}
+            if ns:
+                rec['ns'] = ns
             strings_map[sid] = rec
         else:
             if not rec['de'] and german and german != source:
                 rec['de'] = german
+            if ns and not rec.get('ns'):
+                rec['ns'] = ns
             if scope not in rec['scopes']:
                 rec['scopes'].append(scope)
             if pak_name not in rec['paks']:
@@ -535,7 +589,7 @@ def main(argv=None):
                 oz = zh.get(key)
                 if key in fix_keys:
                     german = de_tbl.get(key, (0, ''))[1]
-                    sid = register_string(source, 'dlc', pak_name, german)
+                    sid = register_string(source, 'dlc', pak_name, german, key)
                     entries_out.append([key, h, None, sid])
                     counts['fix_keys'] += 1
                     counts['pending'] += 1
@@ -547,7 +601,7 @@ def main(argv=None):
                     counts['literal'] += 1
                 elif is_unlocalized or args.dlc_scope == 'all-gaps' or (oz is not None and oz[0] != h):
                     german = de_tbl.get(key, (0, ''))[1]
-                    sid = register_string(source, 'dlc', pak_name, german)
+                    sid = register_string(source, 'dlc', pak_name, german, key)
                     entries_out.append([key, h, None, sid])
                     counts['pending'] += 1
                 else:
@@ -564,7 +618,7 @@ def main(argv=None):
                 if key in existing_slot_keys:
                     continue
                 existing_slot_keys.add(key)
-                sid = register_string(source, 'dlc', pak_name, '')
+                sid = register_string(source, 'dlc', pak_name, '', key)
                 entries_out.append([key, h, None, sid])
                 counts['unlisted_recovered'] += 1
                 counts['pending'] += 1
@@ -781,7 +835,7 @@ def main(argv=None):
                         counts['literal'] += 1
                     else:
                         german = de_tbl.get(key, (0, ''))[1]
-                        sid = register_string(source, 'mod', mod_name, german)
+                        sid = register_string(source, 'mod', mod_name, german, key)
                         rows.append([key, h, None, sid])
                         pending_here += 1
                         counts['native_pending'] += 1
@@ -802,7 +856,7 @@ def main(argv=None):
                 if not is_translatable(source, is_mod=True):
                     counts['literal'] += 1
                     continue
-                sid = register_string(source, 'mod', mod_name, '')
+                sid = register_string(source, 'mod', mod_name, '', key)
                 core_additions.append([key, native_hash(source), sid])
                 counts['core_pending'] += 1
 
@@ -849,6 +903,7 @@ def main(argv=None):
 
     glossary = load_glossary()
     curated_overrides = load_curated_overrides()
+    tiered_dictionaries = load_tiered_dictionaries()
     diff_summary = None
     if args.diff_against and args.diff_against.is_file():
         with ZipFile(args.diff_against) as old_zf:
@@ -889,6 +944,7 @@ def main(argv=None):
         zip_write_json(archive, 'meta.json', meta)
         zip_write_json(archive, 'glossary.json', glossary)
         zip_write_json(archive, 'curated_overrides.json', curated_overrides)
+        zip_write_json(archive, 'dictionaries.json', tiered_dictionaries)
         zip_write_json(archive, 'official_memory.json', official_memory)
         zip_write_json(archive, 'strings.json', strings_map)
         zip_write_json(archive, 'dlc_tables.json', dlc_tables_out)
