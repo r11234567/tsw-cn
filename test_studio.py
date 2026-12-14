@@ -693,8 +693,8 @@ class StudioTests(unittest.TestCase):
             ns = load_colab_engine(root / 'colab_ws')
             # Seed ai_tm with current strings + 1 stale string not in current strings
             records = [
-                {'k': sid, 's': rec['s'], 'zh': f'中文译文（{rec["s"]}）', 'run': 'run-1', 'sess': 'sess-1'}
-                for sid, rec in strings.items()
+                {'k': sid, 's': rec['s'], 'zh': f'中文译文_{i}', 'run': 'run-1', 'sess': 'sess-1'}
+                for i, (sid, rec) in enumerate(strings.items())
             ]
             records.append({'k': 'deadbeef00000000', 's': 'Obsolete String', 'zh': '过期译文', 'run': 'run-1', 'sess': 'sess-1'})
             ns['append_jsonl_tm'](ns['AI_TM_PATH'], records)
@@ -856,20 +856,21 @@ class StudioTests(unittest.TestCase):
         self.assertIn('untranslated_foreign_place', text_ops.hard_rejection_reasons('Liberec - Stará Paka', '利贝雷茨 - Stará Paka'))
         self.assertIn('untranslated_foreign_place', text_ops.hard_rejection_reasons('Stará Paka 2 - Kostalov 2', 'Stará Paka 站 2 道 - Kostalov 站 2 道'))
         self.assertIn('untranslated_foreign_place', text_ops.hard_rejection_reasons('Drive through Malá Skála.', '驶过 Malá Skála 站。'))
+        self.assertIn('unsolicited_paren_gloss', text_ops.hard_rejection_reasons('Drive to Stará Paka.', '驾驶前往斯塔拉帕卡（Stará Paka）。'))
         self.assertEqual(
             text_ops.hard_rejection_reasons(
                 'Drive this Southeastern passenger service between Strood and Paddock Wood.',
-                '驾驶这趟东南铁路（Southeastern）客运列车，往返于斯特鲁德（Strood）与帕多克伍德（Paddock Wood）之间。',
+                '驾驶这趟东南铁路客运列车，往返于斯特鲁德与帕多克伍德之间。',
             ),
             [],
         )
         self.assertEqual(
-            text_ops.hard_rejection_reasons('Drive to Stará Paka.', '驾驶前往斯塔拉帕卡（Stará Paka）。'),
+            text_ops.hard_rejection_reasons('Drive to Stará Paka.', '驾驶前往斯塔拉帕卡。'),
             [],
         )
         self.assertIn('斯特鲁德', drift_res['sid1'][0])
 
-        # 9. General bare_foreign_word / awkward_vehicle_card / inconsistent_oebb rules & exemptions
+        # 9. General bare_foreign_word / unsolicited_paren_gloss / Freightliner-GBRf-Southeastern / awkward_vehicle_card / inconsistent_oebb
         self.assertIn(
             'bare_foreign_word',
             text_ops.hard_rejection_reasons(
@@ -891,16 +892,74 @@ class StudioTests(unittest.TestCase):
                 '1D11 0708 伯明翰Int — 霍利黑德',
             ),
         )
+        self.assertIn(
+            'unsolicited_paren_gloss',
+            text_ops.hard_rejection_reasons(
+                'Drive this empty London Underground train from Kilburn High Road.',
+                '驾驶这趟空载的伦敦地铁（London Underground）列车，从基尔本高路站（Kilburn High Road）出发。',
+            ),
+        )
+        self.assertIn(
+            'unsolicited_paren_gloss',
+            text_ops.hard_rejection_reasons(
+                '6M72 1855 Doncaster Up Decoy to Carlisle N.Y.',
+                '6M72 1855 唐卡斯特上行迪科伊调车场（Doncaster Up Decoy）— 卡莱尔新编组场',
+            ),
+        )
+        self.assertIn(
+            'domain_mistranslation',
+            text_ops.hard_rejection_reasons(
+                'Drive this GB Railfreight Intermodal Train between Camden Junction and Milton Keynes.',
+                '驾驶这趟英国铁路货运公司（GB Railfreight）多式联运列车，在卡姆登枢纽与米尔顿凯恩斯之间运行。',
+            ),
+        )
+        self.assertIn(
+            'domain_mistranslation',
+            text_ops.hard_rejection_reasons(
+                'Drive this Freightliner Coal Train between Wembley and Bletchley.',
+                '驾驶这趟货运班列（Freightliner）煤炭列车，在温布利与布莱奇利之间运行。',
+            ),
+        )
+        self.assertIn(
+            'domain_mistranslation',
+            text_ops.hard_rejection_reasons(
+                'Explore Kent aboard the Southeastern Class 375/3.',
+                '乘坐东南高铁线 375/3 型动车组游览肯特郡。',
+            ),
+        )
         defect_desc = text_ops.describe_defects(
             'Drive this Southeastern ECS service around Maidstone West.',
             '驾驶这趟 Southeastern 空客车底服务，在梅德斯通西站周边运行。',
         )
         self.assertIn('Southeastern', defect_desc)
-        # Parenthetical glosses & pure vehicle/formation codes are exempt
+        # Clean Chinese prose, Freightliner/GBRf brand names, short (EMD) glosses, source parens, & pure vehicle codes pass
+        self.assertEqual(
+            text_ops.hard_rejection_reasons(
+                'Drive this empty London Underground train from Kilburn High Road.',
+                '驾驶这列伦敦地铁空车，从基尔本高路站出发。',
+            ),
+            [],
+        )
+        self.assertEqual(
+            text_ops.hard_rejection_reasons(
+                'Drive this GB Railfreight Intermodal Train between Camden Junction and Milton Keynes.',
+                '驾驶这趟 GBRf 联运列车，在卡姆登枢纽与米尔顿凯恩斯之间运行。',
+            ),
+            [],
+        )
+        self.assertEqual(
+            text_ops.hard_rejection_reasons(
+                'Drive this Freightliner Coal Train between Wembley and Bletchley.',
+                '驾驶这趟 Freightliner 煤炭列车，在温布利与布莱奇利之间运行。',
+            ),
+            [],
+        )
+        self.assertEqual(text_ops.hard_rejection_reasons('Electro-Motive', '易安迪（EMD）'), [])
+        self.assertEqual(text_ops.hard_rejection_reasons('ÖBB 5022 (Cityjet)', '奥铁 5022 型（Cityjet）'), [])
         self.assertEqual(
             text_ops.hard_rejection_reasons(
                 'Drive this Southeastern ECS service around Maidstone West.',
-                '驾驶这趟东南铁路（Southeastern）空客车底班次，在梅德斯通西站周边运行。',
+                '驾驶这趟东南铁路空客车底班次，在梅德斯通西站周边运行。',
             ),
             [],
         )
@@ -953,7 +1012,7 @@ class StudioTests(unittest.TestCase):
                             if n == 1:
                                 rows.append({'id': it['id'], 'zh': '接着，进入'})
                             else:
-                                rows.append({'id': it['id'], 'zh': '接着，进入“开关（Switches）”页面并启用司机警惕装置。'})
+                                rows.append({'id': it['id'], 'zh': '接着，进入“开关”页面并启用司机警惕装置。'})
                         elif src == s_bad_num:
                             rows.append({'id': it['id'], 'zh': '输入“9 15 24 20”'})
                         else:
@@ -1103,9 +1162,16 @@ class StudioTests(unittest.TestCase):
             self.assertNotIn('Switch', term_keys)
             self.assertIn('Door', term_keys)
             # 5) Builtin curated vehicle & route-title terms resolve cleanly and beat stale Drive TM
-            exact_map, _ = ns['resolve_glossary_and_terms']({}, {})
+            exact_map, _ = ns['resolve_glossary_and_terms'](
+                {'Southeastern': '东南铁路'},
+                {},
+                official_mem={text_ops.text_sha16('Southeastern'): '东南高铁线'},
+                reuse_official_tm=True,
+            )
+            self.assertEqual(exact_map['Southeastern'], '东南铁路')  # curated_overrides beats official_mem!
+            self.assertEqual(exact_map['GB Railfreight'], 'GBRf')
             self.assertEqual(exact_map['Manchester Airport Commuter'], '曼彻斯特机场通勤线')
-            self.assertEqual(exact_map['Class 70 FL'], '货运班列（Freightliner）70 型机车')
+            self.assertEqual(exact_map['Class 70 FL'], 'Freightliner 70 型机车')
             self.assertEqual(exact_map['Class 90 DB Blue'], '德铁蓝色涂装 90 型电力机车')
             self.assertEqual(exact_map['Class 90 DB Blue Light Engine'], '德铁蓝色涂装 90 型电力机车（单机）')
             self.assertEqual(exact_map['Class 165 GWR'], '大西铁路 165 型动车组')
@@ -1137,7 +1203,7 @@ class StudioTests(unittest.TestCase):
                 strings_ovr, dlc_ovr, mod_tables, {}, {},
                 reuse_drive_tm=True, auto_heal_drive_tm=True,
             )
-            self.assertEqual(plan_ovr['resolved'][text_ops.text_sha16(s_c70)], '货运班列（Freightliner）70 型机车')
+            self.assertEqual(plan_ovr['resolved'][text_ops.text_sha16(s_c70)], 'Freightliner 70 型机车')
             self.assertEqual(plan_ovr['resolved'][text_ops.text_sha16(s_c165)], '大西铁路 165 型动车组')
             self.assertEqual(plan_ovr['resolved'][text_ops.text_sha16(s_manual_ovr)], '手动覆盖_西米德兰170/5')
 
@@ -1605,6 +1671,23 @@ class StudioTests(unittest.TestCase):
             reloaded = ns['load_curated_overrides']()
             self.assertEqual(reloaded['Class 70 FL'], '用户自定义货运 70 型')
             self.assertNotIn('Class 70', reloaded)
+
+            # 4. Untouched seed auto-upgrades cleanly when seed changes, while customized file keeps edits
+            auto_dir = root / 'auto_curated'
+            auto_dir.mkdir()
+            cur_file = auto_dir / 'curated_overrides.json'
+            ns['load_curated_overrides'](drive_path=cur_file, seed_overrides={'A': '旧A', 'B': 'B1'})
+            upgraded = ns['load_curated_overrides'](drive_path=cur_file, seed_overrides={'A': '新A', 'B': 'B1'})
+            self.assertEqual(upgraded['A'], '新A')
+            self.assertEqual(json.loads(cur_file.read_text(encoding='utf-8'))['A'], '新A')
+
+            # User customizes file -> future seed update must NOT overwrite user's edited value for A
+            user_data = json.loads(cur_file.read_text(encoding='utf-8'))
+            user_data['A'] = '用户保留A'
+            cur_file.write_text(json.dumps(user_data, ensure_ascii=False), encoding='utf-8')
+            kept = ns['load_curated_overrides'](drive_path=cur_file, seed_overrides={'A': '再新A', 'B': 'B2', 'C': '新C'})
+            self.assertEqual(kept['A'], '用户保留A')
+            self.assertEqual(kept['C'], '新C')
 
 
 if __name__ == '__main__':

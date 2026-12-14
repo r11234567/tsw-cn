@@ -159,16 +159,16 @@ REPAK_LINUX_URL = 'https://github.com/trumank/repak/releases/download/v0.2.3/rep
 REPAK_LINUX_SHA256 = '933bdb8e26f34e8fd70ea50201efca39df041de58aa83b1cd6eb83da124a2046'
 
 SYSTEM_GENERAL = (
-    '将《模拟火车世界 7》文本 src 译为地道、完整、细节充分的简体中文；不得省略定语、步骤或数值。'
+    '将《模拟火车世界 7》文本 src 译为地道、流畅、完整的简体中文；不得省略定语、步骤或数值。'
     '输入中 terms 为强制术语；可选 ref 为官方德文参考，若与 src 语义冲突须严格以英文 src 为准。'
-    '散文、任务与地名禁止在括号外裸留外文词或 WCML（如需保留须置于中文后括号内，如“东南铁路（Southeastern）”）；'
-    'Cross City 译“伯明翰跨城线”，WCML 译“西海岸干线”，ÖBB 统一译“奥铁”；约定技术缩写（PZB/LZB/AWS/ICE/TGV 等）可保留。'
-    '机车牌卡须严格二选一：(A)“运营商中文+涂装中文+型号+型[机车/动车组]”；(B)冷门代号原样保留完整英文（如 `Class 375/3 SEB`），严禁拼贴“XX 型 AB”。'
+    '译文须为自然纯中文，严禁在站名、地名或运营商后自行追加英文括号注释（原文无括号时直接输出纯中文，如“伦敦地铁”“东南铁路”“温布利”，禁止“伦敦地铁（London Underground）”“温布利（Wembley）”）；'
+    '英国独立货运品牌保留通行简称（Freightliner、GBRf、EWS、DRS），勿直译为“货运班列”或“英国铁路货运公司”；空车回送译作“空车”或“空载列车”（如“驾驶这列伦敦地铁空车”）；Cross City 译“伯明翰跨城线”，WCML 译“西海岸干线”，ÖBB 统一译“奥铁”；约定技术缩写（PZB/LZB/AWS/ICE/TGV 等）可保留。'
+    '机车牌卡须严格二选一：(A)“运营商/品牌 + 涂装中文 + 型号 + 型[机车/动车组]”；(B)冷门代号原样保留完整英文（如 `Class 375/3 SEB`），严禁拼贴“XX 型 AB”。'
     '禁用英文半角双引号 "（改用“”或《》），原样保留全部数字、编组后缀与 ⟦T数字⟧ 占位符。只输出 JSON。'
 )
 SYSTEM_STATION = (
-    '你是《模拟火车世界 7》铁路站名与地名翻译专家。请将英国、欧洲或北美铁路车站、车辆段、调车场或地名译为规范、简洁的简体中文，仅输出译名本身。'
-    '禁止在括号外裸留未翻译的外文地名或后缀（如 Int、Spa、nad、Vlečka、nádraží、im Almtal）；'
+    '你是《模拟火车世界 7》铁路站名与地名翻译专家。请将英国、欧洲或北美铁路车站、车辆段、调车场或地名译为规范、简洁的纯简体中文，直接输出纯中文译名本身，严禁在中文后附加英文括号注释。'
+    '禁止裸留未翻译的外文地名或后缀（如 Int、Spa、nad、Vlečka、nádraží、im Almtal）；'
     'Depot/Yard/Sidings/Junction/Hbf/Bf 按铁路习惯译为车辆段/调车场/存车线/枢纽/总站/站；'
     '缩写规范：C.S.=客车存车线、F.L.T.=货运集装箱站、P.S.=发电厂、Car. M.D.=客车检修段、T.M.D.=机务检修段、DRS/GBRf=货运公司简称。'
     '禁用英文半角双引号 "（改用“”），原样保留 ⟦T数字⟧。只输出 JSON。'
@@ -179,8 +179,8 @@ SYSTEM_TEMPLATE = (
 )
 SYSTEM_REPAIR = (
     SYSTEM_GENERAL
-    + '\n本批为缺陷返修：输入含 prev_bad（上次错误译文）与 defect（具体问题，可能包含误译或被截断）。'
-    '请针对 defect 彻底修复，完整译出全部内容，勿留裸外文或生硬“XX 型 AB”牌卡，禁输出半角双引号 "。'
+    + '\n本批为缺陷返修：输入含 prev_bad（上次错误译文）与 defect（具体问题）。'
+    '请针对 defect 彻底修复：删除原文不含括号的冗余英文括号注释，保留 Freightliner/GBRf/EWS/DRS 通行简称并采用自然汉语语序（如“驾驶这列伦敦地铁空车”），勿留裸外文或生硬“XX 型 AB”牌卡，禁输出半角双引号 "。'
 )
 
 CURATED_OVERRIDES_RAW_URL = 'https://raw.githubusercontent.com/r11234567/tsw-cn/main/curated_overrides.json'
@@ -208,9 +208,37 @@ def load_curated_overrides(drive_path: Path | None = None, seed_overrides: dict 
                     }
         except Exception:
             pass
-    if target and not target.is_file() and seed:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(seed, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    if target and seed:
+        seed_text = json.dumps(seed, ensure_ascii=False, indent=2) + '\n'
+        new_seed_sha = hashlib.sha256(seed_text.encode('utf-8')).hexdigest()
+        sha_file = target.parent / '.curated_seed_sha.txt'
+        if not target.is_file():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(seed_text, encoding='utf-8')
+            sha_file.write_text(new_seed_sha + '\n', encoding='utf-8')
+        else:
+            try:
+                cur_text = target.read_text(encoding='utf-8')
+                cur_sha = hashlib.sha256(cur_text.encode('utf-8')).hexdigest()
+                prev_sha = sha_file.read_text(encoding='utf-8').strip() if sha_file.is_file() else ''
+                should_refresh = bool(prev_sha and cur_sha == prev_sha and cur_sha != new_seed_sha)
+                if not prev_sha and cur_sha != new_seed_sha:
+                    cur_obj = json.loads(cur_text)
+                    if (
+                        isinstance(cur_obj, dict)
+                        and len(cur_obj) == 140
+                        and cur_obj.get('Class 70 FL') == '货运班列（Freightliner）70 型机车'
+                        and cur_obj.get('Grain Oil Terminal') == '格雷恩油库'
+                        and 'Southeastern' not in cur_obj
+                    ):
+                        should_refresh = True
+                if should_refresh:
+                    target.write_text(seed_text, encoding='utf-8')
+                    sha_file.write_text(new_seed_sha + '\n', encoding='utf-8')
+                elif cur_sha == new_seed_sha and not sha_file.is_file():
+                    sha_file.write_text(new_seed_sha + '\n', encoding='utf-8')
+            except Exception:
+                pass
     merged = dict(seed)
     if target and target.is_file():
         try:
@@ -1691,9 +1719,9 @@ def run_audit_and_repair(
 
 SYSTEM_CRITIC = (
     '你是《模拟火车世界 7》资深铁路本地化审校员。逐条对照原文 src（可选 ref 为官方德文参考，冲突时以 src 为准）与当前译文 cur：\n'
-    '检查：1) 漏译整句、定语或数字；2) 语境误译（HEADLIGHTS=前照灯非标志灯、车载 Switches 页=开关非道岔、MU=重联、Cross City=伯明翰跨城线、左右翻反）；'
-    '机车牌卡须用“运营商中文+涂装中文+型号+型[机车/动车组]”或冷门代号原样保留 `Class ...`（禁 `375/3 型 SEB` 及“奥地利联邦铁路”）；\n'
-    '3) 括号外裸留 WCML 或外文词（仅允许中文后括号附原文如“斯特鲁德（Strood）”）、人名地名与 hint 冲突、或生硬机翻。\n'
+    '检查：1) 漏译整句、定语或数字；2) 语境误译（HEADLIGHTS=前照灯非标志灯、车载 Switches 页=开关非道岔、MU=重联、Cross City=伯明翰跨城线、Southeastern=东南铁路非东南高铁线、左右翻反）；'
+    '机车牌卡须用“运营商/品牌+涂装中文+型号+型[机车/动车组]”（Freightliner/GBRf/EWS/DRS 直接保留简称，禁“货运班列”“英国铁路货运公司”）或冷门代号原样保留 `Class ...`（禁 `375/3 型 SEB` 及“奥地利联邦铁路”）；\n'
+    '3) 译文须自然流畅，原文不含括号时删掉站名/地名/运营商后冗余的英文括号注释，裸留外文词、人名地名与 hint 冲突或生硬机翻（如“空载的伦敦地铁列车”改作“伦敦地铁空车”）。\n'
     '若 cur 已准确自然：ok=true，zh 原样返回 cur，note 留空。仅当确有错误或可明显改善时设 ok=false，zh 输出修正后简体中文（禁半角 "，原样保留 ⟦T数字⟧），note 简述原因。'
 )
 

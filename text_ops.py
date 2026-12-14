@@ -424,7 +424,7 @@ _FORBID_UPPER_IN_PROSE = {
     'DOOR', 'DOORS', 'BRAKE', 'STOP', 'OPEN', 'CLOSE',
 }
 _ALLOW_PROSE_LATIN_LOWER = {w.lower() for w in {
-    'S-Bahn', 'U-Bahn', 'EBuLa', 'SiFa', 'GBRf', 'Railjet', 'Cityjet', 'CityShuttle', 'Pendolino',
+    'S-Bahn', 'U-Bahn', 'EBuLa', 'SiFa', 'GBRf', 'Freightliner', 'Railjet', 'Cityjet', 'CityShuttle', 'Pendolino',
     'Flirt', 'Desiro', 'Talent', 'Taurus', 'Vectron', 'Sprinter', 'Pacer', 'Electrostar', 'Turbostar',
     'Voyager', 'Meridian', 'Javelin', 'Evero', 'Azuma', 'Nova', 'Aventra', 'Networker', 'Eurofima',
     'InterCity', 'EuroCity', 'RegioJet', 'Westbahn', 'FlixTrain', 'Nightjet', 'Najbrt', 'RABe',
@@ -460,6 +460,30 @@ def find_bare_foreign_words(source: str, target: str) -> list[str]:
             out.append(tok)
     return out
 
+
+_UNSOLICITED_LATIN_PAREN_RE = re.compile(r'[（(]\s*([A-Za-zÀ-ÖØ-öø-ÿ][A-Za-zÀ-ÖØ-öø-ÿ0-9\s\'’.,&/-]{2,48})\s*[）)]')
+_SHORT_UPPER_TECH_RE = re.compile(r'^[A-Z0-9/-]{2,5}$')
+
+
+def find_unsolicited_paren_glosses(source: str, target: str) -> list[str]:
+    """Flag English/foreign parenthetical glosses appended by the LLM when source had no parentheses."""
+    if not target or not HAN.search(target) or '(' in source or '（' in source:
+        return []
+    if _VEH_OR_FORM_RE.search(source.strip()):
+        return []
+    cleaned = TOKEN.sub(' ', target)
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _UNSOLICITED_LATIN_PAREN_RE.finditer(cleaned):
+        inner = m.group(1).strip()
+        if not inner or _SHORT_UPPER_TECH_RE.fullmatch(inner):
+            continue
+        if inner not in seen:
+            seen.add(inner)
+            out.append(inner)
+    return out
+
+
 _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'\b(?:Isle\s+of\s+Grain|Grain\s+Oil|Grain\b[^\n]*\bTerminal)\b', re.I), re.compile(r'谷物'), 'Grain Oil Terminal 为格雷恩油库/格雷恩石油码头，Grain 是地名非“谷物”'),
     (re.compile(r'\bCarlisle\s+N\.Y\.', re.I), re.compile(r'纽约'), 'Carlisle N.Y. 为“卡莱尔新编组场（New Yard）”，非“纽约”'),
@@ -478,6 +502,9 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'\bCross[\s-]+City\b', re.I), re.compile(r'交叉城市'), 'Cross City 为“伯明翰跨城线/跨城线”，禁止直译为“交叉城市”'),
     (re.compile(r'\bWCML\b'), re.compile(r'\bWCML\b'), 'WCML 应译为“西海岸干线”，请勿在译文中保留英文缩写 WCML'),
     (re.compile(r'^Manchester\s+Airport\s+Commuter$', re.I), re.compile(r'通勤列车'), 'Manchester Airport Commuter 为线路名，应译为“曼彻斯特机场通勤线”，非“通勤列车”'),
+    (re.compile(r'\bGB\s+Railfreight\b', re.I), re.compile(r'英国铁路货运(?:公司)?'), 'GB Railfreight 为英国私营货运品牌，请直接使用简称“GBRf”，勿译作“英国铁路货运公司”'),
+    (re.compile(r'\bFreightliner\b', re.I), re.compile(r'货运班列'), 'Freightliner 为英国货运公司品牌名，请保留“Freightliner”（如“Freightliner 70 型机车”“Freightliner 煤炭列车”），勿直译为“货运班列”'),
+    (re.compile(r'\bSoutheastern\b(?!\s+High\s*Speed)', re.I), re.compile(r'东南高铁线'), 'Southeastern 运营商请译为“东南铁路”，勿译作“东南高铁线”'),
 ]
 
 _REASON_HINTS = {
@@ -490,10 +517,11 @@ _REASON_HINTS = {
     'truncated_formation': '编组名称在“+”或括号处截断，丢失车厢或编组状态后缀',
     'number_dropped': '丢失了原文中的关键数字/年份/车号（如年代、编号、速度或指令数字）',
     'inline_untranslated': '中文句子中夹杂未翻译的普通英文单词',
-    'bare_foreign_word': '中文译文中裸留未翻译的外文词（请全部译为中文，如需附注原文仅允许放在中文后括号内）',
+    'bare_foreign_word': '中文译文中裸留未翻译的外文词（请全部译为自然纯中文，不要附加英文括号注释）',
+    'unsolicited_paren_gloss': '原文不含括号，请删除站名/地名/运营商后冗余的英文括号注释，直接输出自然纯中文',
     'awkward_vehicle_card': '车型牌卡语序生硬（须用“运营商中文+涂装中文+型号+型机车/动车组”，若代号冷门可原样保留英文型号如 Class 375/3 SEB）',
     'inconsistent_oebb': 'ÖBB 请统一译为“奥铁”，勿混用“奥地利联邦铁路”或半截保留 ÖBB',
-    'untranslated_foreign_place': '中文译文中裸留未翻译的外文地名或带变音符外文词（请完整汉化，仅允许在中文后用括号附原文如“斯特鲁德（Strood）”）',
+    'untranslated_foreign_place': '中文译文中裸留未翻译的外文地名或带变音符外文词（请直接完整汉化，不要保留外文原文或追加英文括号）',
     'sentence_dropped': '英文包含多句但中文译文明显漏翻整句',
     'untranslated_station': '站名/地名原文原样未翻译',
     'untranslated_prose': '英文句子原样未翻译',
@@ -648,6 +676,9 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
     if find_bare_foreign_words(ss, zs):
         reasons.append('bare_foreign_word')
 
+    if find_unsolicited_paren_glosses(ss, zs):
+        reasons.append('unsolicited_paren_gloss')
+
     for sp, tp, _hint in _DOMAIN_BAD_RULES:
         if sp.search(ss) and tp.search(zs):
             reasons.append('domain_mistranslation')
@@ -672,7 +703,13 @@ def describe_defects(source: str, target: str, reasons: list[str] | None = None)
         if tag == 'bare_foreign_word':
             bad_toks = find_bare_foreign_words(source, target)[:6]
             if bad_toks:
-                parts.append(f'以下外文词在中文句外裸留未译，请全部翻成中文（如需保留仅能置于中文后括号内）: {", ".join(bad_toks)}')
+                parts.append(f'以下外文词在译文中裸留未译，请全部译为自然纯中文（不要附加英文括号）: {", ".join(bad_toks)}')
+            else:
+                parts.append(_REASON_HINTS[tag])
+        elif tag == 'unsolicited_paren_gloss':
+            bad_parens = find_unsolicited_paren_glosses(source, target)[:6]
+            if bad_parens:
+                parts.append(f'原文不含括号，请删除冗余英文括号注释（{", ".join(bad_parens)}），直接输出自然纯中文')
             else:
                 parts.append(_REASON_HINTS[tag])
         elif tag == 'domain_mistranslation':
