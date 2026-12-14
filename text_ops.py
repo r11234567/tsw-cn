@@ -363,7 +363,7 @@ def is_verbatim_exempt_vehicle_code(source: str) -> bool:
     return len(_LOWER_EN_WORD_RE.findall(bare)) < 3
 
 
-_PUNCT_SPACE_BEFORE_RE = re.compile(r'(?<=[\u3400-\u9fffA-Za-z0-9）》」』】\.\?!])\s+([（），。：；！？、》”’])')
+_PUNCT_SPACE_BEFORE_RE = re.compile(r'(?<=[\u3400-\u9fffA-Za-z0-9）》」』】\.\?!])[^\S\r\n]+([（），。：；！？、》”’])')
 _PUNCT_SPACE_AFTER_OPEN_RE = re.compile(r'([（《“‘，。：；！？、])[^\S\r\n]+(?=\S)')
 _PUNCT_SPACE_AFTER_CLOSE_RE = re.compile(r'([）》”’])[^\S\r\n]+(?=[\u3400-\u9fff，。：；！？、）》”’])')
 _HAN_COLON_RE = re.compile(r'(?<=[\u3400-\u9fff）》」』】]):[^\S\r\n]*')
@@ -375,8 +375,8 @@ def normalize_zh_punctuation(source: str, target: str) -> str:
     """Apply deterministic Chinese punctuation/spacing cleanup without altering protected tokens."""
     if not isinstance(target, str) or not target or not HAN.search(target):
         return target
-    lead_len = len(source) - len(source.lstrip()) if isinstance(source, str) else 0
-    trail_len = len(source) - len(source.rstrip()) if isinstance(source, str) else 0
+    lead_len = len(source) - len(source.lstrip(' ')) if isinstance(source, str) else 0
+    trail_len = len(source) - len(source.rstrip(' ')) if isinstance(source, str) else 0
     lead_ws = source[:lead_len] if lead_len else ''
     trail_ws = source[len(source) - trail_len:] if trail_len else ''
 
@@ -407,10 +407,15 @@ _BARE_FOREIGN_PLACE_RE = re.compile(
     re.I,
 )
 _LATIN_TOKEN_RE = re.compile(r'(?<![A-Za-z0-9])[A-Za-zÀ-ÖØ-öø-ÿĀ-ž]{2,}(?:-[A-Za-zÀ-ÖØ-öø-ÿĀ-ž]{2,})*(?![A-Za-z0-9])')
+_VEH_PREFIX_OPS = (
+    r'(?:BR|DB|ÖBB|OBB|CD|ČD|SBB|NS|SNCF|GWR|LNER|LNWR|AWC|WMT|WMR|XC|NT|EMR|TPE|SWR|SN|SE|SEB|FL|'
+    r'DRS|GBRf|EWS|TFW|MBS|RCC|RTS|SETG|STB|RBH|JT|ATS|AABS|SHG|ECW|EMK|B2C|CMK|MAC|CLI|CLN|SYC|FTS)'
+)
 _VEH_OR_FORM_RE = re.compile(
     r'\s\+\s|\bx\s*\d+\b|\b\d+\s*x\b|\[\s*(?:Loaded|Empty|Unloaded|Coach|Car|Wagon|Light|Consist)|'
-    r'^(?:(?:BR|DB|ÖBB|OBB|CD|ČD|SBB|NS|SNCF|GWR|LNER|LNWR|AWC|WMT|WMR|XC|NT|EMR|TPE|SWR|SN|SE|SEB|FL|DRS|GBRf|EWS|TFW|MBS|RCC|RTS|SETG|STB|RBH|JT|ATS|AABS|SHG|ECW|EMK|B2C|CMK|MAC|CLI|CLN|SYC|FTS)\s+)?'
-    r'(?:Class\s*\d+|BR\s+\d+|E\d{2}|V\d{2,3}|\d{2,4}(?:[/-]\d+)?)\b',
+    rf'^(?:{_VEH_PREFIX_OPS}\s+)?(?:Class\s*\d+|BR\s+\d+|E\d{{2}}|V\d{{2,3}})\b|'
+    rf'^{_VEH_PREFIX_OPS}\s+\d{{2,4}}(?:[/-]\d+)?\b|'
+    r'^\d{2,3}/\d+\b',
     re.I,
 )
 _AWKWARD_VEHICLE_CARD_RE = re.compile(r'(?:^|\s)\d+(?:[/-]\d+)?\s*型\s+([A-Z]{2,5})(?:\s|$|[（(])')

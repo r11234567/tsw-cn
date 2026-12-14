@@ -324,7 +324,7 @@ def build_mod_ugc_bytes() -> bytes:
 _TM_LOCK = threading.Lock()
 _DRIVE_SYNC_LOCK = threading.Lock()
 _THREAD_LOCAL = threading.local()
-_PENDING_TM: dict[Path, list[str]] = defaultdict(list)
+_PENDING_COUNTS: dict[Path, int] = defaultdict(int)
 _LAST_TM_FLUSH: dict[Path, float] = {}
 TM_SYNC_INTERVAL_SEC = 30.0
 TM_SYNC_BATCH_LINES = 80
@@ -364,37 +364,55 @@ def _is_drive_fuse_path(path: Path) -> bool:
 def _tm_spool_path(path: Path) -> Path:
     spool_dir = LOCAL_CACHE / 'tm_spool'
     spool_dir.mkdir(parents=True, exist_ok=True)
-    return spool_dir / path.name
+    path_tag = hashlib.sha256(str(path).encode('utf-8')).hexdigest()[:8]
+    return spool_dir / f'{path_tag}_{path.name}'
 
 
 def flush_jsonl_tm(path: Path | None = None) -> None:
-    """Flush buffered Drive TM records (no os.fsync on FUSE) cleanly before reads or stage exits."""
+    """Flush disk-spooled Drive TM records atomically (recovering any crash-leftover .spool/.flushing files)."""
     with _DRIVE_SYNC_LOCK:
-        with _TM_LOCK:
-            targets = [path] if path is not None else [p for p, buf in _PENDING_TM.items() if buf]
-        for target in targets:
+        if path is not None:
+            targets = [path]
+        else:
+            seen: dict[Path, None] = {}
+            for p in (
+                globals().get('AI_TM_PATH'),
+                globals().get('STATION_TM_PATH'),
+                globals().get('TEMPLATE_TM_PATH'),
+                globals().get('AI_REVIEW_DONE_PATH'),
+            ):
+                if isinstance(p, Path):
+                    seen[p] = None
             with _TM_LOCK:
-                lines = _PENDING_TM.pop(target, [])
-            if not lines:
-                continue
-            payload = ''.join(lines)
-            try:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with target.open('a', encoding='utf-8') as f:
-                    f.write(payload)
-                    f.flush()
-                with _TM_LOCK:
-                    _LAST_TM_FLUSH[target] = time.monotonic()
-            except Exception:
-                with _TM_LOCK:
-                    _PENDING_TM[target] = lines + _PENDING_TM.get(target, [])
-                raise
+                for p in _PENDING_COUNTS:
+                    seen[p] = None
+            targets = list(seen)
+
+        for target in targets:
             spool = _tm_spool_path(target)
-            if spool.is_file():
-                try:
-                    spool.unlink()
-                except OSError:
-                    pass
+            flushing = spool.with_suffix(spool.suffix + '.flushing')
+
+            def _drain_flushing() -> None:
+                if not flushing.is_file():
+                    return
+                payload = flushing.read_text(encoding='utf-8')
+                if payload:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with target.open('a', encoding='utf-8') as f:
+                        f.write(payload)
+                        f.flush()
+                    with _TM_LOCK:
+                        _LAST_TM_FLUSH[target] = time.monotonic()
+                flushing.unlink()
+
+            _drain_flushing()
+            with _TM_LOCK:
+                _PENDING_COUNTS[target] = 0
+                has_spool = spool.is_file()
+                if has_spool:
+                    spool.replace(flushing)
+            if has_spool:
+                _drain_flushing()
 
 
 def prune_library_to_current(strings: dict, tm_path: Path | None = None) -> int:
@@ -592,11 +610,10 @@ def append_jsonl_tm(path: Path, records: list[dict], *, force_sync: bool = False
         with spool.open('a', encoding='utf-8') as sf:
             sf.writelines(lines)
             sf.flush()
-        buf = _PENDING_TM[path]
-        buf.extend(lines)
+        _PENDING_COUNTS[path] += len(lines)
         now = time.monotonic()
         last = _LAST_TM_FLUSH.setdefault(path, now)
-        if len(buf) >= TM_SYNC_BATCH_LINES or (now - last) >= TM_SYNC_INTERVAL_SEC:
+        if _PENDING_COUNTS[path] >= TM_SYNC_BATCH_LINES or (now - last) >= TM_SYNC_INTERVAL_SEC:
             should_flush = True
     if should_flush:
         flush_jsonl_tm(path)
@@ -2344,7 +2361,13 @@ if sample_ids:
         unmasked = normalize_zh_punctuation(src, unmasked)
         return unmasked if is_acceptable_translation(src, unmasked, mode='general') else None
 
-    ans = translate_with_bisect(sample_ids, _preview_row, _preview_val, SYSTEM_GENERAL, base_url, chosen, headers)
+    preview_repair = [sid for sid in sample_ids if ('ai', sid) in plan['rejected_by_key']]
+    preview_fresh = [sid for sid in sample_ids if ('ai', sid) not in plan['rejected_by_key']]
+    ans = {}
+    if preview_repair:
+        ans.update(translate_with_bisect(preview_repair, _preview_row, _preview_val, SYSTEM_REPAIR, base_url, chosen, headers))
+    if preview_fresh:
+        ans.update(translate_with_bisect(preview_fresh, _preview_row, _preview_val, SYSTEM_GENERAL, base_url, chosen, headers))
     now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
     append_jsonl_tm(
         AI_TM_PATH,

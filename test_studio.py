@@ -1776,6 +1776,63 @@ class StudioTests(unittest.TestCase):
             self.assertEqual(kept['A'], '用户保留A')
             self.assertEqual(kept['C'], '新C')
 
+    def test_veh_regex_newline_punctuation_and_spool_recovery(self):
+        # 1. Digit-leading non-vehicle strings MUST NOT be exempted by _VEH_OR_FORM_RE
+        for non_veh in ('2024 West Coast Main Line', '2024 Timetable', '1986 Cargo Line', '60 mph limit'):
+            self.assertFalse(text_ops.is_verbatim_exempt_vehicle_code(non_veh), non_veh)
+        self.assertEqual(
+            text_ops.audit_translation('2024 West Coast Main Line', '2024 West Coast Main Line'),
+            ['untranslated', 'no_han', 'high_latin_ratio'],
+        )
+        self.assertIn(
+            'bare_foreign_word',
+            text_ops.hard_rejection_reasons('1986 Cargo Line', '1986 货运 Line'),
+        )
+        self.assertIn(
+            'unsolicited_paren_gloss',
+            text_ops.hard_rejection_reasons('2024 Timetable', '2024 时刻表（Timetable）'),
+        )
+        for genuine_veh in ('Class 375/3 SEB', 'ÖBB 5022', '375/3 SEB', '66010 Freightliner x20 HKA [Loaded]'):
+            self.assertTrue(text_ops.is_verbatim_exempt_vehicle_code(genuine_veh), genuine_veh)
+
+        # 2. normalize_zh_punctuation MUST handle leading/trailing \n and \t without doubling tokens
+        self.assertEqual(
+            text_ops.normalize_zh_punctuation('\nWCML: Crewe\n', '\n西海岸干线:  克鲁\n'),
+            '\n西海岸干线：克鲁\n',
+        )
+        self.assertEqual(
+            text_ops.normalize_zh_punctuation('\tClass 170/5\t', '\t170/5 型 （WMT）\t'),
+            '\t170/5 型（WMT）\t',
+        )
+
+        # 3. Crash-safe tm_spool recovery (both spool-only and leftover .flushing recovery)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ns = load_colab_engine(root)
+            ns['_is_drive_fuse_path'] = lambda _p: True
+
+            s1, s2 = 'Crash Test One', 'Crash Test Two'
+            k1, k2 = text_ops.text_sha16(s1), text_ops.text_sha16(s2)
+            ns['append_jsonl_tm'](ns['AI_TM_PATH'], [{'k': k1, 's': s1, 'zh': '崩溃测试一', 'run': 'r1', 'sess': 's1'}])
+            # Not flushed yet -> only in spool, Drive file does not exist yet
+            self.assertFalse(ns['AI_TM_PATH'].is_file())
+            spool = ns['_tm_spool_path'](ns['AI_TM_PATH'])
+            self.assertTrue(spool.is_file())
+
+            # Simulate kernel crash (memory pending counters wiped) -> load_jsonl_tm auto-recovers 100%
+            ns['_PENDING_COUNTS'].clear()
+            hist, _, _ = ns['load_jsonl_tm'](ns['AI_TM_PATH'], 'r1', 's1')
+            self.assertEqual(hist.get(k1), '崩溃测试一')
+            self.assertFalse(spool.is_file())
+
+            # Simulate interrupted flush leaving a .flushing file behind
+            flushing = spool.with_suffix(spool.suffix + '.flushing')
+            flushing.write_text(json.dumps({'k': k2, 's': s2, 'zh': '中断恢复二', 'run': 'r1', 'sess': 's1'}, ensure_ascii=False) + '\n', encoding='utf-8')
+            hist2, _, _ = ns['load_jsonl_tm'](ns['AI_TM_PATH'], 'r1', 's1')
+            self.assertEqual(hist2.get(k1), '崩溃测试一')
+            self.assertEqual(hist2.get(k2), '中断恢复二')
+            self.assertFalse(flushing.is_file())
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
