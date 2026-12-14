@@ -52,7 +52,7 @@ def build():
     3. **只更新了几个 Mod**：在本机运行 `python extract_pack.py --only-mods <Mod名>` 或 `--changed-mods`，上传生成的 Delta ZIP 并保持 `MERGE_PREVIOUS_MODS = True`，即可只翻新 Mod、自动同步清理已卸载 Mod 与纠偏，并合并输出完整 `TSW7-ZH-Mods.pak`。
     4. **指定 DLC 强制重译 / 删除排除 / 库清理**：设置 `FORCE_RETRANSLATE_PAKS = ['Neckartalbahn']`、`EXCLUDE_DLC_PAKS = [...]`、`PRUNE_LIBRARY_TO_CURRENT = True`（安全拦截：仅在 `full + all` 模式下生效，清理前轮转保留多份 `.jsonl.bak`）。
     5. **只拼装 `imports/*.pak` 或手工修改 `manual_overrides.csv`**：运行第 1、2 节后**直接跳到第 6 节**即可无 GPU 秒级重打 PAK 并输出变动表对比与 QA 复核表。
-    6. **可选开启 AI 二审校对（语义级核对 `HEADLIGHTS`/`Switches` 等上下文错译与漏句）**：默认 `AI_REVIEW_ENABLED = False`；设 `AI_REVIEW_ENABLED = True` 并选 `AI_REVIEW_SCOPE = 'prose'`（推荐：长句/教程/简介+告警项）或 `'flagged'`（仅审告警/地名漂移项）或 `'all'`，支持 `library/ai_review_done.jsonl` 断点续审且修改明细写入 `outputs/ai_review_changes.csv`。
+    6. **方案 B+ AI 二审校对（默认已开启，一轮快翻 + 精准 `low` 思考二审，整体控制在 <=1.5x 耗时）**：Stage 1–3 全程关闭思考稳态直出；第 5 节末尾自动以 `AI_REVIEW_SCOPE = 'prose'`、`AI_REVIEW_BATCH_ROWS = 4`、`AI_REVIEW_REASONING_EFFORT = 'low'` 仅对长散文（`>=55` 字符且 `>=8` 词，自动跳过单句 `Drive this...` 模板简介）、创意带车次短标题（如 `1P07 - Saturday Night Crawl`）与告警/漂移项启用轻量思考润色（若检测到 `llama-server` 的 `json_schema` 与思考冲突会自动回退纯 JSON 容错解析）；支持 `library/ai_review_done.jsonl` 断点续审且修改明细写入 `outputs/ai_review_changes.csv`；不需要二审时在第 1 节改 `AI_REVIEW_ENABLED = False` 即可。
     ''')
 
     cell_specs = [

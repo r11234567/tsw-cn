@@ -31,11 +31,16 @@ STATION_BATCH_ROWS = 20
 MAX_BATCH_CHARS = 1200
 PREVIEW_ROWS = 12
 
-# --- AI 二审校对（可选触发，默认关闭；Colab 算力充裕时开启做语境级深度核对与纠错） ---
-AI_REVIEW_ENABLED = False      # True: 开启 Qwen4 独立审校员二次核对；False(默认): 跳过二审，仅跑硬伤自动返修
-AI_REVIEW_SCOPE = 'prose'      # 'prose'(推荐: 长句/教程/简介/故障提示+告警项, L4约5~8分钟) | 'flagged'(仅审告警/地名漂移项, 约1分钟) | 'all'(全量非班次文本)
-AI_REVIEW_MIN_CHARS = 35       # 'prose' 模式下进入二审的最短英文字符数（自动跳过纯站名班次）
-AI_REVIEW_BATCH_ROWS = 8       # 二审每批条数（小批量保证审校精度）
+# --- AI 二审校对（方案 B+：默认对长句/教程/创意短标题启用 Qwen4 原生 low 思考精细核对；仅约 +0.3x~0.5x 耗时） ---
+AI_REVIEW_ENABLED = True       # True(推荐): 开启 Qwen4 low 思考精准二审（语感最佳且控制 <=1.5x）；False: 跳过二审，仅跑硬伤自动返修
+AI_REVIEW_SCOPE = 'prose'      # 'prose'(推荐: 长散文>=55字且>=8词 + 创意带车次短标题 + 告警项，跳过模板发车句) | 'flagged'(仅审告警/地名漂移项) | 'all'(全量非班次文本)
+AI_REVIEW_MIN_CHARS = 55       # 'prose' 模式下进入二审的最短英文字符数（自动过滤短标签/编组名）
+AI_REVIEW_MIN_WORDS = 8        # 'prose' 模式下进入二审的最少英文词数
+AI_REVIEW_BATCH_ROWS = 4       # 二审每批条数（配合 low 思考防止长思考截断）
+AI_REVIEW_REASONING_EFFORT = 'low'  # 'low'(推荐) | 'off'(关闭思考二审)
+AI_REVIEW_REASONING_BUDGET = 512    # llama-server 原生思考硬上限（防个别条目死循环，仅二审会开启思考）
+AI_REVIEW_TEMPERATURE = 0.6    # Qwen4 low 思考推荐温度
+AI_REVIEW_TOP_P = 0.95         # Qwen4 low 思考推荐 top_p
 AI_REVIEW_SKIP_DONE = True     # True: 跳过 library/ai_review_done.jsonl 中已审过的条目（支持断线续审）
 
 TERM_OVERRIDES = {}  # 例如 {'Strood': '斯特鲁德'}
@@ -730,6 +735,7 @@ _PROMPT_TERM_STOPWORDS = {
     'on', 'off', 'set', 'high', 'low', 'fast', 'slow', 'hold', 'both', 'normal',
     'car', 'coach', 'sand', 'blind', 'active', 'volume', 'forward', 'reverse',
     'cabin', 'isolated', 'released', 'intermittent', 'energised', 'open', 'close',
+    'northern', 'neutral',
 }
 
 
@@ -782,24 +788,51 @@ def resolve_glossary_and_terms(
     return exact_map, compiled
 
 
+def _is_short_upper_acronym(term: str) -> bool:
+    """Return True for 2-3 char ASCII ALL-CAPS alphabetic acronyms (matched case-sensitively)."""
+    return 2 <= len(term) <= 3 and term.isascii() and term.isalpha() and term.isupper()
+
+
 def build_term_matcher(compiled_terms: list[tuple[re.Pattern, str, str]]):
-    """Compile one longest-first alternation regex matching all prompt terms in a single pass."""
-    terms_by_low: dict[str, tuple[str, str]] = {}
+    """Compile longest-first term matchers (case-sensitive for 2-3 char ALL-CAPS acronyms, case-insensitive otherwise)."""
+    terms_cs: dict[str, tuple[str, str]] = {}
+    terms_ci: dict[str, tuple[str, str]] = {}
     for _pat, en_s, zh_s in compiled_terms:
-        terms_by_low[en_s.lower()] = (en_s, zh_s)
-    if not terms_by_low:
+        if _is_short_upper_acronym(en_s):
+            terms_cs[en_s] = (en_s, zh_s)
+        else:
+            terms_ci[en_s.lower()] = (en_s, zh_s)
+    if not terms_cs and not terms_ci:
         return lambda _text: {}
-    ordered = sorted(terms_by_low.keys(), key=len, reverse=True)
-    combo = re.compile(r'(?<!\w)(?:' + '|'.join(re.escape(k) for k in ordered) + r')(?!\w)', re.I)
+
+    combo_ci = (
+        re.compile(r'(?<!\w)(?:' + '|'.join(re.escape(k) for k in sorted(terms_ci, key=len, reverse=True)) + r')(?!\w)', re.I)
+        if terms_ci else None
+    )
+    combo_cs = (
+        re.compile(r'(?<!\w)(?:' + '|'.join(re.escape(k) for k in sorted(terms_cs, key=len, reverse=True)) + r')(?!\w)')
+        if terms_cs else None
+    )
 
     def _match(text: str) -> dict[str, str]:
         if not text:
             return {}
         found: dict[str, str] = {}
-        for m in combo.finditer(text):
-            pair = terms_by_low.get(m.group(0).lower())
-            if pair and pair[0] not in found:
-                found[pair[0]] = pair[1]
+        ci_spans: list[tuple[int, int]] = []
+        if combo_ci is not None:
+            for m in combo_ci.finditer(text):
+                ci_spans.append((m.start(), m.end()))
+                pair = terms_ci.get(m.group(0).lower())
+                if pair and pair[0] not in found:
+                    found[pair[0]] = pair[1]
+        if combo_cs is not None:
+            for m in combo_cs.finditer(text):
+                ms, me = m.start(), m.end()
+                if any(cs <= ms and me <= ce for cs, ce in ci_spans):
+                    continue
+                pair = terms_cs.get(m.group(0))
+                if pair and pair[0] not in found:
+                    found[pair[0]] = pair[1]
         return found
 
     return _match
@@ -1184,6 +1217,49 @@ def _extract_partial_json_rows(content: str) -> list[dict]:
     return out
 
 
+_THINK_BLOCK_RE = re.compile(r'<think>.*?</think>', re.S)
+_CODE_FENCE_RE = re.compile(r'^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$', re.S | re.I)
+
+
+def _strip_thinking_and_fence(content: str) -> str:
+    """Strip any Qwen <think>...</think> block and outer Markdown JSON code fences."""
+    if not content:
+        return ''
+    cleaned = _THINK_BLOCK_RE.sub('', content)
+    if '<think>' in cleaned:
+        cleaned = cleaned.split('<think>', 1)[0]
+    cleaned = cleaned.strip()
+    m_fence = _CODE_FENCE_RE.match(cleaned)
+    if m_fence:
+        cleaned = m_fence.group(1).strip()
+    return cleaned
+
+
+def _parse_json_rows(content: str, finish_reason: str | None = None) -> list[dict]:
+    """Parse structured {'rows': [...]} JSON tolerantly even after <think> blocks or truncation."""
+    cleaned = _strip_thinking_and_fence(content)
+    if not cleaned:
+        return []
+    if finish_reason == 'length':
+        return _extract_partial_json_rows(cleaned)
+    try:
+        data = json.loads(cleaned)
+        rows = data.get('rows') if isinstance(data, dict) else None
+        if isinstance(rows, list):
+            return rows
+    except json.JSONDecodeError:
+        pass
+    idx = cleaned.find('{')
+    if idx >= 0:
+        try:
+            obj, _ = json.JSONDecoder().raw_decode(cleaned, idx)
+            if isinstance(obj, dict) and isinstance(obj.get('rows'), list):
+                return obj['rows']
+        except json.JSONDecodeError:
+            pass
+    return _extract_partial_json_rows(cleaned)
+
+
 def llm_translate_batch(
     items: list[dict],
     system_prompt: str,
@@ -1204,7 +1280,7 @@ def llm_translate_batch(
         'model': model_name,
         'temperature': temperature,
         'max_tokens': min(2800, max(1024, len(user_content) * 2 + 400)),
-        'chat_template_kwargs': {'enable_thinking': False},
+        'chat_template_kwargs': {'enable_thinking': False, 'reasoning_effort': 'off'},
         'response_format': response_format,
         'messages': [
             {'role': 'system', 'content': system_prompt},
@@ -1238,10 +1314,7 @@ def llm_translate_batch(
     resp.raise_for_status()
     choice = resp.json()['choices'][0]
     content = choice.get('message', {}).get('content', '')
-    if choice.get('finish_reason') == 'length':
-        rows = _extract_partial_json_rows(content)
-    else:
-        rows = json.loads(content).get('rows', [])
+    rows = _parse_json_rows(content, choice.get('finish_reason'))
     out = {}
     for row in rows:
         pos = row.get('id')
@@ -1809,6 +1882,13 @@ REVIEW_SCHEMA = {
 }
 
 
+SYSTEM_CRITIC_PLAIN_JSON_SUFFIX = '\n只输出合法 JSON 对象 {"rows":[{"id":0,"ok":true,"zh":"...","note":""}]}，禁止输出 Markdown 代码块或任何额外说明。'
+
+
+class _GrammarThinkingConflict(RuntimeError):
+    """Raised when llama-server rejects response_format=json_schema alongside thinking mode."""
+
+
 def llm_review_batch(
     items: list[dict],
     system_prompt: str,
@@ -1816,8 +1896,15 @@ def llm_review_batch(
     model_name: str,
     req_headers: dict,
     response_format_mode: str | None = None,
-    temperature: float = 0.15,
+    temperature: float | None = None,
+    top_p: float | None = None,
+    reasoning_effort: str | None = None,
+    use_json_schema: bool = True,
 ) -> dict[int, dict]:
+    effort = (
+        reasoning_effort if reasoning_effort is not None else str(globals().get('AI_REVIEW_REASONING_EFFORT', 'low'))
+    ).strip().lower()
+    thinking_on = effort not in ('off', '', 'none', 'false')
     fmt_mode = response_format_mode or globals().get('RESPONSE_FORMAT_MODE', 'llama.cpp')
     response_format = (
         {'type': 'json_schema', 'json_schema': {'name': 'tsw_critic_review', 'schema': REVIEW_SCHEMA, 'strict': True}}
@@ -1825,18 +1912,34 @@ def llm_review_batch(
         else {'type': 'json_schema', 'schema': REVIEW_SCHEMA}
     )
     user_content = json.dumps(items, ensure_ascii=False)
+    if thinking_on:
+        chat_kwargs = {'enable_thinking': True, 'reasoning_effort': effort}
+        temp = float(globals().get('AI_REVIEW_TEMPERATURE', 0.6)) if temperature is None else temperature
+        tp = float(globals().get('AI_REVIEW_TOP_P', 0.95)) if top_p is None else top_p
+        max_toks = 2800
+    else:
+        chat_kwargs = {'enable_thinking': False, 'reasoning_effort': 'off'}
+        temp = 0.15 if temperature is None else temperature
+        tp = top_p
+        max_toks = min(2800, max(1200, len(user_content) * 2 + 600))
+
     payload = {
         'model': model_name,
-        'temperature': temperature,
-        'max_tokens': min(2800, max(1200, len(user_content) * 2 + 600)),
-        'chat_template_kwargs': {'enable_thinking': False},
-        'response_format': response_format,
+        'temperature': temp,
+        'max_tokens': max_toks,
+        'chat_template_kwargs': chat_kwargs,
         'messages': [
             {'role': 'system', 'content': system_prompt},
             {'role': 'user', 'content': user_content},
         ],
     }
+    if tp is not None:
+        payload['top_p'] = tp
+    if use_json_schema:
+        payload['response_format'] = response_format
 
+    grammar_err_re = re.compile(r'grammar|schema|think|reason|json', re.I)
+    context_err_re = re.compile(r'context|maximum|length|tokens|max_tokens', re.I)
     backoffs = (2, 5, 10)
     resp = None
     for attempt in range(len(backoffs) + 1):
@@ -1846,6 +1949,9 @@ def llm_review_batch(
             resp = _get_http_session().post(
                 endpoint_url + '/v1/chat/completions', headers=req_headers, timeout=(10, 600), json=payload
             )
+            if use_json_schema and thinking_on and resp.status_code in (400, 422, 500) and not context_err_re.search(resp.text):
+                if resp.status_code in (400, 422) or grammar_err_re.search(resp.text):
+                    raise _GrammarThinkingConflict(resp.text[-600:])
             if resp.status_code in (429, 500, 502, 503, 504) and attempt < len(backoffs):
                 time.sleep(backoffs[attempt])
                 continue
@@ -1858,15 +1964,12 @@ def llm_review_batch(
             time.sleep(backoffs[attempt])
 
     assert resp is not None
-    if resp.status_code in (400, 422) and not re.search(r'context|maximum|length|tokens|max_tokens', resp.text, re.I):
+    if resp.status_code in (400, 422) and not context_err_re.search(resp.text):
         raise RuntimeError(f'审校接口拒绝请求 ({resp.status_code}): {resp.text[-1200:]}')
     resp.raise_for_status()
     choice = resp.json()['choices'][0]
     content = choice.get('message', {}).get('content', '')
-    if choice.get('finish_reason') == 'length':
-        rows = _extract_partial_json_rows(content)
-    else:
-        rows = json.loads(content).get('rows', [])
+    rows = _parse_json_rows(content, choice.get('finish_reason'))
     out = {}
     for row in rows:
         pos = row.get('id')
@@ -1875,6 +1978,8 @@ def llm_review_batch(
         note = row.get('note', '')
         if type(pos) is int and 0 <= pos < len(items) and isinstance(ok, bool) and isinstance(zh, str):
             out[pos] = {'ok': ok, 'zh': zh.strip(), 'note': note.strip() if isinstance(note, str) else ''}
+    if not out and items and thinking_on and use_json_schema and '"rows"' not in _strip_thinking_and_fence(content):
+        raise _GrammarThinkingConflict('json_schema + thinking returned non-structured output')
     return out
 
 
@@ -1910,7 +2015,8 @@ def select_ai_review_candidates(
     strings: dict,
     *,
     scope: str = 'prose',
-    min_chars: int = 35,
+    min_chars: int = 55,
+    min_words: int = 8,
     skip_done: bool = True,
     done_path: Path | None = None,
 ) -> tuple[list[str], dict[str, list[str]], dict[str, list[str]]]:
@@ -1950,7 +2056,10 @@ def select_ai_review_candidates(
         if scope == 'flagged':
             include = is_flagged
         elif scope == 'prose':
-            include = is_flagged or (not is_service and len(src.strip()) >= min_chars)
+            is_prefixed_title = is_prefixed_non_service_title(src)
+            is_prose = is_natural_prose_for_review(src, min_chars=min_chars, min_words=min_words)
+            is_boilerplate = is_boilerplate_drive_service_desc(src)
+            include = is_flagged or is_prefixed_title or (is_prose and not is_boilerplate)
         elif scope == 'all':
             include = is_flagged or (not is_service)
         else:
@@ -1975,6 +2084,9 @@ def _review_with_bisect(
     model_name: str,
     req_headers: dict,
     retry: bool = True,
+    system_prompt: str = SYSTEM_CRITIC,
+    reasoning_effort: str | None = None,
+    use_json_schema: bool = True,
 ) -> dict[str, dict]:
     payloads = []
     tokens_list = []
@@ -1985,12 +2097,17 @@ def _review_with_bisect(
 
     answers: dict[str, dict] = {}
     try:
-        raw = llm_review_batch(payloads, SYSTEM_CRITIC, endpoint_url, model_name, req_headers)
+        raw = llm_review_batch(
+            payloads, system_prompt, endpoint_url, model_name, req_headers,
+            reasoning_effort=reasoning_effort, use_json_schema=use_json_schema,
+        )
         for pos, res in raw.items():
             item_id = ids[pos]
             checked = validate_fn(item_id, res, tokens_list[pos])
             if checked is not None:
                 answers[item_id] = checked
+    except _GrammarThinkingConflict:
+        raise
     except requests.HTTPError as err:
         if err.response is not None and err.response.status_code not in (400, 413, 422):
             raise
@@ -2000,10 +2117,19 @@ def _review_with_bisect(
     missing = [item_id for item_id in ids if item_id not in answers]
     if len(missing) > 1:
         mid = len(missing) // 2
-        answers.update(_review_with_bisect(missing[:mid], build_row_fn, validate_fn, endpoint_url, model_name, req_headers))
-        answers.update(_review_with_bisect(missing[mid:], build_row_fn, validate_fn, endpoint_url, model_name, req_headers))
+        answers.update(_review_with_bisect(
+            missing[:mid], build_row_fn, validate_fn, endpoint_url, model_name, req_headers,
+            system_prompt=system_prompt, reasoning_effort=reasoning_effort, use_json_schema=use_json_schema,
+        ))
+        answers.update(_review_with_bisect(
+            missing[mid:], build_row_fn, validate_fn, endpoint_url, model_name, req_headers,
+            system_prompt=system_prompt, reasoning_effort=reasoning_effort, use_json_schema=use_json_schema,
+        ))
     elif missing and (len(ids) > 1 or retry):
-        answers.update(_review_with_bisect(missing, build_row_fn, validate_fn, endpoint_url, model_name, req_headers, retry=False))
+        answers.update(_review_with_bisect(
+            missing, build_row_fn, validate_fn, endpoint_url, model_name, req_headers, retry=False,
+            system_prompt=system_prompt, reasoning_effort=reasoning_effort, use_json_schema=use_json_schema,
+        ))
     return answers
 
 
@@ -2020,7 +2146,9 @@ def run_ai_review(
     active_slots: int = 1,
     review_scope: str | None = None,
     min_chars: int | None = None,
+    min_words: int | None = None,
     batch_rows: int | None = None,
+    reasoning_effort: str | None = None,
     skip_done: bool | None = None,
     scope: str = SCOPE,
     reuse_drive_tm: bool = True,
@@ -2037,8 +2165,13 @@ def run_ai_review(
 ) -> dict:
     """Opt-in Pass-2 AI Critic Review: inspects existing translations in context and fixes semantic/contextual errors safely."""
     r_scope = review_scope or globals().get('AI_REVIEW_SCOPE', 'prose')
-    r_min_chars = int(globals().get('AI_REVIEW_MIN_CHARS', 35) if min_chars is None else min_chars)
-    r_batch = int(globals().get('AI_REVIEW_BATCH_ROWS', 8) if batch_rows is None else batch_rows)
+    r_min_chars = int(globals().get('AI_REVIEW_MIN_CHARS', 55) if min_chars is None else min_chars)
+    r_min_words = int(globals().get('AI_REVIEW_MIN_WORDS', 8) if min_words is None else min_words)
+    r_batch = int(globals().get('AI_REVIEW_BATCH_ROWS', 4) if batch_rows is None else batch_rows)
+    r_effort = (
+        reasoning_effort if reasoning_effort is not None else str(globals().get('AI_REVIEW_REASONING_EFFORT', 'low'))
+    ).strip().lower()
+    r_thinking_on = r_effort not in ('off', '', 'none', 'false')
     r_skip = bool(globals().get('AI_REVIEW_SKIP_DONE', True) if skip_done is None else skip_done)
 
     plan = compute_work_plan(
@@ -2057,9 +2190,12 @@ def run_ai_review(
         repak_bin=repak_bin,
     )
     candidates, hints_by_sid, drift_map = select_ai_review_candidates(
-        plan, strings, scope=r_scope, min_chars=r_min_chars, skip_done=r_skip
+        plan, strings, scope=r_scope, min_chars=r_min_chars, min_words=r_min_words, skip_done=r_skip
     )
-    print(f'[AI二审启动] scope={r_scope} | 待审校 {len(candidates):,} 条 (地名统一提醒 {len(drift_map):,} 条)...')
+    print(
+        f'[AI二审启动] scope={r_scope} | thinking={r_effort if r_thinking_on else "off"} | '
+        f'batch={r_batch} | 待审校 {len(candidates):,} 条 (地名统一提醒 {len(drift_map):,} 条)...'
+    )
 
     changes: list[dict] = []
     reviewed_total = 0
@@ -2099,9 +2235,28 @@ def run_ai_review(
                 return None
             return {'ok': False, 'zh': fixed, 'note': res['note'] or 'AI二审修正'}
 
+        review_state = {'use_json_schema': True}
+
         def _rev_worker(batch):
             nonlocal reviewed_total
-            ans = _review_with_bisect(batch, _rev_row, _rev_val, endpoint_url, model_name, req_headers)
+            with _TM_LOCK:
+                use_schema = review_state['use_json_schema']
+            sys_prompt = SYSTEM_CRITIC if use_schema else (SYSTEM_CRITIC + SYSTEM_CRITIC_PLAIN_JSON_SUFFIX)
+            try:
+                ans = _review_with_bisect(
+                    batch, _rev_row, _rev_val, endpoint_url, model_name, req_headers,
+                    system_prompt=sys_prompt, reasoning_effort=r_effort, use_json_schema=use_schema,
+                )
+            except _GrammarThinkingConflict:
+                with _TM_LOCK:
+                    if review_state['use_json_schema']:
+                        print('[AI二审] 检测到 llama-server json_schema 与思考模式冲突，自动切换为纯 JSON 容错解析（保留 low 思考）...', flush=True)
+                        review_state['use_json_schema'] = False
+                ans = _review_with_bisect(
+                    batch, _rev_row, _rev_val, endpoint_url, model_name, req_headers,
+                    system_prompt=SYSTEM_CRITIC + SYSTEM_CRITIC_PLAIN_JSON_SUFFIX,
+                    reasoning_effort=r_effort, use_json_schema=False,
+                )
             now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
             tm_updates = []
             done_records = []
@@ -2128,15 +2283,22 @@ def run_ai_review(
                 reviewed_total += len(ans)
                 changes.extend(local_changes)
 
+        batches = list(make_batches(candidates, _rev_row, r_batch, max_chars=1400))
         try:
-            run_parallel_batches(
-                make_batches(candidates, _rev_row, r_batch, max_chars=1400),
-                _rev_worker,
-                len(candidates),
-                active_slots,
-                'AI 二审校对',
-                tqdm_cls=tqdm_cls,
-            )
+            if r_thinking_on and batches:
+                _rev_worker(batches[0])
+                rem_batches = batches[1:]
+            else:
+                rem_batches = batches
+            if rem_batches:
+                run_parallel_batches(
+                    rem_batches,
+                    _rev_worker,
+                    sum(len(b) for b in rem_batches),
+                    active_slots,
+                    'AI 二审校对',
+                    tqdm_cls=tqdm_cls,
+                )
         finally:
             flush_jsonl_tm(AI_TM_PATH)
             flush_jsonl_tm(AI_REVIEW_DONE_PATH)
@@ -2313,6 +2475,14 @@ else:
             for n in (22, 28, 34)
         ]
 
+_review_effort = str(globals().get('AI_REVIEW_REASONING_EFFORT', 'low')).strip().lower()
+_review_budget = max(64, int(globals().get('AI_REVIEW_REASONING_BUDGET', 512)))
+_reasoning_args = (
+    ['--reasoning', 'auto', '--reasoning-budget', str(_review_budget)]
+    if _review_effort not in ('off', '', 'none', 'false')
+    else ['--reasoning', 'off']
+)
+
 vram_error = re.compile(r'cuda[^\n]*out of memory|out of memory[^\n]*cuda|(?:failed|unable) to allocate[^\n]*cuda', re.I)
 active_slots = 1
 for attempt, (prof_name, extra_args, slots) in enumerate(profiles, 1):
@@ -2320,7 +2490,7 @@ for attempt, (prof_name, extra_args, slots) in enumerate(profiles, 1):
     cmd = [
         str(binary[0]), '--host', '127.0.0.1', '--port', str(port),
         '--no-webui', '--device', 'CUDA0', '--fit', 'off', '-ngl', '999',
-        '--jinja', '--reasoning', 'off', '--alias', chosen,
+        '--jinja', *_reasoning_args, '--alias', chosen,
     ] + extra_args
     print(f'正在启动 {gpu_name} | {free_mib:,} MiB | 配置 {prof_name} ({chosen})...', flush=True)
     with log.open('w') as out_f:

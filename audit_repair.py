@@ -196,7 +196,7 @@ def _load_colab_namespace(
     prune_stale: bool = False,
     ai_review: bool = False,
     ai_review_scope: str = 'prose',
-    ai_review_min_chars: int = 35,
+    ai_review_min_chars: int = 55,
 ) -> dict:
     src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
     sections = {}
@@ -260,6 +260,9 @@ def _load_colab_namespace(
         'find_station_consistency_issues': text_ops.find_station_consistency_issues,
         'is_verbatim_exempt_vehicle_code': text_ops.is_verbatim_exempt_vehicle_code,
         'normalize_zh_punctuation': text_ops.normalize_zh_punctuation,
+        'is_boilerplate_drive_service_desc': text_ops.is_boilerplate_drive_service_desc,
+        'is_prefixed_non_service_title': text_ops.is_prefixed_non_service_title,
+        'is_natural_prose_for_review': text_ops.is_natural_prose_for_review,
         'IN_COLAB': False,
         'ZIP_CURATED_OVERRIDES': {},
         'CURATED_OVERRIDES_PATH': work_root / 'library' / 'curated_overrides.json',
@@ -291,7 +294,12 @@ def _load_colab_namespace(
         'AI_REVIEW_ENABLED': ai_review,
         'AI_REVIEW_SCOPE': ai_review_scope,
         'AI_REVIEW_MIN_CHARS': ai_review_min_chars,
-        'AI_REVIEW_BATCH_ROWS': 8,
+        'AI_REVIEW_MIN_WORDS': 8,
+        'AI_REVIEW_BATCH_ROWS': 4,
+        'AI_REVIEW_REASONING_EFFORT': 'low',
+        'AI_REVIEW_REASONING_BUDGET': 512,
+        'AI_REVIEW_TEMPERATURE': 0.6,
+        'AI_REVIEW_TOP_P': 0.95,
         'AI_REVIEW_SKIP_DONE': True,
         'RESPONSE_FORMAT_MODE': 'llama.cpp',
         'TERM_OVERRIDES': {},
@@ -325,7 +333,7 @@ def audit_and_repair_workspace(
     prune_stale: bool = False,
     ai_review: bool = False,
     ai_review_scope: str = 'prose',
-    ai_review_min_chars: int = 35,
+    ai_review_min_chars: int = 55,
     pack: bool = True,
     repak_bin: Path | None = None,
 ) -> dict:
@@ -426,7 +434,7 @@ def main(argv=None):
     parser.add_argument('--prune', action='store_true', help='修补后清理失效旧条目与坏缓存条目')
     parser.add_argument('--ai-review', action='store_true', help='可选开启 AI 二审校对（需配合 --endpoint，查漏译/语境错译/地名漂移）')
     parser.add_argument('--ai-review-scope', default='prose', choices=['prose', 'flagged', 'all'], help='AI 二审范围（默认 prose）')
-    parser.add_argument('--ai-review-min-chars', type=int, default=35, help='prose 模式下进入 AI 二审的最短英文字符数（默认 35）')
+    parser.add_argument('--ai-review-min-chars', type=int, default=55, help='prose 模式下进入 AI 二审的最短英文字符数（默认 55）')
     parser.add_argument('--no-pack', action='store_true', help='仅核对修补 TM，不重打 .pak')
     args = parser.parse_args(argv)
 

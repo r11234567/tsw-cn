@@ -73,6 +73,9 @@ def load_colab_engine(work_root: Path):
         'find_station_consistency_issues': text_ops.find_station_consistency_issues,
         'is_verbatim_exempt_vehicle_code': text_ops.is_verbatim_exempt_vehicle_code,
         'normalize_zh_punctuation': text_ops.normalize_zh_punctuation,
+        'is_boilerplate_drive_service_desc': text_ops.is_boilerplate_drive_service_desc,
+        'is_prefixed_non_service_title': text_ops.is_prefixed_non_service_title,
+        'is_natural_prose_for_review': text_ops.is_natural_prose_for_review,
         'IN_COLAB': False,
         'ZIP_CURATED_OVERRIDES': json.loads((ROOT / 'curated_overrides.json').read_text(encoding='utf-8')),
         'CURATED_OVERRIDES_PATH': work_root / 'library' / 'curated_overrides.json',
@@ -100,10 +103,15 @@ def load_colab_engine(work_root: Path):
         'MERGE_PREVIOUS_MODS': True,
         'ALLOW_PARTIAL_PACK': True,
         'MAX_BATCH_CHARS': 1200,
-        'AI_REVIEW_ENABLED': False,
+        'AI_REVIEW_ENABLED': True,
         'AI_REVIEW_SCOPE': 'prose',
-        'AI_REVIEW_MIN_CHARS': 35,
-        'AI_REVIEW_BATCH_ROWS': 8,
+        'AI_REVIEW_MIN_CHARS': 55,
+        'AI_REVIEW_MIN_WORDS': 8,
+        'AI_REVIEW_BATCH_ROWS': 4,
+        'AI_REVIEW_REASONING_EFFORT': 'low',
+        'AI_REVIEW_REASONING_BUDGET': 512,
+        'AI_REVIEW_TEMPERATURE': 0.6,
+        'AI_REVIEW_TOP_P': 0.95,
         'AI_REVIEW_SKIP_DONE': True,
         'RESPONSE_FORMAT_MODE': 'llama.cpp',
         'TERM_OVERRIDES': {},
@@ -2125,6 +2133,156 @@ class StudioTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_plan_b_plus_review_routing_and_term_case_sensitivity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ns = load_colab_engine(root)
 
-if __name__ == '__main__':
-    unittest.main(verbosity=2)
+            # 1) Stopwords & case-sensitive 2-3 char ALL-CAPS acronym matcher
+            exact_map, compiled_terms = ns['resolve_glossary_and_terms'](
+                {
+                    'Northern': '北方列车',
+                    'Neutral': '中立',
+                    'MR': '主风缸',
+                    'CC': '越野铁路',
+                    'NT': '北方列车',
+                    'Class 70 FL': '福莱特莱纳 70 型机车',
+                    'FL': '福莱特莱纳',
+                },
+                {},
+            )
+            self.assertEqual(exact_map['Northern'], '北方列车')
+            self.assertEqual(exact_map['Neutral'], '中立')
+            prompt_keys = {t[1] for t in compiled_terms}
+            self.assertNotIn('Northern', prompt_keys)
+            self.assertNotIn('Neutral', prompt_keys)
+
+            matcher = ns['build_term_matcher'](compiled_terms)
+            self.assertEqual(matcher('Travel across northern England with Mr. Smith in neutral.'), {})
+            self.assertEqual(matcher('Check MR pressure on NT Class 70 FL unit.'), {'MR': '主风缸', 'NT': '北方列车', 'Class 70 FL': '福莱特莱纳 70 型机车'})
+
+            # 2) Deterministic review candidate classification helpers
+            self.assertTrue(text_ops.is_boilerplate_drive_service_desc('Drive this Avanti West Coast service between London Euston and Milton Keynes Central.'))
+            self.assertTrue(text_ops.is_boilerplate_drive_service_desc('Operate this service from St. Pancras to Luton.'))
+            self.assertFalse(text_ops.is_boilerplate_drive_service_desc('Drive this service between London Euston and Milton Keynes Central. Keep an eye on adverse signals ahead.'))
+
+            self.assertTrue(text_ops.is_prefixed_non_service_title('1P07 - Saturday Night Crawl'))
+            self.assertTrue(text_ops.is_prefixed_non_service_title('1A26 - Blocked at Camden'))
+            self.assertFalse(text_ops.is_prefixed_non_service_title('4L67: Trafford Park F.L.T. to Felixstowe North F.L.T.'))
+            self.assertFalse(text_ops.is_prefixed_non_service_title('0S46: Shunt Move (Part 1)'))
+
+            # 3) select_ai_review_candidates routing under scope='prose'
+            s_bp_clean = 'Drive this Avanti West Coast service between London Euston and Milton Keynes Central.'
+            s_bp_flag = 'Drive this service between Wembley Yard and Bescot Down Side in 5 minutes.'
+            s_bp_multi = 'Drive this service between London Euston and Watford Junction. Watch for speed restrictions.'
+            s_short_label = '4-car DMU Consist with Brake Van'
+            s_title_crawl = '1P07 - Saturday Night Crawl'
+            s_title_camden = '1A26 - Blocked at Camden'
+            s_prose_long = 'Before we can move anywhere, the cab needs to be set up properly for departure.'
+            all_texts = [s_bp_clean, s_bp_flag, s_bp_multi, s_short_label, s_title_crawl, s_title_camden, s_prose_long]
+            strings = {
+                text_ops.text_sha16(s): {'s': s, 'de': '', 'scopes': ['dlc'], 'paks': ['DLC1']}
+                for s in all_texts
+            }
+            dlc_tables = {
+                'TS2Prototype/Plugins/DLC/DLC1/Content/Localization/DLC1/zh/DLC1.locres': {
+                    'pak': 'DLC1',
+                    'entries': [[f'NS/R{i}', locres.native_hash(rec['s']), None, sid] for i, (sid, rec) in enumerate(strings.items())],
+                }
+            }
+            mod_tables = {'core_path': 'CSXHeavyHaul.locres', 'stock_core': [], 'mods': {}}
+            ns['append_jsonl_tm'](ns['AI_TM_PATH'], [
+                {'k': text_ops.text_sha16(s_bp_clean), 's': s_bp_clean, 'zh': '驾驶这趟阿万蒂西海岸列车，在伦敦尤斯顿与米尔顿凯恩斯中央之间运行。', 'run': 'r1'},
+                {'k': text_ops.text_sha16(s_bp_flag), 's': s_bp_flag, 'zh': '驾驶这趟列车，在温布利与贝斯科特之间运行。', 'run': 'r1'},
+                {'k': text_ops.text_sha16(s_bp_multi), 's': s_bp_multi, 'zh': '驾驶这趟列车在伦敦尤斯顿与沃特福德枢纽之间运行，请注意前方限速。', 'run': 'r1'},
+                {'k': text_ops.text_sha16(s_short_label), 's': s_short_label, 'zh': '带守车的四节内燃动车组', 'run': 'r1'},
+                {'k': text_ops.text_sha16(s_title_crawl), 's': s_title_crawl, 'zh': '1P07 - 周六夜行', 'run': 'r1'},
+                {'k': text_ops.text_sha16(s_title_camden), 's': s_title_camden, 'zh': '1A26 - 卡姆登受阻', 'run': 'r1'},
+                {'k': text_ops.text_sha16(s_prose_long), 's': s_prose_long, 'zh': '在我们能出发之前，驾驶室需要先正确设置好。', 'run': 'r1'},
+            ])
+            plan = ns['compute_work_plan'](strings, dlc_tables, mod_tables, {}, {}, scope='dlc', reuse_drive_tm=True)
+            cands, _, _ = ns['select_ai_review_candidates'](plan, strings, scope='prose', min_chars=55, min_words=8, skip_done=False)
+            cand_srcs = {strings[sid]['s'] for sid in cands}
+            self.assertNotIn(s_bp_clean, cand_srcs)
+            self.assertNotIn(s_short_label, cand_srcs)
+            self.assertIn(s_bp_flag, cand_srcs)
+            self.assertIn(s_bp_multi, cand_srcs)
+            self.assertIn(s_title_crawl, cand_srcs)
+            self.assertIn(s_title_camden, cand_srcs)
+            self.assertIn(s_prose_long, cand_srcs)
+
+            # 4) Translation keeps thinking OFF; AI Review uses low thinking & auto-falls back if json_schema conflicts
+            req_log = []
+
+            class PlanBPlusHandler(BaseHTTPRequestHandler):
+                def do_POST(self):
+                    body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))))
+                    req_log.append(body)
+                    items = json.loads(body['messages'][1]['content'])
+                    kwargs = body.get('chat_template_kwargs', {})
+                    if kwargs.get('enable_thinking') and 'response_format' in body:
+                        self.send_response(400)
+                        self.send_header('Content-Type', 'application/json')
+                        self.end_headers()
+                        self.wfile.write(b'{"error": "Unexpected empty grammar stack after accepting piece: <think>"}')
+                        return
+                    if not kwargs.get('enable_thinking'):
+                        rows = [{'id': it['id'], 'zh': f'测试译文_{it["id"]}'} for it in items]
+                        content = json.dumps({'rows': rows}, ensure_ascii=False)
+                    else:
+                        rows = [
+                            {'id': it['id'], 'ok': False, 'zh': '1P07 - 周六夜缓行', 'note': 'Crawl 意为缓行'}
+                            if it['src'] == s_title_crawl
+                            else {'id': it['id'], 'ok': True, 'zh': it['cur'], 'note': ''}
+                            for it in items
+                        ]
+                        content = '<think>Short reasoning check.</think>\n```json\n' + json.dumps({'rows': rows}, ensure_ascii=False) + '\n```'
+                    payload = json.dumps({'choices': [{'finish_reason': 'stop', 'message': {'content': content}}]})
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.end_headers()
+                    self.wfile.write(payload.encode('utf-8'))
+
+                def log_message(self, *args):
+                    pass
+
+            srv = ThreadingHTTPServer(('127.0.0.1', 0), PlanBPlusHandler)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                url = f'http://127.0.0.1:{srv.server_port}'
+                tr = ns['llm_translate_batch']([{'id': 0, 'src': 'Hello'}], 'SYS', url, 'qwen4', {})
+                self.assertEqual(tr, {0: '测试译文_0'})
+                self.assertEqual(req_log[0]['chat_template_kwargs'], {'enable_thinking': False, 'reasoning_effort': 'off'})
+                self.assertIn('response_format', req_log[0])
+
+                rev = ns['run_ai_review'](
+                    strings, dlc_tables, mod_tables, {}, {},
+                    endpoint_url=url, model_name='qwen4', req_headers={},
+                    active_slots=1, scope='dlc', reuse_drive_tm=True,
+                )
+                self.assertEqual(rev['fixed'], 1)
+                self.assertEqual(rev['changes'][0]['new_zh'], '1P07 - 周六夜缓行')
+                review_reqs = [r for r in req_log[1:] if r.get('chat_template_kwargs', {}).get('enable_thinking')]
+                self.assertGreaterEqual(len(review_reqs), 2)
+                self.assertEqual(review_reqs[0]['chat_template_kwargs'], {'enable_thinking': True, 'reasoning_effort': 'low'})
+                self.assertEqual(review_reqs[0]['temperature'], 0.6)
+                self.assertEqual(review_reqs[0]['top_p'], 0.95)
+                self.assertEqual(review_reqs[0]['max_tokens'], 2800)
+                self.assertIn('response_format', review_reqs[0])
+                self.assertNotIn('response_format', review_reqs[1])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # 5) # %% config & # %% backend reasoning-budget defaults check
+            rt_src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
+            cfg_ns = {}
+            exec(rt_src.split('# %% config\n', 1)[1].split('# %% load', 1)[0], cfg_ns)
+            self.assertTrue(cfg_ns['AI_REVIEW_ENABLED'])
+            self.assertEqual(cfg_ns['AI_REVIEW_MIN_CHARS'], 55)
+            self.assertEqual(cfg_ns['AI_REVIEW_MIN_WORDS'], 8)
+            self.assertEqual(cfg_ns['AI_REVIEW_BATCH_ROWS'], 4)
+            self.assertEqual(cfg_ns['AI_REVIEW_REASONING_EFFORT'], 'low')
+            self.assertEqual(cfg_ns['AI_REVIEW_REASONING_BUDGET'], 512)
+            self.assertIn("'--reasoning', 'auto', '--reasoning-budget'", rt_src)

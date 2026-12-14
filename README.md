@@ -83,15 +83,16 @@ python .\build_notebook.py
 python audit_repair.py --repair --work-root /content/drive/MyDrive/TSW7-LocStudio --input TSW7-Clean-Input.zip --endpoint http://127.0.0.1:8080 --prune
 ```
 
-### 5. 可选开启：AI 二审校对模式（深度语境核对，默认关闭）
+### 5. 方案 B+ AI 二审校对（默认开启：一轮快翻 + 精准 `low` 思考二审，仅约 +0.3x–0.5x）
 
-纯规则检查无法识别“没截断也没丢数字、但语境翻偏”的错误（例如把信号灯 `HEADLIGHTS` 错译为“标志灯”、把车载屏幕 `Switches page` 错译为“道岔页面”，或长文里人名地名 `Strood`/`Marlow` 与时刻表不一致）。如在 Colab L4 上希望做深度校对，可选择性开启 **AI 二审模块**（由独立审校 Prompt `SYSTEM_CRITIC` 对照原文、德文参考与当前译文复核）：
+纯规则检查无法识别“没截断也没丢数字、但语境翻偏”的错误（例如把信号灯 `HEADLIGHTS` 错译为“标志灯”、把车载屏幕 `Switches page` 错译为“道岔页面”，或创意短标题 `1P07 - Saturday Night Crawl` 被直译腔带偏）。工作台默认采用 **方案 B+**：Stage 1–3 全程关思考（`enable_thinking: false`）稳态吞吐；随后由独立审校 Prompt `SYSTEM_CRITIC` 仅对高价值条目开启 Qwen4 原生 `low` 思考（服务端自动带 `--reasoning auto --reasoning-budget 512`，若 `json_schema` 语法约束与思考冲突则自动切换纯 JSON 容错解析）：
 
-* `AI_REVIEW_ENABLED = True`（默认 `False` 不触发，零额外耗时）
+* `AI_REVIEW_ENABLED = True`（第 1 节默认开启；如只需一轮直出改为 `False` 即可）
 * `AI_REVIEW_SCOPE`：
   * `'flagged'`：最快（~1 分钟），仅审校命中规则告警或跨文本地名漂移（`station_drift`）的条目。
-  * `'prose'`（**推荐**，L4 约 5–8 分钟）：审校全部 `len(src) >= AI_REVIEW_MIN_CHARS`（默认 `35`）的非班次可读长句、教程操作与简介 + 所有告警项。
+  * `'prose'`（**默认推荐**，整体约 1.3x–1.5x）：精准分流，**跳过**无告警的单句 `Drive this...from...to / between...and` 模板发车简介与 `<55` 字符短标签，仅审校 `>= 55` 字符且 `>= 8` 个英文词的自然散文 + 带车次创意短标题（如 `1A26 - Blocked at Camden`、`1P07 - Saturday Night Crawl`）+ 全部告警/漂移项。
   * `'all'`：全量审校所有非班次文本。
+* `AI_REVIEW_REASONING_EFFORT = 'low'`、`AI_REVIEW_BATCH_ROWS = 4`、`AI_REVIEW_TEMPERATURE = 0.6`、`AI_REVIEW_TOP_P = 0.95`（设为 `'off'` 可退回无思考二审）。
 * `AI_REVIEW_SKIP_DONE = True`：已核验条目按 `(sid, text_sha16(zh))` 写入 `library/ai_review_done.jsonl`，断线续跑不重复审校；所有修正写入 `ai_tm.jsonl` 并导出 `outputs/ai_review_changes.csv` 供对照，且每条修正均强制通过质量硬闸门防改坏。
 * CLI 用法：在 `--repair` 后追加 `--ai-review --ai-review-scope prose`。
 

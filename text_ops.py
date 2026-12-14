@@ -59,6 +59,12 @@ _SUFFIX_WORD_RE = re.compile(
 )
 _SPLIT_RE = re.compile(r'\s+(?:to|->|—|–|-)\s+')
 
+_BOILERPLATE_DRIVE_RE = re.compile(r'^(?:Drive|Operate|Take)\s+this\b.+\b(?:from\b.+\bto|between\b.+\band)\b', re.I)
+_ABBREV_DOT_RE = re.compile(r'\b(?:St|Mt|Dr|Mr|Mrs|Ms|No|Ltd|Inc|Jn|Jct|Rd|Ave|Sq|N\.Y|F\.L\.T|R\.M\.T|E\.C\.S)\.', re.I)
+_PROSE_WORD_RE = re.compile(r'[A-Za-z]{2,}')
+_SHUNT_TITLE_RE = re.compile(r'\bShunt(?:ing|\s+Move)\b', re.I)
+_TO_WORD_RE = re.compile(r'\bto\b', re.I)
+
 _WORD_ZH = {
     'January': '1月', 'February': '2月', 'March': '3月', 'April': '4月',
     'May': '5月', 'June': '6月', 'July': '7月', 'August': '8月',
@@ -785,3 +791,38 @@ def audit_translation(source: str, target: str) -> list[str]:
     if 'sentence_dropped' not in issues and check_sentence_drop(source, target, max_ratio=0.28):
         issues.append('sentence_dropped')
     return issues
+
+
+def is_boilerplate_drive_service_desc(source: str) -> bool:
+    """Return True for single-sentence A-to-B / between-A-and-B service blurbs ('Drive this ...')."""
+    if not source or '\n' in source or '\r' in source:
+        return False
+    s = source.strip()
+    if not _BOILERPLATE_DRIVE_RE.match(s):
+        return False
+    stripped = _ABBREV_DOT_RE.sub('', s).rstrip('.!?')
+    return not re.search(r'[.!?]+', stripped)
+
+
+def is_prefixed_non_service_title(source: str) -> bool:
+    """Return True for creative train-prefixed titles without A-to-B route structure or shunting boilerplate."""
+    if not source or '\n' in source or '\r' in source or len(source) > 140:
+        return False
+    s = source.strip()
+    if not _PREFIX_RE.match(s):
+        return False
+    if decompose_service(source) is not None:
+        return False
+    if _TO_WORD_RE.search(s) or _SHUNT_TITLE_RE.search(s):
+        return False
+    return True
+
+
+def is_natural_prose_for_review(source: str, min_chars: int = 55, min_words: int = 8) -> bool:
+    """Return True for non-service prose lines long enough to benefit from AI pass-2 review."""
+    s = (source or '').strip()
+    return (
+        len(s) >= min_chars
+        and len(_PROSE_WORD_RE.findall(s)) >= min_words
+        and decompose_service(source) is None
+    )
