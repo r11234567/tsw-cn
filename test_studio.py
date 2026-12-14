@@ -1893,6 +1893,12 @@ class StudioTests(unittest.TestCase):
         self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons('South Yorkshire Jn.', '南约克郡站'))
         self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons('Doncaster Static - Apr/Jul (HST)', '唐卡斯特静态展示 - 4月/7月（HST）'))
 
+        self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons('Doncaster Static - Aug/Nov (FKA)', '唐卡斯特静态编组 - 8月/11月（原福雷弗马克特阿比）'))
+        self.assertEqual(text_ops.hard_rejection_reasons('Doncaster Static - Aug/Nov (FKA)', '唐卡斯特静态编组 - 8月/11月（FKA）'), [])
+        self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons('4O38: Lawley Street F.L.T. to Southampton M.C.T.', '4O38：劳利街货运集装箱站至南安普顿马尔兰货运集装箱站'))
+        self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons('2024 Timetable', '2024 年运行图'))
+        self.assertEqual(text_ops.hard_rejection_reasons('2024 Timetable', '2024 年时刻表'), [])
+
         flt_svc = text_ops.decompose_service('4L69: Lawley Street F.L.T. to Felixstowe North F.L.T.')
         self.assertIsNotNone(flt_svc)
         self.assertEqual(flt_svc['origin'], 'Lawley Street F.L.T.')
@@ -1913,6 +1919,14 @@ class StudioTests(unittest.TestCase):
             self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['Tilbury'], '蒂尔伯里')
             self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['South Yorkshire Jn.'], '南约克郡枢纽')
             self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['Grampus - Medway Valley Line'], '格兰普斯道砟车 - 梅德韦河谷线')
+            self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['FKA'], 'FKA')
+            self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['M.C.T.'], '海运集装箱码头')
+            self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['Southampton M.C.T.'], '南安普顿海运集装箱码头')
+            self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['Timetable'], '时刻表')
+
+            _, compiled_fka = ns['resolve_glossary_and_terms']({}, {})
+            fka_matcher = ns['build_term_matcher'](compiled_fka)
+            self.assertEqual(fka_matcher('Doncaster Static - Aug/Nov (FKA)').get('FKA'), 'FKA')
 
             exact_map, compiled = ns['resolve_glossary_and_terms'](
                 {'Doncaster': '唐卡斯特'},
