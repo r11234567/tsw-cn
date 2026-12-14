@@ -3023,3 +3023,90 @@ class StudioTests(unittest.TestCase):
                 subprocess.run([str(REPAK), 'unpack', str(built_mod[0]), '-o', str(out_m), '-q'], check=True)
                 loc_p = out_m / ns_mod['MOD_LOCRES_ZH']
                 self.assertEqual(locres.read(loc_p)['K/1'][1], '新译液罐')
+
+    def test_export_pending_and_import_roundtrip(self):
+        import csv
+        from zipfile import ZipFile
+        import export_pending
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            in_zip = root / 'in.zip'
+            out_dir = root / 'pending'
+            out_csv = root / 'manual_overrides.csv'
+
+            s_off = 'Emergency Brake'
+            s_dlc = 'Open Door'
+            s_dlc2 = 'Close Door'
+            s_multi = 'Line 1\nLine 2 \\ check'
+            s_mod = 'Custom Coach [Empty]'
+            sid_off = text_ops.text_sha16(s_off)
+            sid_dlc = text_ops.text_sha16(s_dlc)
+            sid_dlc2 = text_ops.text_sha16(s_dlc2)
+            sid_m = text_ops.text_sha16(s_multi)
+            sid_mod = text_ops.text_sha16(s_mod)
+
+            strings = {
+                sid_off: {'s': s_off, 'de': '', 'scopes': ['dlc'], 'paks': ['DLC_A']},
+                sid_dlc: {'s': s_dlc, 'de': 'Tür öffnen', 'scopes': ['dlc'], 'paks': ['DLC_A']},
+                sid_dlc2: {'s': s_dlc2, 'de': '', 'scopes': ['dlc'], 'paks': ['DLC_A']},
+                sid_m: {'s': s_multi, 'de': '', 'scopes': ['dlc'], 'paks': ['DLC_A']},
+                sid_mod: {'s': s_mod, 'de': '', 'scopes': ['mod'], 'paks': ['Mod_X']},
+            }
+            dlc_tables = {
+                'DLC_A.locres': {
+                    'pak': 'DLC_A',
+                    'entries': [
+                        ['K/0', locres.native_hash(s_off), None, sid_off],
+                        ['K/1', locres.native_hash(s_dlc), None, sid_dlc],
+                        ['K/2', locres.native_hash(s_dlc2), None, sid_dlc2],
+                        ['K/3', locres.native_hash(s_multi), None, sid_m],
+                    ],
+                }
+            }
+            mod_tables = {
+                'core_path': 'CSXHeavyHaul.locres',
+                'stock_core': [],
+                'mods': {
+                    'Mod_X': {
+                        'tables': [],
+                        'core_additions': [['M/1', locres.native_hash(s_mod), sid_mod]],
+                    }
+                },
+            }
+            with ZipFile(in_zip, 'w') as zf:
+                zf.writestr('strings.json', json.dumps(strings))
+                zf.writestr('dlc_tables.json', json.dumps(dlc_tables))
+                zf.writestr('mod_tables.json', json.dumps(mod_tables))
+                zf.writestr('official_memory.json', json.dumps({sid_off: '紧急制动'}))
+
+            res = export_pending.export_pending(in_zip, out_dir)
+            self.assertEqual(res['dlc_files'], 1)
+            self.assertEqual(res['mod_files'], 1)
+            self.assertEqual(res['unique_strings'], 4)
+
+            dlc_txt_p = out_dir / 'txt_by_dlc' / 'DLC_A.txt'
+            mod_txt_p = out_dir / 'txt_by_mod' / 'Mod_X.txt'
+            dlc_txt = dlc_txt_p.read_text(encoding='utf-8')
+            self.assertNotIn(s_off, dlc_txt)  # official_memory skipped
+            self.assertIn('EN: Line 1\\nLine 2 \\\\ check\nZH: ', dlc_txt)
+            # Stem clustering puts Close Door & Open Door adjacent
+            self.assertLess(abs(dlc_txt.index(s_dlc) - dlc_txt.index(s_dlc2)), 30)
+
+            # Fill ZH lines & import back into manual_overrides.csv
+            dlc_filled = dlc_txt.replace('EN: Open Door\nZH: ', 'EN: Open Door\nZH: 打开车门').replace(
+                'EN: Line 1\\nLine 2 \\\\ check\nZH: ',
+                'EN: Line 1\\nLine 2 \\\\ check\nZH: 第1行\\n第2行 \\\\ 校验',
+            )
+            dlc_txt_p.write_text(dlc_filled, encoding='utf-8')
+            mod_txt_p.write_text(
+                mod_txt_p.read_text(encoding='utf-8').replace('EN: Custom Coach [Empty]\nZH: ', 'EN: Custom Coach [Empty]\nZH: 自定义客车 [空载]'),
+                encoding='utf-8',
+            )
+            imp = export_pending.import_pending_txts(out_dir, out_csv)
+            self.assertEqual(imp['imported_entries'], 3)
+            with out_csv.open('r', encoding='utf-8-sig', newline='') as f:
+                rows = {r['source']: r['zh'] for r in csv.DictReader(f)}
+            self.assertEqual(rows[s_dlc], '打开车门')
+            self.assertEqual(rows[s_multi], '第1行\n第2行 \\ 校验')
+            self.assertEqual(rows[s_mod], '自定义客车 [空载]')
