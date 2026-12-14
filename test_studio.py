@@ -1875,11 +1875,28 @@ class StudioTests(unittest.TestCase):
             '唐卡斯特静态编组 - 4月/12月（FKA）',
         )
         self.assertEqual(
+            text_ops.normalize_zh_punctuation('Doncaster Static - Apr/Jul (HST)', '唐卡斯特静态编组——四月/七月 （HST）'),
+            '唐卡斯特静态编组 - 4月/7月（HST）',
+        )
+        self.assertEqual(
+            text_ops.normalize_zh_punctuation('Class 70 - Cold Start', '70 型机车——冷机启动'),
+            '70 型机车 - 冷机启动',
+        )
+        self.assertEqual(
             text_ops.normalize_zh_punctuation('Completed on 15 Jan 2024', '2024 年 1 月 15 日完成'),
             '2024 年 1月 15日完成',
         )
         self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons('Medway Valley Line', '梅德韦谷线'))
         self.assertEqual(text_ops.hard_rejection_reasons('Medway Valley Line', '梅德韦河谷线'), [])
+        self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons('Trafford Park F.L.T.', '特拉福德帕克货运集装箱站'))
+        self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons('4M51: Tilbury Container Tml Fl to Trafford Park', '4M51: 蒂尔堡集装箱码头至特拉福德公园'))
+        self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons('South Yorkshire Jn.', '南约克郡站'))
+        self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons('Doncaster Static - Apr/Jul (HST)', '唐卡斯特静态展示 - 4月/7月（HST）'))
+
+        flt_svc = text_ops.decompose_service('4L69: Lawley Street F.L.T. to Felixstowe North F.L.T.')
+        self.assertIsNotNone(flt_svc)
+        self.assertEqual(flt_svc['origin'], 'Lawley Street F.L.T.')
+        self.assertEqual(flt_svc['destination'], 'Felixstowe North F.L.T.')
 
         # 2. Config default USE_GERMAN_REF=False & official_mem 'XX站' does not pollute city prompt_terms
         src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
@@ -1892,6 +1909,10 @@ class StudioTests(unittest.TestCase):
             ns = load_colab_engine(root)
             self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['Cab'], '司机室')
             self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['Medway Valley Line'], '梅德韦河谷线')
+            self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['Trafford Park F.L.T.'], '特拉福德公园货运集装箱站')
+            self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['Tilbury'], '蒂尔伯里')
+            self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['South Yorkshire Jn.'], '南约克郡枢纽')
+            self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['Grampus - Medway Valley Line'], '格兰普斯道砟车 - 梅德韦河谷线')
 
             exact_map, compiled = ns['resolve_glossary_and_terms'](
                 {'Doncaster': '唐卡斯特'},

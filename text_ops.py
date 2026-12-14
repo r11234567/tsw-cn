@@ -154,7 +154,7 @@ def decompose_service(source: str):
             else:
                 suffix_zh = f' - {_WORD_ZH[word]}'
 
-    if body.endswith(('.', '!', '?')):
+    if body.endswith(('.', '!', '?')) and not _ABBREV_END_RE.search(body):
         return None
 
     parts = _SPLIT_RE.split(body)
@@ -382,6 +382,10 @@ _HALF_TO_FULL_PUNCT = {',': '，', ';': '；', '!': '！', '?': '？'}
 _SRC_STOP_SUFFIX_RE = re.compile(r'\(\s*\d+\s+stops?\s*\)', re.I)
 _ZH_STOP_SUFFIX_RE = re.compile(r'[（(]\s*(?:(\d+)\s*站(?:停靠|停车|停)|(?:经停|停靠|停)\s*(\d+)\s*站)\s*[）)]')
 _ZH_MONTH_DAY_SPACE_RE = re.compile(r'(?<=\d)[^\S\r\n]+(?=[月日])')
+_ZH_EM_DASH_RUN_RE = re.compile(r'[^\S\r\n]*——[^\S\r\n]*')
+_SRC_SLASH_MONTH_RE = re.compile(r'\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s*/\s*(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b', re.I)
+_ZH_SLASH_MONTH_RE = re.compile(r'(十[一二]|[一二三四五六七八九十])月\s*/\s*(十[一二]|[一二三四五六七八九十])月')
+_ZH_MONTH_MAP = {'一': '1', '二': '2', '三': '3', '四': '4', '五': '5', '六': '6', '七': '7', '八': '8', '九': '9', '十': '10', '十一': '11', '十二': '12'}
 
 
 def normalize_zh_punctuation(source: str, target: str) -> str:
@@ -400,8 +404,13 @@ def normalize_zh_punctuation(source: str, target: str) -> str:
     s = _PUNCT_SPACE_AFTER_OPEN_RE.sub(r'\1', s)
     s = _PUNCT_SPACE_AFTER_CLOSE_RE.sub(r'\1', s)
     s = _ZH_MONTH_DAY_SPACE_RE.sub('', s)
-    if isinstance(source, str) and _SRC_STOP_SUFFIX_RE.search(source):
-        s = _ZH_STOP_SUFFIX_RE.sub(lambda m: f'（经停 {m.group(1) or m.group(2)} 站）', s)
+    if isinstance(source, str):
+        if ' - ' in source and '--' not in source and '—' not in source:
+            s = _ZH_EM_DASH_RUN_RE.sub(' - ', s)
+        if _SRC_SLASH_MONTH_RE.search(source):
+            s = _ZH_SLASH_MONTH_RE.sub(lambda m: f'{_ZH_MONTH_MAP[m.group(1)]}月/{_ZH_MONTH_MAP[m.group(2)]}月', s)
+        if _SRC_STOP_SUFFIX_RE.search(source):
+            s = _ZH_STOP_SUFFIX_RE.sub(lambda m: f'（经停 {m.group(1) or m.group(2)} 站）', s)
     restored = unmask_protected(s, saved)
     if not restored:
         return target
@@ -534,6 +543,10 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'\bR\.M\.T\.', re.I), re.compile(r'\bR\.M\.T\.'), 'R.M.T. 为皇家邮政货运站（Royal Mail Terminal），请译作“皇家邮政货运站”，勿保留 R.M.T. 或硬加“站”'),
     (re.compile(r'\bECS\s+service\b', re.I), re.compile(r'空车转线|空客车底(?:服务|转线)'), 'ECS service（Leerzug）应译为“空车回送列车”或“回送空车”，勿译作“空车转线列车/空客车底服务”'),
     (re.compile(r'\bMedway\s+Valley\b', re.I), re.compile(r'梅德韦谷'), 'Medway Valley 请统一译作“梅德韦河谷”（如“梅德韦河谷线”），勿漏掉“河”字'),
+    (re.compile(r'\bTrafford\s+Park\b', re.I), re.compile(r'特拉福德帕克'), 'Trafford Park 应译作“特拉福德公园”，勿音译为“特拉福德帕克”'),
+    (re.compile(r'\bTilbury\b', re.I), re.compile(r'蒂尔堡'), '英国泰晤士河口 Tilbury 应译作“蒂尔伯里”，勿混淆为荷兰“蒂尔堡”（Tilburg）'),
+    (re.compile(r'\bJn\.?(?:\s|$)', re.I), re.compile(r'^(?!.*(?:枢纽|联轨|交汇|道岔)).*站$'), '英国铁路地名缩写 Jn.（Junction）应译作“枢纽”，请勿省略 Jn. 并硬加“站”'),
+    (re.compile(r'\bStatic\b', re.I), re.compile(r'静态展示'), '铁路时刻表/编组中的 Static 指“静态编组/静态列车”，请勿译作“静态展示”'),
 ]
 
 _REASON_HINTS = {
