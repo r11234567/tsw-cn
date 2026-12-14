@@ -2143,6 +2143,7 @@ class StudioTests(unittest.TestCase):
                 {
                     'Northern': '北方列车',
                     'Neutral': '中立',
+                    'Couple': '连挂',
                     'MR': '主风缸',
                     'CC': '越野铁路',
                     'NT': '北方列车',
@@ -2153,18 +2154,22 @@ class StudioTests(unittest.TestCase):
             )
             self.assertEqual(exact_map['Northern'], '北方列车')
             self.assertEqual(exact_map['Neutral'], '中立')
+            self.assertEqual(exact_map['Couple'], '连挂')
             prompt_keys = {t[1] for t in compiled_terms}
             self.assertNotIn('Northern', prompt_keys)
             self.assertNotIn('Neutral', prompt_keys)
+            self.assertNotIn('Couple', prompt_keys)
 
             matcher = ns['build_term_matcher'](compiled_terms)
-            self.assertEqual(matcher('Travel across northern England with Mr. Smith in neutral.'), {})
+            self.assertEqual(matcher('Travel across northern England with Mr. Smith in neutral for a couple of minutes.'), {})
             self.assertEqual(matcher('Check MR pressure on NT Class 70 FL unit.'), {'MR': '主风缸', 'NT': '北方列车', 'Class 70 FL': '福莱特莱纳 70 型机车'})
 
-            # 2) Deterministic review candidate classification helpers
+            # 2) Deterministic review candidate classification helpers (incl. trailing (N Stops) and T.M.D./C.S.)
             self.assertTrue(text_ops.is_boilerplate_drive_service_desc('Drive this Avanti West Coast service between London Euston and Milton Keynes Central.'))
+            self.assertTrue(text_ops.is_boilerplate_drive_service_desc('Drive this Avanti West Coast service between London Euston and Milton Keynes Central. (2 Stops)'))
+            self.assertTrue(text_ops.is_boilerplate_drive_service_desc('Operate this service from Crewe C.S. to Stafford T.M.D. (1 Stop)'))
             self.assertTrue(text_ops.is_boilerplate_drive_service_desc('Operate this service from St. Pancras to Luton.'))
-            self.assertFalse(text_ops.is_boilerplate_drive_service_desc('Drive this service between London Euston and Milton Keynes Central. Keep an eye on adverse signals ahead.'))
+            self.assertFalse(text_ops.is_boilerplate_drive_service_desc('Drive this service between London Euston and Milton Keynes Central. Keep an eye on adverse signals ahead. (2 Stops)'))
 
             self.assertTrue(text_ops.is_prefixed_non_service_title('1P07 - Saturday Night Crawl'))
             self.assertTrue(text_ops.is_prefixed_non_service_title('1A26 - Blocked at Camden'))
@@ -2227,7 +2232,16 @@ class StudioTests(unittest.TestCase):
                         self.wfile.write(b'{"error": "Unexpected empty grammar stack after accepting piece: <think>"}')
                         return
                     if not kwargs.get('enable_thinking'):
-                        rows = [{'id': it['id'], 'zh': f'测试译文_{it["id"]}'} for it in items]
+                        if any('cur' in it for it in items):
+                            rows = [{'id': it['id'], 'ok': True, 'zh': it['cur'], 'note': ''} for it in items]
+                        elif len(req_log) == 2:
+                            # Simulate repair-cached item failing a 2nd time with a new defect
+                            rows = [{'id': it['id'], 'zh': '170/5 型 SEB'} for it in items]
+                        else:
+                            rows = [
+                                {'id': it['id'], 'zh': '东南铁路 170/5 型动车组' if it['src'] == 'Class 170/5 SEB' else f'测试译文_{it["id"]}'}
+                                for it in items
+                            ]
                         content = json.dumps({'rows': rows}, ensure_ascii=False)
                     else:
                         rows = [
@@ -2253,8 +2267,29 @@ class StudioTests(unittest.TestCase):
                 url = f'http://127.0.0.1:{srv.server_port}'
                 tr = ns['llm_translate_batch']([{'id': 0, 'src': 'Hello'}], 'SYS', url, 'qwen4', {})
                 self.assertEqual(tr, {0: '测试译文_0'})
-                self.assertEqual(req_log[0]['chat_template_kwargs'], {'enable_thinking': False, 'reasoning_effort': 'off'})
+                self.assertEqual(req_log[0]['chat_template_kwargs'], {'enable_thinking': False})
                 self.assertIn('response_format', req_log[0])
+
+                # Single-item retry overwrites pre-existing Drive-cache prev_bad/defect with newest failure feedback
+                src_veh = 'Class 170/5 SEB'
+                repaired = ns['translate_with_bisect'](
+                    ['s_rep'],
+                    lambda k, pos: ({'id': pos, 'src': src_veh, 'prev_bad': '旧缓存错译', 'defect': '旧缺陷'}, None),
+                    lambda k, zh, _t: zh if text_ops.is_acceptable_translation(src_veh, zh) else None,
+                    'SYS_REP', url, 'qwen4', {},
+                    feedback_fn=lambda k, bad: text_ops.describe_defects(src_veh, bad),
+                )
+                self.assertEqual(repaired, {'s_rep': '东南铁路 170/5 型动车组'})
+                self.assertEqual(json.loads(req_log[2]['messages'][1]['content'])[0]['prev_bad'], '170/5 型 SEB')
+                self.assertIn('生硬', json.loads(req_log[2]['messages'][1]['content'])[0]['defect'])
+
+                # Non-thinking review omits reasoning_effort as well
+                rev_off = ns['llm_review_batch'](
+                    [{'id': 0, 'src': 'Open Door', 'cur': '打开车门'}], 'SYS_REV', url, 'qwen4', {},
+                    reasoning_effort='off',
+                )
+                self.assertEqual(rev_off, {0: {'ok': True, 'zh': '打开车门', 'note': ''}})
+                self.assertEqual(req_log[3]['chat_template_kwargs'], {'enable_thinking': False})
 
                 rev = ns['run_ai_review'](
                     strings, dlc_tables, mod_tables, {}, {},
@@ -2263,7 +2298,7 @@ class StudioTests(unittest.TestCase):
                 )
                 self.assertEqual(rev['fixed'], 1)
                 self.assertEqual(rev['changes'][0]['new_zh'], '1P07 - 周六夜缓行')
-                review_reqs = [r for r in req_log[1:] if r.get('chat_template_kwargs', {}).get('enable_thinking')]
+                review_reqs = [r for r in req_log[4:] if r.get('chat_template_kwargs', {}).get('enable_thinking')]
                 self.assertGreaterEqual(len(review_reqs), 2)
                 self.assertEqual(review_reqs[0]['chat_template_kwargs'], {'enable_thinking': True, 'reasoning_effort': 'low'})
                 self.assertEqual(review_reqs[0]['temperature'], 0.6)

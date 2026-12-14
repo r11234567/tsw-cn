@@ -735,7 +735,7 @@ _PROMPT_TERM_STOPWORDS = {
     'on', 'off', 'set', 'high', 'low', 'fast', 'slow', 'hold', 'both', 'normal',
     'car', 'coach', 'sand', 'blind', 'active', 'volume', 'forward', 'reverse',
     'cabin', 'isolated', 'released', 'intermittent', 'energised', 'open', 'close',
-    'northern', 'neutral',
+    'northern', 'neutral', 'couple',
 }
 
 
@@ -1280,7 +1280,7 @@ def llm_translate_batch(
         'model': model_name,
         'temperature': temperature,
         'max_tokens': min(2800, max(1024, len(user_content) * 2 + 400)),
-        'chat_template_kwargs': {'enable_thinking': False, 'reasoning_effort': 'off'},
+        'chat_template_kwargs': {'enable_thinking': False},
         'response_format': response_format,
         'messages': [
             {'role': 'system', 'content': system_prompt},
@@ -1359,9 +1359,9 @@ def translate_with_bisect(
         if retry_feedback and item_id in retry_feedback:
             bad_zh, defect = retry_feedback[item_id]
             row = dict(row)
-            if bad_zh and 'prev_bad' not in row:
+            if bad_zh:
                 row['prev_bad'] = bad_zh
-            if defect and 'defect' not in row:
+            if defect:
                 row['defect'] = defect
         payloads.append(row)
         tokens_list.append(tok)
@@ -1918,7 +1918,7 @@ def llm_review_batch(
         tp = float(globals().get('AI_REVIEW_TOP_P', 0.95)) if top_p is None else top_p
         max_toks = 2800
     else:
-        chat_kwargs = {'enable_thinking': False, 'reasoning_effort': 'off'}
+        chat_kwargs = {'enable_thinking': False}
         temp = 0.15 if temperature is None else temperature
         tp = top_p
         max_toks = min(2800, max(1200, len(user_content) * 2 + 600))

@@ -60,7 +60,11 @@ _SUFFIX_WORD_RE = re.compile(
 _SPLIT_RE = re.compile(r'\s+(?:to|->|—|–|-)\s+')
 
 _BOILERPLATE_DRIVE_RE = re.compile(r'^(?:Drive|Operate|Take)\s+this\b.+\b(?:from\b.+\bto|between\b.+\band)\b', re.I)
-_ABBREV_DOT_RE = re.compile(r'\b(?:St|Mt|Dr|Mr|Mrs|Ms|No|Ltd|Inc|Jn|Jct|Rd|Ave|Sq|N\.Y|F\.L\.T|R\.M\.T|E\.C\.S)\.', re.I)
+_ABBREV_DOT_RE = re.compile(
+    r'\b(?:St|Mt|Dr|Mr|Mrs|Ms|No|Ltd|Inc|Jn|Jct|Rd|Ave|Sq|Hbf|Bf|N\.Y|F\.L\.T|R\.M\.T|E\.C\.S|C\.S|P\.S|T\.M\.D|M\.D|Car\.?\s*M\.D)\.',
+    re.I,
+)
+_BOILERPLATE_TAIL_STOP_RE = re.compile(r'\s*\(\s*\d+\s+stops?\s*\)\s*$', re.I)
 _PROSE_WORD_RE = re.compile(r'[A-Za-z]{2,}')
 _SHUNT_TITLE_RE = re.compile(r'\bShunt(?:ing|\s+Move)\b', re.I)
 _TO_WORD_RE = re.compile(r'\bto\b', re.I)
@@ -797,7 +801,7 @@ def is_boilerplate_drive_service_desc(source: str) -> bool:
     """Return True for single-sentence A-to-B / between-A-and-B service blurbs ('Drive this ...')."""
     if not source or '\n' in source or '\r' in source:
         return False
-    s = source.strip()
+    s = _BOILERPLATE_TAIL_STOP_RE.sub('', source.strip())
     if not _BOILERPLATE_DRIVE_RE.match(s):
         return False
     stripped = _ABBREV_DOT_RE.sub('', s).rstrip('.!?')
