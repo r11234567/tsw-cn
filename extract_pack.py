@@ -19,6 +19,7 @@ from text_ops import HAN, TOKEN, is_translatable, text_sha16
 ROOT = Path(__file__).resolve().parent
 REPAK = ROOT / 'tools' / 'repak.exe'
 GLOSSARY_CSV = ROOT / 'glossary.csv'
+CURATED_OVERRIDES_PATH = ROOT / 'curated_overrides.json'
 CACHE_DIR = ROOT / 'cache'
 INDEX_CACHE_PATH = CACHE_DIR / 'pak_index_cache.json'
 MOD_SNAPSHOT_PATH = CACHE_DIR / 'last_mod_snapshot.json'
@@ -121,6 +122,22 @@ def load_glossary() -> dict[str, str]:
             if len(row) >= 2 and row[0].strip() and row[1].strip():
                 rows[row[0].strip()] = row[1].strip()
     return rows
+
+
+def load_curated_overrides() -> dict[str, str]:
+    if not CURATED_OVERRIDES_PATH.is_file():
+        return {}
+    try:
+        data = json.loads(CURATED_OVERRIDES_PATH.read_text(encoding='utf-8'))
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        str(k).strip(): str(v).strip()
+        for k, v in data.items()
+        if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
+    }
 
 
 def pak_stat(path: Path) -> tuple[int, int]:
@@ -807,6 +824,7 @@ def main(argv=None):
             print(f'Prepared embedded DLC binary patch: {asset_base} ({old_ascii!r} -> {new_zh!r})', flush=True)
 
     glossary = load_glossary()
+    curated_overrides = load_curated_overrides()
     diff_summary = None
     if args.diff_against and args.diff_against.is_file():
         with ZipFile(args.diff_against) as old_zf:
@@ -846,6 +864,7 @@ def main(argv=None):
     with ZipFile(out_zip, 'w', compression=ZIP_DEFLATED) as archive:
         zip_write_json(archive, 'meta.json', meta)
         zip_write_json(archive, 'glossary.json', glossary)
+        zip_write_json(archive, 'curated_overrides.json', curated_overrides)
         zip_write_json(archive, 'official_memory.json', official_memory)
         zip_write_json(archive, 'strings.json', strings_map)
         zip_write_json(archive, 'dlc_tables.json', dlc_tables_out)

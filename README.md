@@ -20,7 +20,8 @@
 
 3. **动态 Google Drive 库 + 高吞吐 Colab L4 翻译（[TSW7-Colab-L4-Studio.ipynb](TSW7-Colab-L4-Studio.ipynb)）**
    - 内容寻址持久化存储于 `MyDrive/TSW7-LocStudio/`（`inputs/`、`imports/`、`library/`、`outputs/`），彻底摆脱静态行号断点与静态目录限制。
-   - **高质量高算力优化**：默认 `PARALLEL_SLOTS = 4`、`-c 12288`（显存不足自动梯级降载 `4→3→2→1`）、`BATCH_ROWS = 10`、`MAX_BATCH_CHARS = 1200` 与 `USE_TEMPLATE_COMPRESSION = False`（不做省钱式数字挖空压缩，保留精准去重与站名统一），配合线程本地 HTTP Keep-Alive 与 429/5xx/超时退避重试，输出细节更充分的完整译文。
+   - **高质量高算力优化**：L4 默认 `PARALLEL_SLOTS = 2`、`-np 2 -c 12288`（单槽 6144 tokens，减少 MoE 专家权重搬运膨胀且防长句截断，支持截断响应部分行抢救；显存不足自动降载）、启用 `--cache-ram 4096` 复用 KV Prefix Cache、Drive 写盘改本地 SSD 缓冲并去除 FUSE `os.fsync()` 阻塞；支持千分位/小数/中文数词校验与确定性中文标点空格后处理（`normalize_zh_punctuation`），内置特例词典拆至 `curated_overrides.json`（同步持久化至 `library/curated_overrides.json` 可直接编辑）。
+   - **安全清理防护**：`PRUNE_LIBRARY_TO_CURRENT = True` 仅在 `BUNDLE_MODE == 'full'` 且 `SCOPE == 'all'` 时生效，并在清理前轮转保留多份 `.jsonl.bak`，防止增量或单侧模式下误删历史库。
    - **可插拔外部 `.pak` 拼装**：随时将他人或旧版 `.pak` 放入 `imports/` 并设 `USE_IMPORTED_PAKS = True`，自动按 `native_hash` 校验复用、剔除过期项；配合 `manual_overrides.csv` 与 `EXCLUDE_DLC_PAKS` / `PRUNE_LIBRARY_TO_CURRENT` 实现一键删减、纠偏与版本对比。
    - 直接输出适配 TSW7 `UserContent` 加载规则的两个统一包（**不带 `_P` 后缀**，避免被 `UserContent` 拒载）：`TSW7-ZH-DLC.pak`（内嵌梅德韦河谷线硬编码标题修补，无额外第 3 个补丁包）与 `TSW7-ZH-Mods.pak`。`TSW7-ZH-Mods.pak` 默认采用**官方 DLC 载体挂载机制**：自动挑选本机一个已安装、汉化完整且不被 `TSW7-ZH-DLC.pak` 修改的官方小型 DLC 槽位（保留其 100% 官方中文词条并注入全部 Mod 词条，利用 UE4 `FTextLocalizationManager` 全局合并机制直接加载），彻底解决本体 `CSXHeavyHaul.locres` 加载顺序过早及 `UserContent` 忽略裸 `.uplugin` 的问题；无官方载体时自动回退为附带 `.upluginmanifest` 与 `.ugc` 的独立插件包。
 
@@ -104,7 +105,7 @@ python audit_repair.py --repair --work-root /content/drive/MyDrive/TSW7-LocStudi
 - `colab_runtime.py` & `build_notebook.py`：Colab 运行时逻辑与 Notebook 构建器。
 - `qa_check.py`：独立离线 `.pak` 质量验收工具。
 - `audit_repair.py`：先核对后修补 CLI 工具（支持本机零 GPU 离线 PAK 缺陷审计与 Colab/Drive 缓存自动返修）。
-- `glossary.csv`：基础铁路术语表。
+- `glossary.csv` & `curated_overrides.json`：基础铁路术语表与可独立编辑的内置车型/站名特例词典。
 - `test_studio.py`：端到端单元与集成测试套件。
 
 ---

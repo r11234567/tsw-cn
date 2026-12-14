@@ -16,13 +16,13 @@ RUN_TAG = 'fresh-20261213'  # 每次想从零强制重译时改个新名字；�
 EXCLUDE_DLC_PAKS = []  # 打包时排除指定 DLC，例如 ['RivieraLine']
 EXCLUDE_MOD_PAKS = []  # 打包时排除指定 Mod
 INCLUDE_BINARY_PATCHES = True  # True: 将不可本地化硬编码标题（如 Medway Valley Line）安全修补直接打入 TSW7-ZH-DLC.pak（不生成第 3 个包）
-PRUNE_LIBRARY_TO_CURRENT = False  # True: 打包前自动备份并清理 ai_tm.jsonl 中已不在当前输入包里的旧条目
+PRUNE_LIBRARY_TO_CURRENT = False  # True: 打包前自动备份并清理 ai_tm.jsonl 中已不在当前输入包里的旧条目（安全拦截：仅在 full + all 模式下生效）
 MERGE_PREVIOUS_MODS = True  # mods_delta 模式下保留未更新 Mod 的已有汉化，合并出完整 TSW7-ZH-Mods.pak
 ALLOW_PARTIAL_PACK = True  # True: 允许在未 100% 翻完时先打包已翻译部分进游戏试玩
 
-# --- 模型、质量策略与并发（L4 吃满算力・高质量优先配置） ---
+# --- 模型、质量策略与并发（L4 稳态高吞吐・高质量优先配置） ---
 MODEL = 'qwen4'  # 'qwen4' (自动按显存选 Q4_K_M / UD-IQ4_XS) | 'qwen4-l4' (强制 UD-IQ4_XS)
-PARALLEL_SLOTS = 4  # 并发槽位数 (1~4)；L4 优先 4 路并发吃满性能（显存不足自动降级 3->2->1，-c 联动缩放）
+PARALLEL_SLOTS = 2  # 并发槽位数 (1~4)；L4 推荐 2 路并发 (-np 2 -c 12288, 单槽 6144 tokens, 更稳且防长句截断)；A100 可设 3~4
 USE_TEMPLATE_COMPRESSION = False  # False(默认): 不拆数字模板，完整上下文直译质量更高；仍保留精确去重与站名统一
 RESPONSE_FORMAT_MODE = 'llama.cpp'  # 'llama.cpp' | 'openai'
 BATCH_ROWS = 10
@@ -97,6 +97,7 @@ STATION_TM_PATH = LIB_DIR / 'station_tm.jsonl'
 TEMPLATE_TM_PATH = LIB_DIR / 'template_tm.jsonl'
 MOD_STATE_PATH = LIB_DIR / 'mod_state.json'
 AI_REVIEW_DONE_PATH = LIB_DIR / 'ai_review_done.jsonl'
+CURATED_OVERRIDES_PATH = LIB_DIR / 'curated_overrides.json'
 
 if SCOPE not in ('all', 'dlc', 'mods'):
     raise ValueError('SCOPE 请选择 all、dlc 或 mods。')
@@ -127,15 +128,17 @@ def resolve_input_zip() -> Path:
 
 INPUT_FILE = resolve_input_zip()
 with ZipFile(INPUT_FILE) as _zf:
+    _zip_names = set(_zf.namelist())
     META = json.loads(_zf.read('meta.json'))
     GLOSSARY = json.loads(_zf.read('glossary.json'))
+    ZIP_CURATED_OVERRIDES = json.loads(_zf.read('curated_overrides.json')) if 'curated_overrides.json' in _zip_names else {}
     OFFICIAL_MEM = json.loads(_zf.read('official_memory.json'))
     STRINGS = json.loads(_zf.read('strings.json'))
     DLC_TABLES = json.loads(_zf.read('dlc_tables.json'))
     MOD_TABLES = json.loads(_zf.read('mod_tables.json'))
     DLC_BINARY_PATCHES = {
         name[len('binary_patches/'):]: _zf.read(name)
-        for name in _zf.namelist()
+        for name in _zip_names
         if name.startswith('binary_patches/') and not name.endswith('/')
     }
 
@@ -156,180 +159,77 @@ REPAK_LINUX_URL = 'https://github.com/trumank/repak/releases/download/v0.2.3/rep
 REPAK_LINUX_SHA256 = '933bdb8e26f34e8fd70ea50201efca39df041de58aa83b1cd6eb83da124a2046'
 
 SYSTEM_GENERAL = (
-    '为《模拟火车世界 7》从原文翻译成简体中文。输入可能是英文、德文、捷克文或其他语言。'
-    '自然、准确、完整、地道且细节充分，不要为了追求简短而省略定语、背景说明或操作细节；使用规范的铁路专业用语；车次、时间、车型、数字、单位保持正确。'
-    '真正约定俗成的纯缩写技术代码（如 PZB、LZB、AWS、TPWS、GSM-R、ICE、TGV）允许保留。'
-    '车辆与机车牌卡必须严格遵守两选一规则：'
-    '(A) 已知运营商/涂装时采用官方中文顺序“运营商中文 + 涂装中文（如有） + 型号 + 型[机车/动车组]”'
-    '（例如“东南铁路蓝色涂装 395 型机车”“北方列车 150/1 型动车组”“东米德兰铁路 170/4 型动车组”“奥铁 5022 型（Cityjet）”），ÖBB 统一译为“奥铁”（禁止“奥地利联邦铁路”或半截 `ÖBB 5022（...）`）；'
-    '(B) 若尾缀代号冷门/难以确定（如 `Class 375/3 SEB`、`Class 166 GWG`、`Class 20 DRU`），**请原样保留完整英文型号（如 `Class 375/3 SEB`），严禁拼贴成半中半英的生硬牌卡（禁止 `375/3 型 SEB`、`150/1 型 NT`、`158/0 型 NT`、`170/4 型 EMR`）**。'
-    '散文、任务描述、线路名与站名中，**严禁在括号外裸留任何外文单词、地名或运营商名称**（如 `Hull Trains`、`Southeastern`、`Northern`、`Freightliner`、`Colas Rail`、`im Almtal`、`Birmingham Int`、`Leamington Spa` 必须全部汉化；仅允许在中文译名后用括号附注原文，如“东南铁路（Southeastern）”“斯特鲁德（Strood）”）；'
-    'WCML 译为“西海岸干线”，Cross City/Cross-City 译为“伯明翰跨城线”（禁止“交叉城市”）；完整保留所有数字与编组后缀。'
-    '严禁在译文中使用英文半角双引号 "（请改用中文弯引号 “” 或书名号 《》，以免提前闭合 JSON 字符串导致译文截断）。'
-    '站名与地名翻译要一致。所有 ⟦T数字⟧ 占位符必须按原顺序逐字保留在相应位置。'
-    '只输出 JSON，按 id 返回译文。'
+    '将《模拟火车世界 7》文本 src 译为地道、完整、细节充分的简体中文；不得省略定语、步骤或数值。'
+    '输入中 terms 为强制术语；可选 ref 为官方德文参考，若与 src 语义冲突须严格以英文 src 为准。'
+    '散文、任务与地名禁止在括号外裸留外文词或 WCML（如需保留须置于中文后括号内，如“东南铁路（Southeastern）”）；'
+    'Cross City 译“伯明翰跨城线”，WCML 译“西海岸干线”，ÖBB 统一译“奥铁”；约定技术缩写（PZB/LZB/AWS/ICE/TGV 等）可保留。'
+    '机车牌卡须严格二选一：(A)“运营商中文+涂装中文+型号+型[机车/动车组]”；(B)冷门代号原样保留完整英文（如 `Class 375/3 SEB`），严禁拼贴“XX 型 AB”。'
+    '禁用英文半角双引号 "（改用“”或《》），原样保留全部数字、编组后缀与 ⟦T数字⟧ 占位符。只输出 JSON。'
 )
 SYSTEM_STATION = (
-    '你是《模拟火车世界 7》铁路站名与地名翻译专家。请将输入的英国、欧洲或北美铁路车站、车辆段、调车场或地名翻译为规范、简洁的简体中文。'
-    '仅输出站名/地名本身（如“London Euston”->“伦敦尤斯顿”，“Crewe Basford Hall”->“克鲁巴斯福德霍尔”，“Stará Paka”->“斯塔拉帕卡”，“Birmingham Int”->“伯明翰国际”，“Leamington Spa”->“利明顿温泉”），'
-    '不要裸留任何未翻译的英/德/捷克文单词（如 Int、Spa、nad、Vlečka、nádraží、im Almtal）；'
-    '若原文自带“Depot/Yard/Sidings/Junction/Hbf/Bf”，按铁路习惯译为“车辆段/调车场/存车线/枢纽/总站/站”；'
-    '英国铁路缩写 C.S.=客车存车线、F.L.T.=货运集装箱站、P.S.=发电厂、Car. M.D.=客车检修段、T.M.D.=机务检修段、DRS/GBRf=货运公司简称（禁止译成司机室/滚装码头/乘降所/纽约）。'
-    '严禁输出英文半角双引号 "（改用中文弯引号 “”）。所有 ⟦T数字⟧ 占位符必须原样按顺序保留。只输出 JSON，按 id 返回译文。'
+    '你是《模拟火车世界 7》铁路站名与地名翻译专家。请将英国、欧洲或北美铁路车站、车辆段、调车场或地名译为规范、简洁的简体中文，仅输出译名本身。'
+    '禁止在括号外裸留未翻译的外文地名或后缀（如 Int、Spa、nad、Vlečka、nádraží、im Almtal）；'
+    'Depot/Yard/Sidings/Junction/Hbf/Bf 按铁路习惯译为车辆段/调车场/存车线/枢纽/总站/站；'
+    '缩写规范：C.S.=客车存车线、F.L.T.=货运集装箱站、P.S.=发电厂、Car. M.D.=客车检修段、T.M.D.=机务检修段、DRS/GBRf=货运公司简称。'
+    '禁用英文半角双引号 "（改用“”），原样保留 ⟦T数字⟧。只输出 JSON。'
 )
 SYSTEM_TEMPLATE = (
-    SYSTEM_GENERAL + '本批使用数字模板，⟦T数字⟧ 代表可变车次号、时间、数字或格式标记。'
-    '每个 ⟦T数字⟧ 必须恰好出现一次（可按中文习惯调整语序）；原文型号中的数字（如 S3、Mk2D）请原样保留，禁止凭空增删其他数字。'
+    SYSTEM_GENERAL + '本批使用数字模板，⟦T数字⟧ 代表可变车次号、时间或数字。'
+    '每个 ⟦T数字⟧ 必须恰好出现一次（可按中文习惯调整语序）；原文型号中残余数字（如 S3、Mk2D）请原样保留，禁止凭空增删数字。'
 )
 SYSTEM_REPAIR = (
     SYSTEM_GENERAL
-    + '本批为缺陷返修条目，输入中的 prev_bad 为上次不合格译文，defect 指出了具体错误原因。'
-    '请彻底修复 defect 指出的全部问题：把 defect 列出的裸留外文词全部汉化（或移入中文后方括号内）、纠正“XX 型 AB”生硬牌卡（按官方顺序列出完整中文或原样保留 `Class ...` 英文代号）、统一把 `ÖBB` 译为“奥铁”，'
-    '输出完整、准确的全新简体中文译文，绝不能半途截断、遗漏数字，且严禁输出英文半角双引号 "。'
+    + '\n本批为缺陷返修：输入含 prev_bad（上次错误译文）与 defect（具体问题，可能包含误译或被截断）。'
+    '请针对 defect 彻底修复，完整译出全部内容，勿留裸外文或生硬“XX 型 AB”牌卡，禁输出半角双引号 "。'
 )
 
-BUILTIN_TERM_OVERRIDES = {
-    'Grain Oil Terminal': '格雷恩油库',
-    'Carlisle N.Y.': '卡莱尔新编组场',
-    'Carlisle New Yard': '卡莱尔新编组场',
-    'Drs': 'DRS',
-    'Gbrf': 'GBRf',
-    'F.L.T.': '货运集装箱站',
-    'C.S.': '客车存车线',
-    'Car. M.D.': '客车检修段',
-    'Car M.D.': '客车检修段',
-    'T.M.D.': '机务检修段',
-    'TMD': '机务检修段',
-    'Electro-Motive': '易安迪（EMD）',
-    'Česká Třebová': '捷克特热博瓦',
-    'Cabin Lights': '司机室照明',
-    'Cabin Lights On': '司机室照明开启',
-    'Cabin Lights Off': '司机室照明关闭',
-    'MU Engine Emergency Shutdown': '重联机车引擎紧急停机',
-    'MU Engine Emergency Shutdown Run': '重联机车引擎紧急停机开启',
-    'MU Engine Emergency Shutdown Stop': '重联机车引擎紧急停机停止',
-    'MU Train Control': '重联列车控制',
-    'West Coast Main Line': '西海岸干线',
-    'Henley-on-Thames': '泰晤士河畔亨利',
-    'Stockport': '斯托克波特',
-    'Strood': '斯特鲁德',
-    'Marlow': '马洛',
-    'Headlights': '前照灯',
-    'Manchester Airport Commuter': '曼彻斯特机场通勤线',
-    'Manchester Airport Commuter: Manchester - Alderley Edge': '曼彻斯特机场通勤线：曼彻斯特—奥德利埃奇',
-    'Cross City': '伯明翰跨城线',
-    'Cross City Class 170': '伯明翰跨城线 170 型动车组',
-    'Cross City Class 170 Introduction': '伯明翰跨城线 170 型动车组简介',
-    'Cross-City Class 170 Timetable': '伯明翰跨城线 170 型时刻表',
-    'WCML: Crewe to Milton Keynes': '西海岸干线：克鲁至米尔顿凯恩斯',
-    'WCML: Crewe to Milton Keynes Timetable': '西海岸干线：克鲁至米尔顿凯恩斯时刻表',
-    'WCML: Birmingham to Crewe': '西海岸干线：伯明翰至克鲁',
-    'WCML: Birmingham New Street to Crewe': '西海岸干线：伯明翰新街至克鲁',
-    'WCML - London Euston to Milton Keynes': '西海岸干线：伦敦尤斯顿至米尔顿凯恩斯',
-    'WCML Crewe - Preston': '西海岸干线：克鲁至普雷斯顿',
-    'WCML Crewe - Preston Reduced': '西海岸干线：克鲁至普雷斯顿（精简时刻表）',
-    'WCML Preston - Carlisle Class 86-2': '西海岸干线：普雷斯顿至卡莱尔 86/2 型',
-    'WCML Shap': '西海岸干线：沙普',
-    'WCML TRENT VALLEY INTRODUCTION': '西海岸干线特伦特谷简介',
-    'WCML: Cargo Line 1986 (Military)': '西海岸干线：货运专线 1986（军用）',
-    'WCML: Cargo Line 1986 (Nuclear)': '西海岸干线：货运专线 1986（核燃料）',
-    'WCML: Cargo Line 2024 (Intermodal)': '西海岸干线：货运专线 2024（多式联运）',
-    'WCML: Cargo Line 2024 (Nuclear)': '西海岸干线：货运专线 2024（核燃料）',
-    'WCML: Cargo Line 2024 (Vans)': '西海岸干线：货运专线 2024（棚车）',
-    'West Coast Main Line: Crewe - Preston': '西海岸干线：克鲁至普雷斯顿',
-    'West Coast Main Line: Preston-Crewe': '西海岸干线：普雷斯顿至克鲁',
-    'Liberec - Stará Paka': '利贝雷茨 — 斯塔拉帕卡',
-    'Liberec - Stara Paka': '利贝雷茨 — 斯塔拉帕卡',
-    'Stará Paka': '斯塔拉帕卡',
-    'Stara Paka': '斯塔拉帕卡',
-    'Liberec': '利贝雷茨',
-    'Malá Skála': '小斯卡拉',
-    'Železný Brod': '热莱兹尼布罗德',
-    'Košťálov': '科什佳洛夫',
-    'Kostalov': '科什佳洛夫',
-    'Jeřmanice': '耶日马尼采',
-    'Jaroměř': '亚罗梅日',
-    'Dvůr Králové n. L.': '拉贝河畔德武尔克拉洛韦',
-    'Dvůr Králové n.L.': '拉贝河畔德武尔克拉洛韦',
-    'Hodkovice nad Mohelkou': '莫赫尔卡河畔霍德科维采',
-    'Hradec Králové hl. n.': '赫拉德茨-克拉洛韦总站',
-    'Hradec Králové hl.n.': '赫拉德茨-克拉洛韦总站',
-    'Class 70 FL': '货运班列（Freightliner）70 型机车',
-    'Class 70 Freightliner': '货运班列（Freightliner）70 型机车',
-    'Class 70': '英铁 70 型机车',
-    'Class 165 GWR': '大西铁路 165 型动车组',
-    'GWR Class 165': '大西铁路 165 型动车组',
-    'Class 165 GWR 2 car': '大西铁路 165 型动车组（2 编组）',
-    'Class 165 GWR DMSL': '大西铁路 165 型带卫生间驾驶动车',
-    'Class 170/5 WMT': '西米德兰铁路 170/5 型动车组',
-    'WMT Class 170/5': '西米德兰铁路 170/5 型动车组',
-    'Class 170/6 WMT': '西米德兰铁路 170/6 型动车组',
-    'WMT Class 170/6': '西米德兰铁路 170/6 型动车组',
-    'Class 170/5 XC': '越野铁路 170/5 型动车组',
-    'XC Class 170/5': '越野铁路 170/5 型动车组',
-    'Class 170/6 XC': '越野铁路 170/6 型动车组',
-    'XC Class 170/6': '越野铁路 170/6 型动车组',
-    'Class 170 CC': '越野铁路 170 型动车组',
-    'Class 170 BR': '英铁 170 型动车组',
-    'Class 171 SN': '南方铁路 171 型动车组',
-    'Class 171 BR': '英铁 171 型动车组',
-    'Class 171/7 BR': '英铁 171/7 型动车组',
-    'Class 171/8 BR': '英铁 171/8 型动车组',
-    'Class 377/3 SN': '南方铁路 377/3 型动车组',
-    'Class 377/3 SN 6Car': '南方铁路 377/3 型动车组（6 编组）',
-    'Class 805 AWC': '阿万蒂西海岸 805 型动车组',
-    'AWC Class 805': '阿万蒂西海岸 805 型动车组',
-    "'Evero' Class 805": '阿万蒂西海岸“Evero”805 型动车组',
-    'Class 807 AWC': '阿万蒂西海岸 807 型动车组',
-    'AWC Class 807': '阿万蒂西海岸 807 型动车组',
-    "'Evero' Class 807": '阿万蒂西海岸“Evero”807 型动车组',
-    'Class 90': '英铁 90 型电力机车',
-    'Class 90 DB Blue': '德铁蓝色涂装 90 型电力机车',
-    'Class 90 DB Blue Light Engine': '德铁蓝色涂装 90 型电力机车（单机）',
-    'Class 90 DB Red': '德铁红色涂装 90 型电力机车',
-    'Class 90 DB Red Light Engine': '德铁红色涂装 90 型电力机车（单机）',
-    'Class 90 FL Green New': '货运班列新绿涂装 90 型电力机车',
-    'Class 90 FL Green Old': '货运班列旧绿涂装 90 型电力机车',
-    'Class 90 FL Grey': '货运班列灰色涂装 90 型电力机车',
-    'Class 86/2 BLU': '英铁蓝色涂装 86/2 型电力机车',
-    'Class 86/2 BLU Light Engine': '英铁蓝色涂装 86/2 型电力机车（单机）',
-    'Class 86/4 BR Blue': '英铁蓝色涂装 86/4 型电力机车',
-    'Class 86/4 Electric Blue': '英铁电蓝涂装 86/4 型电力机车',
-    'Class 323 NTR': '北方列车 323 型动车组',
-    'Class 323 WMR': '西米德兰铁路 323 型动车组',
-    'Class 350/2 LNR': '伦敦及西北铁路 350/2 型动车组',
-    'Class 43 GWR': '大西铁路 43 型高速列车',
-    'GWR Class 43': '大西铁路 43 型高速列车',
-    'Class 43 FGB': '第一大西铁路 43 型高速列车',
-    'CD 750 Green': '捷克铁路绿色涂装 750 型机车',
-    'CD 750 Green With Stripe': '捷克铁路绿白条纹涂装 750 型机车',
-    'CD 750 Green Yellow Stripe': '捷克铁路绿黄条纹涂装 750 型机车',
-    'CD 750 Red Yellow': '捷克铁路红黄涂装 750 型机车',
-    'CD 750 Red Yellow Star (Historical)': '捷克铁路红黄星徽历史涂装 750 型机车',
-    'CD 843 N1': '捷克铁路 Najbrt 1 涂装 843 型动车组',
-    'CD 843 N1 LED': '捷克铁路 Najbrt 1 涂装 843 型动车组（LED）',
-    'CD 843 N2': '捷克铁路 Najbrt 2 涂装 843 型动车组',
-    'CD 843 N2 LED': '捷克铁路 Najbrt 2 涂装 843 型动车组（LED）',
-    'CD 843 Red': '捷克铁路红色涂装 843 型动车组',
-    'CD 843 Red LED': '捷克铁路红色涂装 843 型动车组（LED）',
-    'CD 043 N1': '捷克铁路 Najbrt 1 涂装 043 型拖车',
-    'CD 043 N2': '捷克铁路 Najbrt 2 涂装 043 型拖车',
-    'CD 043 Red': '捷克铁路红色涂装 043 型拖车',
-    'DB BR 101': '德铁 101 型电力机车',
-    'DB BR 145 Expert': '德铁 145 型电力机车（专家版）',
-    'DB BR 145 Expert (NV)': '德铁 145 型电力机车（专家版·近郊）',
-    'BR 145 Expert': '145 型电力机车（专家版）',
-    'RBH BR 145 Expert': 'RBH 145 型电力机车（专家版）',
-    'Medway Valley: Strood - Tonbridge': '梅德韦河谷线：斯特鲁德—汤布里奇',
-    'MBS BR 204': 'MBS 204 型机车',
-    'RCC BR 204': 'RCC 204 型机车',
-    'RTS BR 204': 'RTS 204 型机车',
-    'SETG BR 204': 'SETG 204 型机车',
-    'STB BR 204': 'STB 204 型机车',
-    'ÖBB 5022 (Cityjet)': '奥铁 5022 型（Cityjet）',
-    'ÖBB 5022 (CityShuttle)': '奥铁 5022 型（CityShuttle）',
-    'ÖBB 5022 CityShuttle': '奥铁 5022 型 CityShuttle',
-}
+CURATED_OVERRIDES_RAW_URL = 'https://raw.githubusercontent.com/r11234567/tsw-cn/main/curated_overrides.json'
+
+
+def load_curated_overrides(drive_path: Path | None = None, seed_overrides: dict | None = None) -> dict[str, str]:
+    """Load built-in curated overrides from ZIP/GitHub seed merged with Drive library/curated_overrides.json."""
+    seed_raw = globals().get('ZIP_CURATED_OVERRIDES', {}) if seed_overrides is None else seed_overrides
+    seed = {
+        str(k).strip(): str(v).strip()
+        for k, v in (seed_raw or {}).items()
+        if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
+    }
+    target = drive_path or globals().get('CURATED_OVERRIDES_PATH') or (LIB_DIR / 'curated_overrides.json')
+    if not seed and target and not target.is_file() and globals().get('IN_COLAB', False):
+        try:
+            resp = requests.get(CURATED_OVERRIDES_RAW_URL, timeout=10)
+            if resp.ok:
+                fetched = resp.json()
+                if isinstance(fetched, dict):
+                    seed = {
+                        str(k).strip(): str(v).strip()
+                        for k, v in fetched.items()
+                        if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
+                    }
+        except Exception:
+            pass
+    if target and not target.is_file() and seed:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(seed, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    merged = dict(seed)
+    if target and target.is_file():
+        try:
+            user_raw = json.loads(target.read_text(encoding='utf-8'))
+            if isinstance(user_raw, dict):
+                for k, v in user_raw.items():
+                    if not isinstance(k, str) or not k.strip():
+                        continue
+                    ks = k.strip()
+                    if isinstance(v, str) and v.strip():
+                        merged[ks] = v.strip()
+                    elif v == '':
+                        merged.pop(ks, None)
+        except Exception:
+            pass
+    return merged
+
+
+BUILTIN_TERM_OVERRIDES = load_curated_overrides()
 
 MOD_PLUGIN_NAME = 'TSW7_ZH_Mods'
 MOD_PLUGIN_ROOT = f'TS2Prototype/Plugins/DLC/{MOD_PLUGIN_NAME}'
@@ -391,7 +291,12 @@ def build_mod_ugc_bytes() -> bytes:
     return (json.dumps(ugc, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
 
 _TM_LOCK = threading.Lock()
+_DRIVE_SYNC_LOCK = threading.Lock()
 _THREAD_LOCAL = threading.local()
+_PENDING_TM: dict[Path, list[str]] = defaultdict(list)
+_LAST_TM_FLUSH: dict[Path, float] = {}
+TM_SYNC_INTERVAL_SEC = 30.0
+TM_SYNC_BATCH_LINES = 80
 
 
 def _get_http_session():
@@ -402,9 +307,69 @@ def _get_http_session():
     return sess
 
 
+def can_prune_stale(bundle_mode: str, scope: str) -> bool:
+    """Only allow stale-key pruning when processing a complete full-scope extraction."""
+    return bundle_mode == 'full' and scope == 'all'
+
+
+def _rotate_backup_file(path: Path, max_keep: int = 3) -> None:
+    if not path.is_file():
+        return
+    bak0 = path.with_suffix('.jsonl.bak')
+    for idx in range(max(1, max_keep) - 2, 0, -1):
+        older = path.with_suffix(f'.jsonl.bak.{idx}')
+        newer = path.with_suffix(f'.jsonl.bak.{idx + 1}')
+        if older.is_file():
+            older.replace(newer)
+    if bak0.is_file():
+        bak0.replace(path.with_suffix('.jsonl.bak.1'))
+    shutil.copyfile(path, bak0)
+
+
+def _is_drive_fuse_path(path: Path) -> bool:
+    return str(path).replace('\\', '/').startswith('/content/drive/')
+
+
+def _tm_spool_path(path: Path) -> Path:
+    spool_dir = LOCAL_CACHE / 'tm_spool'
+    spool_dir.mkdir(parents=True, exist_ok=True)
+    return spool_dir / path.name
+
+
+def flush_jsonl_tm(path: Path | None = None) -> None:
+    """Flush buffered Drive TM records (no os.fsync on FUSE) cleanly before reads or stage exits."""
+    with _DRIVE_SYNC_LOCK:
+        with _TM_LOCK:
+            targets = [path] if path is not None else [p for p, buf in _PENDING_TM.items() if buf]
+        for target in targets:
+            with _TM_LOCK:
+                lines = _PENDING_TM.pop(target, [])
+            if not lines:
+                continue
+            payload = ''.join(lines)
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open('a', encoding='utf-8') as f:
+                    f.write(payload)
+                    f.flush()
+                with _TM_LOCK:
+                    _LAST_TM_FLUSH[target] = time.monotonic()
+            except Exception:
+                with _TM_LOCK:
+                    _PENDING_TM[target] = lines + _PENDING_TM.get(target, [])
+                raise
+            spool = _tm_spool_path(target)
+            if spool.is_file():
+                try:
+                    spool.unlink()
+                except OSError:
+                    pass
+
+
 def prune_library_to_current(strings: dict, tm_path: Path | None = None) -> int:
-    """Backup jsonl TM to .jsonl.bak and remove entries not present in current strings."""
+    """Backup jsonl TM (rotating) and remove entries not present in current strings."""
     target = tm_path or AI_TM_PATH
+    flush_jsonl_tm(target)
     if not target.is_file():
         return 0
     kept_lines = []
@@ -423,8 +388,7 @@ def prune_library_to_current(strings: dict, tm_path: Path | None = None) -> int:
         else:
             removed += 1
     if removed:
-        bak = target.with_suffix('.jsonl.bak')
-        shutil.copyfile(target, bak)
+        _rotate_backup_file(target)
         tmp = target.with_suffix('.jsonl.tmp')
         tmp.write_text(('\n'.join(kept_lines) + '\n') if kept_lines else '', encoding='utf-8')
         tmp.replace(target)
@@ -432,6 +396,7 @@ def prune_library_to_current(strings: dict, tm_path: Path | None = None) -> int:
 
 
 def _rewrite_clean_jsonl(path: Path, keep_fn) -> int:
+    flush_jsonl_tm(path)
     if not path.is_file():
         return 0
     latest: dict[str, dict] = {}
@@ -460,8 +425,7 @@ def _rewrite_clean_jsonl(path: Path, keep_fn) -> int:
             kept_lines.append(json.dumps(rec, ensure_ascii=False))
     removed = max(0, total_valid_lines - len(kept_lines))
     if removed:
-        bak = path.with_suffix('.jsonl.bak')
-        shutil.copyfile(path, bak)
+        _rotate_backup_file(path)
         tmp = path.with_suffix('.jsonl.tmp')
         tmp.write_text(('\n'.join(kept_lines) + '\n') if kept_lines else '', encoding='utf-8')
         tmp.replace(path)
@@ -554,6 +518,7 @@ def load_manual_overrides(path: Path, term_overrides: dict | None = None) -> dic
 
 def load_jsonl_tm(path: Path, run_tag: str, session_id: str) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
     """Returns (all_history_map, run_tag_map, current_session_map) keyed by 'k'."""
+    flush_jsonl_tm(path)
     all_hist, cur_run, cur_sess = {}, {}, {}
     if not path.is_file():
         return all_hist, cur_run, cur_sess
@@ -578,15 +543,32 @@ def load_jsonl_tm(path: Path, run_tag: str, session_id: str) -> tuple[dict[str, 
     return all_hist, cur_run, cur_sess
 
 
-def append_jsonl_tm(path: Path, records: list[dict]) -> None:
+def append_jsonl_tm(path: Path, records: list[dict], *, force_sync: bool = False) -> None:
     if not records:
         return
+    lines = [json.dumps(rec, ensure_ascii=False) + '\n' for rec in records]
+    if not _is_drive_fuse_path(path):
+        with _TM_LOCK:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open('a', encoding='utf-8') as f:
+                f.writelines(lines)
+                f.flush()
+        return
+
+    should_flush = force_sync
     with _TM_LOCK:
-        with path.open('a', encoding='utf-8') as f:
-            for rec in records:
-                f.write(json.dumps(rec, ensure_ascii=False) + '\n')
-            f.flush()
-            os.fsync(f.fileno())
+        spool = _tm_spool_path(path)
+        with spool.open('a', encoding='utf-8') as sf:
+            sf.writelines(lines)
+            sf.flush()
+        buf = _PENDING_TM[path]
+        buf.extend(lines)
+        now = time.monotonic()
+        last = _LAST_TM_FLUSH.setdefault(path, now)
+        if len(buf) >= TM_SYNC_BATCH_LINES or (now - last) >= TM_SYNC_INTERVAL_SEC:
+            should_flush = True
+    if should_flush:
+        flush_jsonl_tm(path)
 
 
 def load_imported_paks(import_dir: Path, repak_bin: Path, dlc_tables: dict, mod_tables: dict, strings: dict):
@@ -735,6 +717,50 @@ def resolve_glossary_and_terms(
     return exact_map, compiled
 
 
+def build_term_matcher(compiled_terms: list[tuple[re.Pattern, str, str]]):
+    """Compile one longest-first alternation regex matching all prompt terms in a single pass."""
+    terms_by_low: dict[str, tuple[str, str]] = {}
+    for _pat, en_s, zh_s in compiled_terms:
+        terms_by_low[en_s.lower()] = (en_s, zh_s)
+    if not terms_by_low:
+        return lambda _text: {}
+    ordered = sorted(terms_by_low.keys(), key=len, reverse=True)
+    combo = re.compile(r'(?<!\w)(?:' + '|'.join(re.escape(k) for k in ordered) + r')(?!\w)', re.I)
+
+    def _match(text: str) -> dict[str, str]:
+        if not text:
+            return {}
+        found: dict[str, str] = {}
+        for m in combo.finditer(text):
+            pair = terms_by_low.get(m.group(0).lower())
+            if pair and pair[0] not in found:
+                found[pair[0]] = pair[1]
+        return found
+
+    return _match
+
+
+def memoize_row_builder(build_row_fn):
+    """Cache base row + tokens per item_id so make_batches + bisect avoid repeated regex work."""
+    cache: dict[str, tuple[dict, object]] = {}
+    lock = threading.Lock()
+
+    def _wrapped(item_id: str, pos: int):
+        with lock:
+            cached = cache.get(item_id)
+        if cached is None:
+            base_row, tok = build_row_fn(item_id, 0)
+            cached = (base_row, tok)
+            with lock:
+                cache[item_id] = cached
+        base_row, tok = cached
+        row = dict(base_row)
+        row['id'] = pos
+        return row, tok
+
+    return _wrapped
+
+
 def compute_work_plan(
     strings: dict,
     dlc_tables: dict,
@@ -757,6 +783,10 @@ def compute_work_plan(
     dlc_binary_patches: dict[str, bytes] | None = None,
     repak_bin: Path | None = None,
 ):
+    global BUILTIN_TERM_OVERRIDES
+    BUILTIN_TERM_OVERRIDES = load_curated_overrides(
+        seed_overrides=globals().get('ZIP_CURATED_OVERRIDES') or BUILTIN_TERM_OVERRIDES
+    )
     if auto_heal_drive_tm is None:
         auto_heal_drive_tm = bool(globals().get('AUTO_HEAL_DRIVE_TM', True))
     if use_template_compression is None:
@@ -789,6 +819,7 @@ def compute_work_plan(
     glossary_exact_map, prompt_terms = resolve_glossary_and_terms(
         glossary, active_overrides, official_mem=official_mem, reuse_official_tm=reuse_official_tm
     )
+    match_terms = build_term_matcher(prompt_terms)
 
     hist_ai, run_ai, sess_ai = load_jsonl_tm(AI_TM_PATH, run_tag, session_id)
     hist_sta, run_sta, sess_sta = load_jsonl_tm(STATION_TM_PATH, run_tag, session_id)
@@ -963,7 +994,7 @@ def compute_work_plan(
         tpl_groups_all: dict[str, list[str]] = defaultdict(list)
         for sid in remaining_after_svc:
             rec = strings[sid]
-            matched_terms = {term: zh for pat, term, zh in prompt_terms if pat.search(rec['s'])}
+            matched_terms = match_terms(rec['s'])
             plan = make_template(rec['s'], rec.get('de', ''), matched_terms)
             if plan is not None:
                 tpl_plans[sid] = plan
@@ -1033,6 +1064,7 @@ def compute_work_plan(
         'tpl_queue': tpl_queue,
         'individual_queue': individual_queue,
         'prompt_terms': prompt_terms,
+        'match_terms': match_terms,
     }
 
 
@@ -1054,6 +1086,38 @@ RESPONSE_SCHEMA = {
 }
 
 
+def _extract_partial_json_rows(content: str) -> list[dict]:
+    """Recover completed row dicts from a JSON object truncated inside the 'rows' array."""
+    if not content:
+        return []
+    try:
+        data = json.loads(content)
+        rows = data.get('rows') if isinstance(data, dict) else None
+        return rows if isinstance(rows, list) else []
+    except json.JSONDecodeError:
+        pass
+    m = re.search(r'"rows"\s*:\s*\[', content)
+    if not m:
+        return []
+    dec = json.JSONDecoder()
+    idx = m.end()
+    n = len(content)
+    out: list[dict] = []
+    while idx < n:
+        while idx < n and content[idx] in ' \t\r\n,':
+            idx += 1
+        if idx >= n or content[idx] == ']':
+            break
+        try:
+            obj, end_idx = dec.raw_decode(content, idx)
+        except json.JSONDecodeError:
+            break
+        if isinstance(obj, dict):
+            out.append(obj)
+        idx = end_idx
+    return out
+
+
 def llm_translate_batch(
     items: list[dict],
     system_prompt: str,
@@ -1069,15 +1133,16 @@ def llm_translate_batch(
         if fmt_mode == 'openai'
         else {'type': 'json_schema', 'schema': RESPONSE_SCHEMA}
     )
+    user_content = json.dumps(items, ensure_ascii=False)
     payload = {
         'model': model_name,
         'temperature': temperature,
-        'max_tokens': 2800,
+        'max_tokens': min(2800, max(1024, len(user_content) * 2 + 400)),
         'chat_template_kwargs': {'enable_thinking': False},
         'response_format': response_format,
         'messages': [
             {'role': 'system', 'content': system_prompt},
-            {'role': 'user', 'content': json.dumps(items, ensure_ascii=False)},
+            {'role': 'user', 'content': user_content},
         ],
     }
 
@@ -1106,11 +1171,13 @@ def llm_translate_batch(
         raise RuntimeError(f'推理接口拒绝请求 ({resp.status_code}): {resp.text[-1200:]}')
     resp.raise_for_status()
     choice = resp.json()['choices'][0]
+    content = choice.get('message', {}).get('content', '')
     if choice.get('finish_reason') == 'length':
-        return {}
-    data = json.loads(choice['message']['content'])
+        rows = _extract_partial_json_rows(content)
+    else:
+        rows = json.loads(content).get('rows', [])
     out = {}
-    for row in data.get('rows', []):
+    for row in rows:
         pos = row.get('id')
         zh = row.get('zh')
         if type(pos) is int and 0 <= pos < len(items) and isinstance(zh, str) and zh.strip():
@@ -1346,6 +1413,7 @@ def execute_translation_plan(
         repak_bin=repak_bin,
     )
     prompt_terms = plan['prompt_terms']
+    match_terms = plan['match_terms']
     rejected_by_key = plan['rejected_by_key']
 
     def _gate(src_text: str, zh_text: str, mode: str) -> bool:
@@ -1353,11 +1421,12 @@ def execute_translation_plan(
 
     # Stage 1: Stations / Endpoints
     if plan['station_queue']:
+        @memoize_row_builder
         def _sta_row(ep_id, pos):
             ep = plan['station_texts'][ep_id]
             masked, saved = mask_protected(ep)
             row = {'id': pos, 'src': masked}
-            terms = {term: zh for pat, term, zh in prompt_terms if pat.search(ep)}
+            terms = match_terms(ep)
             if terms:
                 row['terms'] = terms
             rej = rejected_by_key.get(('station', ep_id))
@@ -1371,6 +1440,7 @@ def execute_translation_plan(
             unmasked = unmask_protected(zh, saved)
             if not unmasked:
                 return None
+            unmasked = normalize_zh_punctuation(ep, unmasked)
             return unmasked if _gate(ep, unmasked, 'station') else None
 
         def _sta_worker(batch, sys_prompt):
@@ -1387,19 +1457,22 @@ def execute_translation_plan(
         sta_repair = [k for k in plan['station_queue'] if ('station', k) in rejected_by_key]
         sta_fresh = [k for k in plan['station_queue'] if ('station', k) not in rejected_by_key]
         sta_repair_prompt = SYSTEM_STATION + '\n【缺陷返修】输入含 prev_bad 与 defect（上次出错原因），请彻底修补后输出完整、规范的站名/地名，严禁使用英文半角双引号 "。'
-        for q_ids, prompt_use, label in (
-            (sta_repair, sta_repair_prompt, '1/3 返修缺陷站名'),
-            (sta_fresh, SYSTEM_STATION, '1/3 翻译站名与端点'),
-        ):
-            if q_ids:
-                run_parallel_batches(
-                    make_batches(q_ids, _sta_row, station_batch_rows, max_chars=max_batch_chars),
-                    lambda b, _p=prompt_use: _sta_worker(b, _p),
-                    len(q_ids),
-                    active_slots,
-                    label,
-                    tqdm_cls=tqdm_cls,
-                )
+        try:
+            for q_ids, prompt_use, label in (
+                (sta_repair, sta_repair_prompt, '1/3 返修缺陷站名'),
+                (sta_fresh, SYSTEM_STATION, '1/3 翻译站名与端点'),
+            ):
+                if q_ids:
+                    run_parallel_batches(
+                        make_batches(q_ids, _sta_row, station_batch_rows, max_chars=max_batch_chars),
+                        lambda b, _p=prompt_use: _sta_worker(b, _p),
+                        len(q_ids),
+                        active_slots,
+                        label,
+                        tqdm_cls=tqdm_cls,
+                    )
+        finally:
+            flush_jsonl_tm(STATION_TM_PATH)
 
     for sid, parts in plan['decomposed'].items():
         if sid in plan['resolved']:
@@ -1444,14 +1517,17 @@ def execute_translation_plan(
                         if restored:
                             plan['resolved'][sid] = restored
 
-        run_parallel_batches(
-            make_batches(plan['tpl_queue'], _tpl_row, batch_rows, max_chars=max_batch_chars),
-            _tpl_worker,
-            len(plan['tpl_queue']),
-            active_slots,
-            '2/3 翻译数字模板',
-            tqdm_cls=tqdm_cls,
-        )
+        try:
+            run_parallel_batches(
+                make_batches(plan['tpl_queue'], _tpl_row, batch_rows, max_chars=max_batch_chars),
+                _tpl_worker,
+                len(plan['tpl_queue']),
+                active_slots,
+                '2/3 翻译数字模板',
+                tqdm_cls=tqdm_cls,
+            )
+        finally:
+            flush_jsonl_tm(TEMPLATE_TM_PATH)
         for tkey in plan['tpl_queue']:
             for sid in plan['tpl_groups'][tkey]:
                 if sid not in plan['resolved']:
@@ -1464,13 +1540,14 @@ def execute_translation_plan(
             stage3_queue.append(sid)
 
     if stage3_queue:
+        @memoize_row_builder
         def _ind_row(sid, pos):
             rec = strings[sid]
             masked, saved = mask_protected(rec['s'])
             row = {'id': pos, 'src': masked}
             if rec.get('de'):
                 row['ref'] = rec['de']
-            terms = {term: zh for pat, term, zh in prompt_terms if pat.search(rec['s'])}
+            terms = match_terms(rec['s'])
             if terms:
                 row['terms'] = terms
             rej = rejected_by_key.get(('ai', sid))
@@ -1480,10 +1557,12 @@ def execute_translation_plan(
             return row, saved
 
         def _ind_val(sid, zh, saved):
+            src = strings[sid]['s']
             unmasked = unmask_protected(zh, saved)
             if not unmasked:
                 return None
-            return unmasked if _gate(strings[sid]['s'], unmasked, 'general') else None
+            unmasked = normalize_zh_punctuation(src, unmasked)
+            return unmasked if _gate(src, unmasked, 'general') else None
 
         def _ind_worker(batch, sys_prompt):
             ans = translate_with_bisect(batch, _ind_row, _ind_val, sys_prompt, endpoint_url, model_name, req_headers)
@@ -1498,19 +1577,22 @@ def execute_translation_plan(
 
         ind_repair = [sid for sid in stage3_queue if ('ai', sid) in rejected_by_key]
         ind_fresh = [sid for sid in stage3_queue if ('ai', sid) not in rejected_by_key]
-        for q_ids, prompt_use, label in (
-            (ind_repair, SYSTEM_REPAIR, '3/3 返修缺陷译文'),
-            (ind_fresh, SYSTEM_GENERAL, '3/3 翻译剩余独立文本'),
-        ):
-            if q_ids:
-                run_parallel_batches(
-                    make_batches(q_ids, _ind_row, batch_rows, max_chars=max_batch_chars),
-                    lambda b, _p=prompt_use: _ind_worker(b, _p),
-                    len(q_ids),
-                    active_slots,
-                    label,
-                    tqdm_cls=tqdm_cls,
-                )
+        try:
+            for q_ids, prompt_use, label in (
+                (ind_repair, SYSTEM_REPAIR, '3/3 返修缺陷译文'),
+                (ind_fresh, SYSTEM_GENERAL, '3/3 翻译剩余独立文本'),
+            ):
+                if q_ids:
+                    run_parallel_batches(
+                        make_batches(q_ids, _ind_row, batch_rows, max_chars=max_batch_chars),
+                        lambda b, _p=prompt_use: _ind_worker(b, _p),
+                        len(q_ids),
+                        active_slots,
+                        label,
+                        tqdm_cls=tqdm_cls,
+                    )
+        finally:
+            flush_jsonl_tm(AI_TM_PATH)
 
     return compute_work_plan(
         strings, dlc_tables, mod_tables, official_mem, glossary,
@@ -1540,6 +1622,7 @@ def run_audit_and_repair(
     model_name: str,
     req_headers: dict,
     active_slots: int = 1,
+    bundle_mode: str | None = None,
     scope: str = SCOPE,
     reuse_drive_tm: bool = True,
     reuse_official_tm: bool = REUSE_OFFICIAL_TM,
@@ -1555,6 +1638,11 @@ def run_audit_and_repair(
     tqdm_cls=None,
 ) -> dict:
     """Two-phase workflow: 1) Audit TM & report defects -> 2) Repair only defective/missing -> 3) Purge bad cache & re-audit."""
+    effective_mode = bundle_mode or globals().get('BUNDLE_MODE', 'full')
+    effective_prune = bool(prune_stale)
+    if effective_prune and not can_prune_stale(effective_mode, scope):
+        print(f'[安全拦截] 当前处于 mode={effective_mode!r}, scope={scope!r}，已自动跳过清理历史失效条目（仅在 full + all 模式下允许清理）')
+        effective_prune = False
     common_kw = dict(
         scope=scope,
         reuse_drive_tm=reuse_drive_tm,
@@ -1590,7 +1678,7 @@ def run_audit_and_repair(
     compacted = compact_and_purge_tm(
         strings,
         valid_station_keys=set(bp['station_texts']),
-        prune_stale=prune_stale,
+        prune_stale=effective_prune,
     )
     after = audit_current_state(strings, dlc_tables, mod_tables, official_mem, glossary, csv_out=OUTPUT_DIR / 'audit_after_repair.csv', **common_kw)
     print(
@@ -1602,12 +1690,11 @@ def run_audit_and_repair(
 
 
 SYSTEM_CRITIC = (
-    '你是《模拟火车世界 7》资深铁路本地化审校员。请逐条对照原文 src（参考德文 ref）与当前简体中文译文 cur：\n'
-    '检查是否存在：1) 漏译整句或重要定语/数字；2) 语境级误译（如 HEADLIGHTS 错译为标志灯而非前照灯、车载屏幕 Switches 页面错译为道岔而非开关、MU 错译为动车组而非重联、Cross City 错译为交叉城市、左右方位翻反）；'
-    '机车/动车组牌卡须符合官方顺序“运营商中文 + 涂装中文 + 型号 + 型[机车/动车组]”（如“奥铁 5022 型（Cityjet）”，严禁“奥地利联邦铁路”或“375/3 型 SEB”“150/1 型 NT”这类生硬半译拼贴；冷门代号宁可原样保留 `Class 375/3 SEB`）；\n'
-    '3) 中文句中括号外裸留 WCML 或未翻译外文单词/运营商/地名（如 Hull Trains、Southeastern、Northern、Birmingham Int、im Almtal；仅允许在中文后用括号附注原文如“斯特鲁德（Strood）”）、人名地名与 hint 提示不统一、或明显生硬机翻。\n'
-    '若 cur 已经准确、完整、自然：设 ok=true，zh 原样返回 cur，note 留空。\n'
-    '仅当 cur 确实存在上述错误或明显可改善缺陷时：设 ok=false，在 zh 输出修正后的完整简体中文（严禁使用英文半角双引号 "，改用“”或《》，所有 ⟦T数字⟧ 原样按顺序保留），并在 note 用一句简短中文说明修改原因。'
+    '你是《模拟火车世界 7》资深铁路本地化审校员。逐条对照原文 src（可选 ref 为官方德文参考，冲突时以 src 为准）与当前译文 cur：\n'
+    '检查：1) 漏译整句、定语或数字；2) 语境误译（HEADLIGHTS=前照灯非标志灯、车载 Switches 页=开关非道岔、MU=重联、Cross City=伯明翰跨城线、左右翻反）；'
+    '机车牌卡须用“运营商中文+涂装中文+型号+型[机车/动车组]”或冷门代号原样保留 `Class ...`（禁 `375/3 型 SEB` 及“奥地利联邦铁路”）；\n'
+    '3) 括号外裸留 WCML 或外文词（仅允许中文后括号附原文如“斯特鲁德（Strood）”）、人名地名与 hint 冲突、或生硬机翻。\n'
+    '若 cur 已准确自然：ok=true，zh 原样返回 cur，note 留空。仅当确有错误或可明显改善时设 ok=false，zh 输出修正后简体中文（禁半角 "，原样保留 ⟦T数字⟧），note 简述原因。'
 )
 
 REVIEW_SCHEMA = {
@@ -1648,15 +1735,16 @@ def llm_review_batch(
         if fmt_mode == 'openai'
         else {'type': 'json_schema', 'schema': REVIEW_SCHEMA}
     )
+    user_content = json.dumps(items, ensure_ascii=False)
     payload = {
         'model': model_name,
         'temperature': temperature,
-        'max_tokens': 3200,
+        'max_tokens': min(2800, max(1200, len(user_content) * 2 + 600)),
         'chat_template_kwargs': {'enable_thinking': False},
         'response_format': response_format,
         'messages': [
             {'role': 'system', 'content': system_prompt},
-            {'role': 'user', 'content': json.dumps(items, ensure_ascii=False)},
+            {'role': 'user', 'content': user_content},
         ],
     }
 
@@ -1685,11 +1773,13 @@ def llm_review_batch(
         raise RuntimeError(f'审校接口拒绝请求 ({resp.status_code}): {resp.text[-1200:]}')
     resp.raise_for_status()
     choice = resp.json()['choices'][0]
+    content = choice.get('message', {}).get('content', '')
     if choice.get('finish_reason') == 'length':
-        return {}
-    data = json.loads(choice['message']['content'])
+        rows = _extract_partial_json_rows(content)
+    else:
+        rows = json.loads(content).get('rows', [])
     out = {}
-    for row in data.get('rows', []):
+    for row in rows:
         pos = row.get('id')
         ok = row.get('ok')
         zh = row.get('zh')
@@ -1702,6 +1792,7 @@ def llm_review_batch(
 def load_review_done(path: Path | None = None) -> set[tuple[str, str]]:
     """Return set of (sid, cur_zh_sha16) pairs already verified by AI pass-2 review."""
     p = path or AI_REVIEW_DONE_PATH
+    flush_jsonl_tm(p)
     done: set[tuple[str, str]] = set()
     if not p.is_file():
         return done
@@ -1885,8 +1976,9 @@ def run_ai_review(
     reviewed_total = 0
 
     if candidates:
-        prompt_terms = plan['prompt_terms']
+        match_terms = plan['match_terms']
 
+        @memoize_row_builder
         def _rev_row(sid, pos):
             rec = strings[sid]
             src_masked, src_saved = mask_protected(rec['s'])
@@ -1895,7 +1987,7 @@ def run_ai_review(
             row = {'id': pos, 'src': src_masked, 'cur': cur_masked}
             if rec.get('de'):
                 row['ref'] = rec['de']
-            terms = {term: zh for pat, term, zh in prompt_terms if pat.search(rec['s'])}
+            terms = match_terms(rec['s'])
             if terms:
                 row['terms'] = terms
             if sid in hints_by_sid:
@@ -1910,6 +2002,7 @@ def run_ai_review(
             fixed = unmask_protected(res['zh'], src_saved)
             if not fixed:
                 return None
+            fixed = normalize_zh_punctuation(src, fixed)
             if fixed.strip() == cur_raw.strip():
                 return {'ok': True, 'zh': cur_raw, 'note': ''}
             if not is_acceptable_translation(src, fixed, mode='general'):
@@ -1945,14 +2038,18 @@ def run_ai_review(
                 reviewed_total += len(ans)
                 changes.extend(local_changes)
 
-        run_parallel_batches(
-            make_batches(candidates, _rev_row, r_batch, max_chars=1400),
-            _rev_worker,
-            len(candidates),
-            active_slots,
-            'AI 二审校对',
-            tqdm_cls=tqdm_cls,
-        )
+        try:
+            run_parallel_batches(
+                make_batches(candidates, _rev_row, r_batch, max_chars=1400),
+                _rev_worker,
+                len(candidates),
+                active_slots,
+                'AI 二审校对',
+                tqdm_cls=tqdm_cls,
+            )
+        finally:
+            flush_jsonl_tm(AI_TM_PATH)
+            flush_jsonl_tm(AI_REVIEW_DONE_PATH)
 
     changes_csv = OUTPUT_DIR / 'ai_review_changes.csv'
     buf = io.StringIO(newline='')
@@ -2043,6 +2140,25 @@ env['LD_LIBRARY_PATH'] = ':'.join(filter(None, libdirs + [env.get('LD_LIBRARY_PA
 if MODEL not in ('qwen4', 'qwen4-l4'):
     raise ValueError(f'MODEL 请选择 qwen4 或 qwen4-l4，当前为 {MODEL!r}')
 
+def _detect_host_ram_mib() -> int:
+    try:
+        if hasattr(os, 'sysconf'):
+            pages = os.sysconf('SC_PHYS_PAGES')
+            page_size = os.sysconf('SC_PAGE_SIZE')
+            if pages > 0 and page_size > 0:
+                return (pages * page_size) // (1024 * 1024)
+    except (ValueError, OSError, AttributeError):
+        pass
+    meminfo = Path('/proc/meminfo')
+    if meminfo.is_file():
+        m = re.search(r'^MemTotal:\s+(\d+)\s+kB', meminfo.read_text(errors='ignore'), re.M)
+        if m:
+            return int(m.group(1)) // 1024
+    return 0
+
+
+host_ram_mib = _detect_host_ram_mib()
+cache_ram_mib = 4096 if host_ram_mib >= 20000 else (2048 if host_ram_mib >= 12000 else 0)
 req_slots = max(1, min(4, int(PARALLEL_SLOTS)))
 model_cache = LOCAL_CACHE / 'hf-gguf'
 
@@ -2055,7 +2171,7 @@ if MODEL == 'qwen4' and free_mib >= 36000:
         raise RuntimeError('Colab 虚拟机磁盘空间不足 (Q4_K_M 约需 38 GB 可用磁盘)。')
     profiles = [(
         f'HighVRAM-NP{slots_high}',
-        ['-hf', 'ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M', '--no-mmproj', '-np', str(slots_high), '-c', str(max(6144, 4096 * slots_high)), '-fa', 'on'],
+        ['-hf', 'ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M', '--no-mmproj', '-np', str(slots_high), '-c', str(max(6144, 4096 * slots_high)), '-fa', 'on', '--cache-ram', str(cache_ram_mib)],
         slots_high,
     )]
 else:
@@ -2068,7 +2184,7 @@ else:
         raise RuntimeError('Colab 虚拟机磁盘空间不足 (约需 34 GB 存放 Qwen4 权重)。')
     weights = [hf_hub_download(repo, name, revision=revision, cache_dir=model_cache, token=False) for name in filenames]
     chosen = f'{repo}:{quant}'
-    l4_base = ['-m', weights[0], '--load-mode', 'mmap', '--lazy-mode', 'on', '-ot', 'per_layer_token_embd=CPU', '--cache-ram', '0']
+    l4_base = ['-m', weights[0], '--load-mode', 'mmap', '--lazy-mode', 'on', '-ot', 'per_layer_token_embd=CPU', '--cache-ram', str(cache_ram_mib)]
     if free_mib >= 21500:
         slot_ladder = []
         for s in (req_slots, 3, 2, 1):
@@ -2077,7 +2193,7 @@ else:
         profiles = []
         for s in slot_ladder:
             if s >= 3:
-                ctx = max(6144, 3072 * s)
+                ctx = 4096 * s
                 profiles.append((
                     f'L4-NP{s}',
                     l4_base + ['-np', str(s), '-c', str(ctx), '-ctk', 'q8_0', '-ctv', 'q8_0', '-fa', 'on', '-b', '1024', '-ub', '512'],
@@ -2086,13 +2202,18 @@ else:
             elif s == 2:
                 profiles.append((
                     'L4-NP2',
+                    l4_base + ['-np', '2', '-c', '12288', '-ctk', 'q8_0', '-ctv', 'q8_0', '-fa', 'on', '-b', '1024', '-ub', '512'],
+                    2,
+                ))
+                profiles.append((
+                    'L4-NP2-8K',
                     l4_base + ['-np', '2', '-c', '8192', '-ctk', 'q8_0', '-ctv', 'q8_0', '-fa', 'on', '-b', '512', '-ub', '256'],
                     2,
                 ))
             else:
                 profiles.append((
                     'L4-NP1',
-                    l4_base + ['-np', '1', '-c', '6144', '-fa', 'on', '-b', '256', '-ub', '128'],
+                    l4_base + ['-np', '1', '-c', '6144', '-fa', 'on', '-b', '512', '-ub', '256'],
                     1,
                 ))
     else:
@@ -2166,13 +2287,16 @@ for sid in plan['individual_queue'][:PREVIEW_ROWS]:
 
 preview_rows_out = []
 if sample_ids:
+    _preview_match_terms = plan['match_terms']
+
+    @memoize_row_builder
     def _preview_row(sid, pos):
         rec = STRINGS[sid]
         masked, saved = mask_protected(rec['s'])
         row = {'id': pos, 'src': masked}
         if rec.get('de'):
             row['ref'] = rec['de']
-        terms = {term: zh for pat, term, zh in plan['prompt_terms'] if pat.search(rec['s'])}
+        terms = _preview_match_terms(rec['s'])
         if terms:
             row['terms'] = terms
         rej = plan['rejected_by_key'].get(('ai', sid))
@@ -2182,10 +2306,12 @@ if sample_ids:
         return row, saved
 
     def _preview_val(sid, zh, saved):
+        src = STRINGS[sid]['s']
         unmasked = unmask_protected(zh, saved)
         if not unmasked:
             return None
-        return unmasked if is_acceptable_translation(STRINGS[sid]['s'], unmasked, mode='general') else None
+        unmasked = normalize_zh_punctuation(src, unmasked)
+        return unmasked if is_acceptable_translation(src, unmasked, mode='general') else None
 
     ans = translate_with_bisect(sample_ids, _preview_row, _preview_val, SYSTEM_GENERAL, base_url, chosen, headers)
     now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
@@ -2193,6 +2319,7 @@ if sample_ids:
         AI_TM_PATH,
         [{'k': sid, 's': STRINGS[sid]['s'], 'zh': zh, 'run': RUN_TAG, 'sess': SESSION_ID, 'model': chosen, 'ts': now_iso}
          for sid, zh in ans.items()],
+        force_sync=True,
     )
     for sid in sample_ids:
         preview_rows_out.append({'原文': STRINGS[sid]['s'], '参考德文': STRINGS[sid].get('de', ''), '简体中文': ans.get(sid, '待重试')})
@@ -2209,6 +2336,7 @@ audit_repair_res = run_audit_and_repair(
     model_name=chosen,
     req_headers=headers,
     active_slots=active_slots,
+    bundle_mode=BUNDLE_MODE,
     prune_stale=bool(globals().get('PRUNE_LIBRARY_TO_CURRENT', False)),
     tqdm_cls=tqdm,
 )
@@ -2296,13 +2424,17 @@ def pack_outputs(
     dlc_binary_patches: dict[str, bytes] | None = None,
     repak_bin: Path | None = None,
 ):
+    flush_jsonl_tm()
     if repak_bin is None:
         repak_bin = ensure_repak()
     do_prune = globals().get('PRUNE_LIBRARY_TO_CURRENT', False) if prune_library is None else prune_library
     if do_prune:
-        purged = compact_and_purge_tm(strings, prune_stale=True)
-        if any(purged.values()):
-            print(f'已清理历史库坏条目与过期条目（原文件已备份为 .jsonl.bak）: {purged}')
+        if not can_prune_stale(bundle_mode, scope):
+            print(f'[安全拦截] 当前处于 mode={bundle_mode!r}, scope={scope!r}，已跳过历史库清理（仅在 full + all 模式下允许清理）')
+        else:
+            purged = compact_and_purge_tm(strings, prune_stale=True)
+            if any(purged.values()):
+                print(f'已清理历史库坏条目与过期条目（原文件已备份为 .jsonl.bak）: {purged}')
 
     cur_plan = compute_work_plan(
         strings, dlc_tables, mod_tables, official_mem, glossary,
@@ -2331,7 +2463,7 @@ def pack_outputs(
     active_sta = cur_plan['active_sta']
     hist_tpl = cur_plan['hist_tpl']
     active_tpl = cur_plan['active_tpl']
-    prompt_terms = cur_plan['prompt_terms']
+    match_terms = cur_plan['match_terms']
     forced_set = cur_plan['forced_set']
     force_all = cur_plan['force_all']
 
@@ -2367,15 +2499,15 @@ def pack_outputs(
         src = strings[sid]['s']
         layer = resolved_layers.get(sid, '')
         if layer in ('manual_override', 'curated_override', 'resume_current_run', 'drive_tm', 'service_assembled', 'template_expanded', 'imported_pak_mem'):
-            zh = resolved[sid]
+            zh = normalize_zh_punctuation(src, resolved[sid])
             record_qa(pak_name, slot, key, src, zh)
             return zh
         if use_imported_paks and not pak_is_forced(pak_name) and (slot, key) in imported_slot_key:
-            zh = imported_slot_key[(slot, key)]
+            zh = normalize_zh_punctuation(src, imported_slot_key[(slot, key)])
             record_qa(pak_name, slot, key, src, zh)
             return zh
         if sid in resolved:
-            zh = resolved[sid]
+            zh = normalize_zh_punctuation(src, resolved[sid])
             record_qa(pak_name, slot, key, src, zh)
             return zh
         missing_total += 1
@@ -2450,8 +2582,8 @@ def pack_outputs(
                 if o_zh and d_zh:
                     assembled = assemble_service(source, svc_parts, o_zh, d_zh)
                     if assembled:
-                        return [key, h, sid, source, assembled]
-            matched_terms = {term: zh for pat, term, zh in prompt_terms if pat.search(source)}
+                        return [key, h, sid, source, normalize_zh_punctuation(source, assembled)]
+            matched_terms = match_terms(source)
             tpl_plan = make_template(source, '', matched_terms)
             if tpl_plan is not None:
                 zh_pat = active_tpl.get(tpl_plan['key'])
@@ -2460,8 +2592,8 @@ def pack_outputs(
                 if zh_pat is not None:
                     restored = restore_template(source, tpl_plan['literals'], zh_pat)
                     if restored:
-                        return [key, h, sid, source, restored]
-        return [key, h, sid, source, new_zh]
+                        return [key, h, sid, source, normalize_zh_punctuation(source, restored)]
+        return [key, h, sid, source, normalize_zh_punctuation(source, new_zh) if source else new_zh]
 
     built = []
     # 1. DLC PAK

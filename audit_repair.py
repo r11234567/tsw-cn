@@ -295,6 +295,11 @@ def _load_colab_namespace(
         'audit_translation': text_ops.audit_translation,
         'check_sentence_drop': text_ops.check_sentence_drop,
         'find_station_consistency_issues': text_ops.find_station_consistency_issues,
+        'is_verbatim_exempt_vehicle_code': text_ops.is_verbatim_exempt_vehicle_code,
+        'normalize_zh_punctuation': text_ops.normalize_zh_punctuation,
+        'IN_COLAB': False,
+        'ZIP_CURATED_OVERRIDES': {},
+        'CURATED_OVERRIDES_PATH': work_root / 'library' / 'curated_overrides.json',
         'SCOPE': scope,
         'BUNDLE_MODE': 'full',
         'INPUT_ZIP': input_zip_name,
@@ -348,7 +353,7 @@ def audit_and_repair_workspace(
     *,
     endpoint_url: str | None = None,
     model_name: str = 'qwen4',
-    slots: int = 4,
+    slots: int = 2,
     run_tag: str = 'repair-auto',
     scope: str = 'all',
     prune_stale: bool = False,
@@ -364,12 +369,22 @@ def audit_and_repair_workspace(
         ai_review=ai_review, ai_review_scope=ai_review_scope, ai_review_min_chars=ai_review_min_chars,
     )
     with ZipFile(input_zip) as zf:
+        zip_names = set(zf.namelist())
         meta = json.loads(zf.read('meta.json'))
         glossary = json.loads(zf.read('glossary.json'))
+        if 'curated_overrides.json' in zip_names:
+            zip_curated = json.loads(zf.read('curated_overrides.json'))
+        elif (ROOT / 'curated_overrides.json').is_file():
+            zip_curated = json.loads((ROOT / 'curated_overrides.json').read_text(encoding='utf-8'))
+        else:
+            zip_curated = {}
         official_mem = json.loads(zf.read('official_memory.json'))
         strings = json.loads(zf.read('strings.json'))
         dlc_tables = json.loads(zf.read('dlc_tables.json'))
         mod_tables = json.loads(zf.read('mod_tables.json'))
+
+    ns['ZIP_CURATED_OVERRIDES'] = zip_curated
+    ns['BUILTIN_TERM_OVERRIDES'] = ns['load_curated_overrides']()
 
     bundle_mode = meta.get('bundle_mode', 'full')
     active_mods = meta.get('active_mod_paks')
@@ -381,6 +396,7 @@ def audit_and_repair_workspace(
             model_name=model_name,
             req_headers={},
             active_slots=slots,
+            bundle_mode=bundle_mode,
             scope=scope,
             prune_stale=prune_stale,
             repak_bin=repak_bin,
@@ -431,7 +447,7 @@ def main(argv=None):
     parser.add_argument('--work-root', type=Path, default=Path('.'), help='--repair 模式下的工作根目录（含 library/outputs）')
     parser.add_argument('--endpoint', default=None, help='已启动的 llama-server/OpenAI 兼容接口地址，如 http://127.0.0.1:8080')
     parser.add_argument('--model', default='qwen4', help='模型别名（默认 qwen4）')
-    parser.add_argument('--slots', type=int, default=4, help='并发请求槽位数（默认 4）')
+    parser.add_argument('--slots', type=int, default=2, help='并发请求槽位数（默认 2，L4 稳态最佳）')
     parser.add_argument('--run-tag', default='repair-20261213', help='本次返修记录的 RUN_TAG')
     parser.add_argument('--scope', default='all', choices=['all', 'dlc', 'mods'], help='核对/修补范围')
     parser.add_argument('--prune', action='store_true', help='修补后清理失效旧条目与坏缓存条目')

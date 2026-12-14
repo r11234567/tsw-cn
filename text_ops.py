@@ -251,6 +251,7 @@ def restore_template(source: str, literals: list[str], target_pattern: str):
     if len(found) != len(expected) or sorted(found) != expected:
         return None
     restored = MARKER.sub(lambda m: literals[int(m.group()[2:-1])], cleaned)
+    restored = normalize_zh_punctuation(source, restored)
     if sorted(NUMBER.findall(source)) != sorted(NUMBER.findall(restored)):
         return None
     if not is_acceptable_translation(source, restored):
@@ -273,6 +274,125 @@ _ABBREV_END_RE = re.compile(
 )
 _DECADE_OR_CURRENCY_RE = re.compile(r'\b(?:1[789]\d0s|20[012]0s)\b|[£$€]\s*\d+(?:\.\d+)?\s*[mMbBkK]\b')
 _MULTI_NUM_RE = re.compile(r'(?<![A-Za-z0-9])\d{2,}(?![A-Za-z0-9])')
+_THOUSANDS_RE = re.compile(r'\b\d{1,3}(?:,\d{3})+\b')
+_DECIMAL_TOKEN_RE = re.compile(r'(?<![A-Za-z0-9.])\d+\.\d+(?![A-Za-z0-9.])')
+_ZH_NUM_RUN_RE = re.compile(r'[零〇一二两三四五六七八九十百千万]+')
+_ZH_DIGITS = {'零': 0, '〇': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
+_ZH_UNITS = {'十': 10, '百': 100, '千': 1000}
+
+
+def _normalize_decimal(num_str: str) -> str:
+    if '.' not in num_str:
+        return str(int(num_str)) if num_str.isdigit() else num_str
+    int_part, frac_part = num_str.split('.', 1)
+    frac_clean = frac_part.rstrip('0')
+    int_clean = str(int(int_part)) if int_part.isdigit() else int_part
+    return f'{int_clean}.{frac_clean}' if frac_clean else int_clean
+
+
+def _normalize_number_text(text: str) -> str:
+    s = _THOUSANDS_RE.sub(lambda m: m.group(0).replace(',', ''), text)
+    return _DECIMAL_TOKEN_RE.sub(lambda m: _normalize_decimal(m.group(0)), s)
+
+
+def _parse_zh_int(s: str) -> int | None:
+    if not s or not any(ch in '十百千万' for ch in s):
+        return None
+    total = 0
+    section = 0
+    num = 0
+    for ch in s:
+        if ch in _ZH_DIGITS:
+            num = _ZH_DIGITS[ch]
+        elif ch in _ZH_UNITS:
+            unit = _ZH_UNITS[ch]
+            if num == 0 and unit == 10 and section == 0 and total == 0:
+                num = 1
+            elif num == 0:
+                return None
+            section += num * unit
+            num = 0
+        elif ch == '万':
+            section = (section + num) or 1
+            total += section * 10000
+            section = 0
+            num = 0
+        else:
+            return None
+    return total + section + num
+
+
+def _extract_significant_src_numbers(source: str) -> set[str]:
+    cleaned = _normalize_number_text(_DECADE_OR_CURRENCY_RE.sub('', TOKEN.sub('', source)))
+    nums: set[str] = set()
+    for m in _DECIMAL_TOKEN_RE.finditer(cleaned):
+        nums.add(_normalize_decimal(m.group(0)))
+    no_dec = _DECIMAL_TOKEN_RE.sub(' ', cleaned)
+    for n in _MULTI_NUM_RE.findall(no_dec):
+        nums.add(str(int(n)))
+    return nums
+
+
+def _extract_target_numbers(source: str, target: str) -> set[str]:
+    cleaned = _normalize_number_text(TOKEN.sub('', target))
+    nums: set[str] = set()
+    for m in _DECIMAL_TOKEN_RE.finditer(cleaned):
+        nums.add(_normalize_decimal(m.group(0)))
+    no_dec = _DECIMAL_TOKEN_RE.sub(' ', cleaned)
+    for n in re.findall(r'\d+', no_dec):
+        nums.add(str(int(n)))
+    for m in _ZH_NUM_RUN_RE.finditer(cleaned):
+        val = _parse_zh_int(m.group(0))
+        if val is not None and val >= 10:
+            nums.add(str(val))
+    if re.search(r'\b30\s*(?:min|mins|minute|minutes)\b', source, re.I) and re.search(r'半(?:个)?小时', target):
+        nums.add('30')
+    return nums
+
+
+def is_verbatim_exempt_vehicle_code(source: str) -> bool:
+    """Return True for short standalone vehicle/livery/formation codes allowed to stay verbatim in English."""
+    if not source or '\n' in source or '\r' in source:
+        return False
+    s = source.strip()
+    if not s or len(s) > 48 or s.endswith(('.', '!', '?')):
+        return False
+    if not _VEH_OR_FORM_RE.search(s):
+        return False
+    bare = TOKEN.sub('', s)
+    return len(_LOWER_EN_WORD_RE.findall(bare)) < 3
+
+
+_PUNCT_SPACE_BEFORE_RE = re.compile(r'(?<=[\u3400-\u9fffA-Za-z0-9）》」』】\.\?!])\s+([（），。：；！？、》”’])')
+_PUNCT_SPACE_AFTER_OPEN_RE = re.compile(r'([（《“‘，。：；！？、])[^\S\r\n]+(?=\S)')
+_PUNCT_SPACE_AFTER_CLOSE_RE = re.compile(r'([）》”’])[^\S\r\n]+(?=[\u3400-\u9fff，。：；！？、）》”’])')
+_HAN_COLON_RE = re.compile(r'(?<=[\u3400-\u9fff）》」』】]):[^\S\r\n]*')
+_HAN_HALF_PUNCT_RE = re.compile(r'(?<=[\u3400-\u9fff])([,;!\?])(?:[^\S\r\n]+|(?=[\u3400-\u9fff]|$))')
+_HALF_TO_FULL_PUNCT = {',': '，', ';': '；', '!': '！', '?': '？'}
+
+
+def normalize_zh_punctuation(source: str, target: str) -> str:
+    """Apply deterministic Chinese punctuation/spacing cleanup without altering protected tokens."""
+    if not isinstance(target, str) or not target or not HAN.search(target):
+        return target
+    lead_len = len(source) - len(source.lstrip()) if isinstance(source, str) else 0
+    trail_len = len(source) - len(source.rstrip()) if isinstance(source, str) else 0
+    lead_ws = source[:lead_len] if lead_len else ''
+    trail_ws = source[len(source) - trail_len:] if trail_len else ''
+
+    masked, saved = mask_protected(target)
+    s = _HAN_COLON_RE.sub('：', masked)
+    s = _HAN_HALF_PUNCT_RE.sub(lambda m: _HALF_TO_FULL_PUNCT[m.group(1)], s)
+    s = _PUNCT_SPACE_BEFORE_RE.sub(r'\1', s)
+    s = _PUNCT_SPACE_AFTER_OPEN_RE.sub(r'\1', s)
+    s = _PUNCT_SPACE_AFTER_CLOSE_RE.sub(r'\1', s)
+    restored = unmask_protected(s, saved)
+    if not restored:
+        return target
+    result = f'{lead_ws}{restored}{trail_ws}'
+    if isinstance(source, str) and source and not is_valid_translation(source, result):
+        return target
+    return result
 _REAL_EN_WORD_RE = re.compile(r'\b[A-Za-z][a-z]{3,}\b')
 _LOWER_EN_WORD_RE = re.compile(r'\b[a-z]{3,}\b')
 _INLINE_LOWER_EN_RE = re.compile(r'[\u4e00-\u9fff]\s*([a-z]{5,})(?=(?:\s*[\u4e00-\u9fff，。、；：！？（）])|$)')
@@ -501,10 +621,9 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
     if (' + ' in ss and len(ss) >= 25 and ratio < 0.25) or (zs.startswith('+') and not ss.startswith('+')):
         reasons.append('truncated_formation')
 
-    src_cleaned = _DECADE_OR_CURRENCY_RE.sub('', TOKEN.sub('', ss))
-    src_nums = {int(n) for n in _MULTI_NUM_RE.findall(src_cleaned)}
+    src_nums = _extract_significant_src_numbers(ss)
     if src_nums:
-        tgt_nums = {int(n) for n in re.findall(r'\d+', TOKEN.sub('', zs))}
+        tgt_nums = _extract_target_numbers(ss, zs)
         if not src_nums.issubset(tgt_nums):
             reasons.append('number_dropped')
 
@@ -573,19 +692,25 @@ def audit_translation(source: str, target: str) -> list[str]:
     if not isinstance(target, str) or not target.strip() or target.strip() == 'TBT':
         return ['untranslated']
     t_stripped = target.strip()
-    if t_stripped == source.strip() and is_translatable(source):
+    verbatim_exempt = t_stripped == source.strip() and is_verbatim_exempt_vehicle_code(source)
+    if t_stripped == source.strip() and is_translatable(source) and not verbatim_exempt:
         issues.append('untranslated')
     if TOKEN.findall(source) != TOKEN.findall(target):
         issues.append('token_mismatch')
-    if NUMBER.search(source) and sorted(NUMBER.findall(source)) != sorted(NUMBER.findall(target)):
-        issues.append('number_mismatch')
-    if not HAN.search(target):
+    src_norm = _normalize_number_text(source)
+    tgt_norm = _normalize_number_text(target)
+    if NUMBER.search(src_norm) and sorted(NUMBER.findall(src_norm)) != sorted(NUMBER.findall(tgt_norm)):
+        sig_src = _extract_significant_src_numbers(source)
+        tgt_nums = _extract_target_numbers(source, target)
+        if not (sig_src and sig_src.issubset(tgt_nums)):
+            issues.append('number_mismatch')
+    if not HAN.search(target) and not verbatim_exempt:
         issues.append('no_han')
     if has_model_artifact(target):
         issues.append('model_artifact')
     if (len(source) >= 40 and len(t_stripped) < 4) or (len(t_stripped) > max(80, len(source) * 3)) or _REPEAT_CHAR_RE.search(t_stripped):
         issues.append('length_anomaly')
-    if len(source) >= 25:
+    if len(source) >= 25 and not verbatim_exempt:
         bare_t = TOKEN.sub('', target)
         non_space = [c for c in bare_t if not c.isspace()]
         if non_space and sum(c.isascii() and c.isalpha() for c in non_space) / len(non_space) > 0.65:

@@ -71,6 +71,11 @@ def load_colab_engine(work_root: Path):
         'audit_translation': text_ops.audit_translation,
         'check_sentence_drop': text_ops.check_sentence_drop,
         'find_station_consistency_issues': text_ops.find_station_consistency_issues,
+        'is_verbatim_exempt_vehicle_code': text_ops.is_verbatim_exempt_vehicle_code,
+        'normalize_zh_punctuation': text_ops.normalize_zh_punctuation,
+        'IN_COLAB': False,
+        'ZIP_CURATED_OVERRIDES': json.loads((ROOT / 'curated_overrides.json').read_text(encoding='utf-8')),
+        'CURATED_OVERRIDES_PATH': work_root / 'library' / 'curated_overrides.json',
         # Config defaults
         'SCOPE': 'all',
         'BUNDLE_MODE': 'full',
@@ -700,10 +705,10 @@ class StudioTests(unittest.TestCase):
                 off_mem, glossary, bundle_mode='dlc', scope='dlc', reuse_drive_tm=True,
                 allow_partial=False, repak_bin=REPAK,
             )
-            # Now exclude Healthy & prune library -> old PAK had 2 tables, new has 1 table (1 removed!)
+            # Now exclude Healthy & prune library under full+all -> old PAK had 2 tables, new has 1 table (1 removed!)
             built = ns['pack_outputs'](
                 strings, dlc_tables, {'core_path': core_path, 'stock_core': [], 'mods': {}},
-                off_mem, glossary, bundle_mode='dlc', scope='dlc', reuse_drive_tm=True,
+                off_mem, glossary, bundle_mode='full', scope='all', reuse_drive_tm=True,
                 exclude_dlc_paks=['Healthy'], prune_library=True,
                 allow_partial=False, repak_bin=REPAK,
             )
@@ -1003,7 +1008,7 @@ class StudioTests(unittest.TestCase):
 
                 in_zip = root / 'inputs' / 'test_input.zip'
                 with ZipFile(in_zip, 'w') as zf:
-                    zf.writestr('meta.json', json.dumps({'schema': 2, 'bundle_mode': 'dlc'}))
+                    zf.writestr('meta.json', json.dumps({'schema': 2, 'bundle_mode': 'full'}))
                     zf.writestr('glossary.json', json.dumps({'Class': '级'}))
                     zf.writestr('official_memory.json', json.dumps({}))
                     zf.writestr('strings.json', json.dumps(strings))
@@ -1016,7 +1021,7 @@ class StudioTests(unittest.TestCase):
                     endpoint_url=f'http://127.0.0.1:{srv.server_port}',
                     slots=1,
                     run_tag='repair-test',
-                    scope='dlc',
+                    scope='all',
                     prune_stale=True,
                     pack=True,
                     repak_bin=REPAK,
@@ -1053,7 +1058,7 @@ class StudioTests(unittest.TestCase):
             self.assertEqual(cfg_ns['BATCH_ROWS'], 10)
             self.assertEqual(cfg_ns['STATION_BATCH_ROWS'], 20)
             self.assertEqual(cfg_ns['MAX_BATCH_CHARS'], 1200)
-            self.assertEqual(cfg_ns['PARALLEL_SLOTS'], 4)
+            self.assertEqual(cfg_ns['PARALLEL_SLOTS'], 2)
 
             s_num1 = 'Platform 1 ready'
             s_num2 = 'Platform 2 ready'
@@ -1464,6 +1469,142 @@ class StudioTests(unittest.TestCase):
             )
             listed_excl = set(subprocess.check_output([str(REPAK), 'list', str(built_excl2[0])], text=True).splitlines())
             self.assertEqual(listed_excl, {slot2})
+
+    def test_prune_guard_and_backup_rotation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ns = load_colab_engine(root)
+            s_mod = 'Leeds Express'
+            s_dlc = 'London Euston Route Intro'
+            sid_mod = text_ops.text_sha16(s_mod)
+            sid_dlc = text_ops.text_sha16(s_dlc)
+
+            ns['append_jsonl_tm'](ns['AI_TM_PATH'], [
+                {'k': sid_dlc, 's': s_dlc, 'zh': '伦敦尤斯顿线路简介', 'run': 'r1', 'sess': 's1'},
+                {'k': sid_mod, 's': s_mod, 'zh': '利兹特快', 'run': 'r1', 'sess': 's1'},
+            ])
+            strings_mods = {sid_mod: {'s': s_mod, 'de': '', 'scopes': ['mod'], 'paks': ['ModA']}}
+            mod_tables = {
+                'core_path': 'TS2Prototype/Content/Localization/CSXHeavyHaul/zh/CSXHeavyHaul.locres',
+                'stock_core': [],
+                'mods': {'ModA': {'native_tables': {}, 'core_additions': [['MOD/1', locres.native_hash(s_mod), sid_mod]]}},
+            }
+
+            # 1) Prune MUST be blocked under bundle_mode='mods_delta' or scope='mods'
+            ns['pack_outputs'](
+                strings_mods, {}, mod_tables, {}, {},
+                bundle_mode='mods_delta', scope='all', prune_library=True,
+                reuse_drive_tm=True, allow_partial=False, repak_bin=REPAK,
+            )
+            self.assertIn(sid_dlc, ns['AI_TM_PATH'].read_text(encoding='utf-8'))
+
+            ns['pack_outputs'](
+                strings_mods, {}, mod_tables, {}, {},
+                bundle_mode='full', scope='mods', prune_library=True,
+                reuse_drive_tm=True, allow_partial=False, repak_bin=REPAK,
+            )
+            self.assertIn(sid_dlc, ns['AI_TM_PATH'].read_text(encoding='utf-8'))
+
+            # 2) Backup rotation preserves multiple historical .bak generations
+            for extra in ('OldA', 'OldB', 'OldC'):
+                ns['append_jsonl_tm'](ns['AI_TM_PATH'], [{'k': text_ops.text_sha16(extra), 's': extra, 'zh': f'旧{extra}', 'run': 'r1'}])
+                ns['prune_library_to_current']({sid_dlc: {'s': s_dlc}, sid_mod: {'s': s_mod}})
+            self.assertTrue((ns['LIB_DIR'] / 'ai_tm.jsonl.bak').is_file())
+            self.assertTrue((ns['LIB_DIR'] / 'ai_tm.jsonl.bak.1').is_file())
+            self.assertTrue((ns['LIB_DIR'] / 'ai_tm.jsonl.bak.2').is_file())
+
+    def test_number_tolerance_verbatim_exempt_and_punctuation(self):
+        # 1. Thousands separators, decimal trailing zeros, and Chinese numerals
+        for src, tgt in (
+            ('Haul 1,200 tonnes of coal.', '牵引 1200 吨煤炭。'),
+            ('Wait 1.50 minutes before departure.', '发车前等待 1.5 分钟。'),
+            ('Complete within 30 minutes.', '请在半小时内完成。'),
+            ('Reach 100 km/h on the mainline.', '在干线上加速至一百公里/小时。'),
+        ):
+            self.assertEqual(text_ops.hard_rejection_reasons(src, tgt), [], f'{src!r} -> {tgt!r}')
+            self.assertEqual(text_ops.audit_translation(src, tgt), [], f'audit {src!r} -> {tgt!r}')
+        self.assertIn('number_dropped', text_ops.hard_rejection_reasons('Haul 1,200 tonnes of coal.', '牵引煤炭。'))
+        self.assertIn('number_dropped', text_ops.hard_rejection_reasons('Wait 1.50 minutes.', '等待 2.5 分钟。'))
+
+        # 2. Verbatim exempt vehicle codes pass audit & are skipped by AI review flagged scope
+        self.assertEqual(text_ops.audit_translation('Class 375/3 SEB', 'Class 375/3 SEB'), [])
+        self.assertEqual(text_ops.audit_translation('Class 166 GWG', 'Class 166 GWG'), [])
+        self.assertIn('untranslated', text_ops.audit_translation('Cab Light', 'Cab Light'))
+        self.assertIn('no_han', text_ops.audit_translation('Cab Light', 'Cab Light'))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = load_colab_engine(Path(tmp))
+            s_veh = 'Class 375/3 SEB'
+            sid_v = text_ops.text_sha16(s_veh)
+            s_prose = 'Open the left door and engage power.'
+            sid_p = text_ops.text_sha16(s_prose)
+            strings = {
+                sid_v: {'s': s_veh, 'de': '', 'scopes': ['dlc'], 'paks': ['DLC1']},
+                sid_p: {'s': s_prose, 'de': '', 'scopes': ['dlc'], 'paks': ['DLC1']},
+            }
+            dlc_tables = {'DLC1.locres': {'pak': 'DLC1', 'entries': []}}
+            mod_tables = {'core_path': 'CSXHeavyHaul.locres', 'stock_core': [], 'mods': {}}
+            ns['append_jsonl_tm'](ns['AI_TM_PATH'], [
+                {'k': sid_v, 's': s_veh, 'zh': s_veh, 'run': 'run-1', 'sess': 'sess-1'},
+                {'k': sid_p, 's': s_prose, 'zh': '打开左侧车门并施加牵引力。', 'run': 'run-1', 'sess': 'sess-1'},
+            ])
+            plan = ns['compute_work_plan'](strings, dlc_tables, mod_tables, {}, {}, reuse_drive_tm=True)
+            cands, _, _ = ns['select_ai_review_candidates'](plan, strings, scope='flagged')
+            self.assertNotIn(sid_v, cands)
+
+        # 3. Deterministic punctuation & spacing normalization
+        self.assertEqual(text_ops.normalize_zh_punctuation('170/5 Class WMT', '170/5 型 （WMT）'), '170/5 型（WMT）')
+        self.assertEqual(text_ops.normalize_zh_punctuation('WCML: Crewe', '西海岸干线:  克鲁'), '西海岸干线：克鲁')
+        self.assertEqual(
+            text_ops.normalize_zh_punctuation('Drive Southeastern service', '驾驶 东南铁路 （Southeastern） 客运列车'),
+            '驾驶 东南铁路（Southeastern）客运列车',
+        )
+        # Preserve ASCII headcode colon, time colon, tokens, and trailing spaces
+        self.assertEqual(text_ops.normalize_zh_punctuation('1H15: London to Crewe ', '1H15: 伦敦 — 克鲁 '), '1H15: 伦敦 — 克鲁 ')
+        self.assertEqual(text_ops.normalize_zh_punctuation('Open {0} doors at 08:30.', '08:30 打开 {0} 扇门。'), '08:30 打开 {0} 扇门。')
+
+    def test_partial_json_salvage_memoize_terms_and_curated_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ns = load_colab_engine(root)
+
+            # 1. Partial JSON salvage when response is truncated with finish_reason='length'
+            truncated = '{"rows":[{"id":0,"zh":"打开车门"},{"id":1,"zh":"关闭车门"},{"id":2,"zh":"未完'
+            salvaged = ns['_extract_partial_json_rows'](truncated)
+            self.assertEqual(salvaged, [{'id': 0, 'zh': '打开车门'}, {'id': 1, 'zh': '关闭车门'}])
+
+            # 2. Single-pass term matcher & memoize_row_builder
+            _, compiled = ns['resolve_glossary_and_terms']({'Main Line': '干线', 'West Coast Main Line': '西海岸干线', 'Door': '车门'}, {})
+            matcher = ns['build_term_matcher'](compiled)
+            matched = matcher('Open the Door on the West Coast Main Line.')
+            self.assertEqual(matched, {'Door': '车门', 'West Coast Main Line': '西海岸干线'})
+
+            build_calls = {'n': 0}
+
+            @ns['memoize_row_builder']
+            def _row_fn(item_id, pos):
+                build_calls['n'] += 1
+                return {'id': pos, 'src': item_id}, None
+
+            batches = list(ns['make_batches'](['a', 'b'], _row_fn, 10))
+            self.assertEqual(len(batches), 1)
+            r_a0, _ = _row_fn('a', 0)
+            r_a3, _ = _row_fn('a', 3)
+            self.assertEqual(r_a0['id'], 0)
+            self.assertEqual(r_a3['id'], 3)
+            self.assertEqual(build_calls['n'], 2)  # called once per unique key across make_batches + lookups!
+
+            # 3. Curated overrides seeded to library/curated_overrides.json & user-editable + ref precedence in prompt
+            self.assertTrue(ns['CURATED_OVERRIDES_PATH'].is_file())
+            self.assertIn('ref', ns['SYSTEM_GENERAL'])
+            self.assertIn('以英文 src 为准', ns['SYSTEM_GENERAL'])
+            saved_curated = json.loads(ns['CURATED_OVERRIDES_PATH'].read_text(encoding='utf-8'))
+            saved_curated['Class 70 FL'] = '用户自定义货运 70 型'
+            saved_curated['Class 70'] = ''  # empty string disables seed override
+            ns['CURATED_OVERRIDES_PATH'].write_text(json.dumps(saved_curated, ensure_ascii=False), encoding='utf-8')
+            reloaded = ns['load_curated_overrides']()
+            self.assertEqual(reloaded['Class 70 FL'], '用户自定义货运 70 型')
+            self.assertNotIn('Class 70', reloaded)
 
 
 if __name__ == '__main__':
