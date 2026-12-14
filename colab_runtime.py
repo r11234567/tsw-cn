@@ -726,6 +726,19 @@ def load_imported_paks(import_dir: Path, repak_bin: Path, dlc_tables: dict, mod_
     return imported_slot_key, imported_text_mem, fully_covered_sids, by_slot_key
 
 
+_PROMPT_TERM_STOPWORDS = {
+    'on', 'off', 'set', 'high', 'low', 'fast', 'slow', 'hold', 'both', 'normal',
+    'car', 'coach', 'sand', 'blind', 'active', 'volume', 'forward', 'reverse',
+    'cabin', 'isolated', 'released', 'intermittent', 'energised', 'open', 'close',
+}
+
+
+def _official_is_station_suffixed(src_text: str, off_zh: str, glossary_exact: dict[str, str]) -> bool:
+    """Return True when official_mem adds '站' to a clean city name already in glossary_exact."""
+    g_zh = glossary_exact.get(src_text)
+    return bool(g_zh and off_zh == g_zh + '站')
+
+
 def resolve_glossary_and_terms(
     glossary: dict,
     term_overrides: dict,
@@ -736,7 +749,8 @@ def resolve_glossary_and_terms(
     Reconcile glossary against official_mem (when reuse_official_tm=True), BUILTIN_TERM_OVERRIDES,
     and user TERM_OVERRIDES. Returns (exact_glossary_map, compiled_prompt_terms).
     """
-    override_keys = {k.strip() for k in term_overrides if k.strip()} | set(BUILTIN_TERM_OVERRIDES)
+    user_override_keys = {k.strip() for k in term_overrides if k.strip()}
+    override_keys = user_override_keys | set(BUILTIN_TERM_OVERRIDES)
     merged = {}
     exact_map = {}
 
@@ -763,6 +777,7 @@ def resolve_glossary_and_terms(
     compiled = [
         (re.compile(r'(?<!\w)' + re.escape(en_s) + r'(?!\w)', re.I), en_s, zh_s)
         for en_s, zh_s in merged.items()
+        if en_s.lower() not in _PROMPT_TERM_STOPWORDS or en_s in user_override_keys
     ]
     return exact_map, compiled
 
@@ -960,7 +975,7 @@ def compute_work_plan(
             resolved_strings[sid] = glossary_exact_map[src]
             resolved_layers[sid] = 'glossary_exact'
             layer_counts['glossary_exact'] += 1
-        elif reuse_official_tm and not forced and sid in official_mem and _tm_accepts(src, official_mem[sid], 'general'):
+        elif reuse_official_tm and not forced and sid in official_mem and _tm_accepts(src, official_mem[sid], 'general') and not _official_is_station_suffixed(src, official_mem[sid], glossary_exact_map):
             resolved_strings[sid] = official_mem[sid]
             resolved_layers[sid] = 'official_mem'
             layer_counts['official_mem'] += 1
@@ -1015,7 +1030,7 @@ def compute_work_plan(
             station_resolved[ep_id] = imported_text_mem[ep_id]
         elif use_glossary_exact and not forced and ep in curated_exact_keys and ep in glossary_exact_map and is_valid_translation(ep, glossary_exact_map[ep]):
             station_resolved[ep_id] = glossary_exact_map[ep]
-        elif reuse_official_tm and not forced and ep_id in official_mem and _tm_accepts(ep, official_mem[ep_id], 'station'):
+        elif reuse_official_tm and not forced and ep_id in official_mem and _tm_accepts(ep, official_mem[ep_id], 'station') and not _official_is_station_suffixed(ep, official_mem[ep_id], glossary_exact_map):
             station_resolved[ep_id] = official_mem[ep_id]
         elif use_glossary_exact and not forced and ep in glossary_exact_map and is_valid_translation(ep, glossary_exact_map[ep]):
             station_resolved[ep_id] = glossary_exact_map[ep]
@@ -1261,16 +1276,26 @@ def translate_with_bisect(
     retry: bool = True,
     temperature: float = 0.2,
     prompt_extra: str = '',
+    feedback_fn=None,
+    retry_feedback: dict[str, tuple[str, str]] | None = None,
 ) -> dict[str, str]:
     payloads = []
     tokens_list = []
     for pos, item_id in enumerate(ids):
         row, tok = build_row_fn(item_id, pos)
+        if retry_feedback and item_id in retry_feedback:
+            bad_zh, defect = retry_feedback[item_id]
+            row = dict(row)
+            if bad_zh and 'prev_bad' not in row:
+                row['prev_bad'] = bad_zh
+            if defect and 'defect' not in row:
+                row['defect'] = defect
         payloads.append(row)
         tokens_list.append(tok)
 
     effective_prompt = system_prompt + prompt_extra if prompt_extra else system_prompt
     answers = {}
+    last_bad: dict[str, str] = {}
     try:
         raw = llm_translate_batch(payloads, effective_prompt, endpoint_url, model_name, req_headers, temperature=temperature)
         for pos, zh in raw.items():
@@ -1278,6 +1303,8 @@ def translate_with_bisect(
             restored = validate_fn(item_id, zh, tokens_list[pos])
             if restored is not None:
                 answers[item_id] = restored
+            elif zh:
+                last_bad[item_id] = zh
     except requests.HTTPError as err:
         if err.response is not None and err.response.status_code not in (400, 413, 422):
             raise
@@ -1289,17 +1316,20 @@ def translate_with_bisect(
         mid = len(missing) // 2
         answers.update(translate_with_bisect(
             missing[:mid], build_row_fn, validate_fn, system_prompt, endpoint_url, model_name, req_headers,
-            temperature=temperature, prompt_extra=prompt_extra,
+            temperature=temperature, prompt_extra=prompt_extra, feedback_fn=feedback_fn, retry_feedback=retry_feedback,
         ))
         answers.update(translate_with_bisect(
             missing[mid:], build_row_fn, validate_fn, system_prompt, endpoint_url, model_name, req_headers,
-            temperature=temperature, prompt_extra=prompt_extra,
+            temperature=temperature, prompt_extra=prompt_extra, feedback_fn=feedback_fn, retry_feedback=retry_feedback,
         ))
     elif missing and (len(ids) > 1 or retry):
-        extra = '\n【纠错提醒】上次返回未通过完整度、数字或专名校验。请从头到尾完整翻译并保留全部数字，严禁使用英文半角双引号 "。'
+        item_id = missing[0]
+        bad_zh = last_bad.get(item_id, '')
+        defect = (feedback_fn(item_id, bad_zh) if feedback_fn else '') or '上次译文未通过完整度、数字或专名校验，请从头到尾完整翻译并保留全部数字，严禁使用英文半角双引号 "'
         answers.update(translate_with_bisect(
             missing, build_row_fn, validate_fn, system_prompt, endpoint_url, model_name, req_headers,
-            retry=False, temperature=0.35, prompt_extra=extra,
+            retry=False, temperature=0.35, prompt_extra=prompt_extra, feedback_fn=feedback_fn,
+            retry_feedback={item_id: (bad_zh, defect)},
         ))
     return answers
 
@@ -1494,8 +1524,11 @@ def execute_translation_plan(
             unmasked = normalize_zh_punctuation(ep, unmasked)
             return unmasked if _gate(ep, unmasked, 'station') else None
 
+        def _sta_fb(ep_id, bad_zh):
+            return describe_defects(plan['station_texts'][ep_id], bad_zh) or '上次站名未通过规范校验，请输出纯中文规范站名'
+
         def _sta_worker(batch, sys_prompt):
-            ans = translate_with_bisect(batch, _sta_row, _sta_val, sys_prompt, endpoint_url, model_name, req_headers)
+            ans = translate_with_bisect(batch, _sta_row, _sta_val, sys_prompt, endpoint_url, model_name, req_headers, feedback_fn=_sta_fb)
             now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
             append_jsonl_tm(
                 STATION_TM_PATH,
@@ -1617,8 +1650,11 @@ def execute_translation_plan(
             unmasked = normalize_zh_punctuation(src, unmasked)
             return unmasked if _gate(src, unmasked, 'general') else None
 
+        def _ind_fb(sid, bad_zh):
+            return describe_defects(strings[sid]['s'], bad_zh) or '上次译文未通过占位符、数字或完整度校验，请完整准确重译'
+
         def _ind_worker(batch, sys_prompt):
-            ans = translate_with_bisect(batch, _ind_row, _ind_val, sys_prompt, endpoint_url, model_name, req_headers)
+            ans = translate_with_bisect(batch, _ind_row, _ind_val, sys_prompt, endpoint_url, model_name, req_headers, feedback_fn=_ind_fb)
             now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
             append_jsonl_tm(
                 AI_TM_PATH,
@@ -2370,11 +2406,14 @@ if sample_ids:
 
     preview_repair = [sid for sid in sample_ids if ('ai', sid) in plan['rejected_by_key']]
     preview_fresh = [sid for sid in sample_ids if ('ai', sid) not in plan['rejected_by_key']]
+    def _preview_fb(sid, bad_zh):
+        return describe_defects(STRINGS[sid]['s'], bad_zh) or '上次试译未通过质检，请针对 defect 完整重译'
+
     ans = {}
     if preview_repair:
-        ans.update(translate_with_bisect(preview_repair, _preview_row, _preview_val, SYSTEM_REPAIR, base_url, chosen, headers))
+        ans.update(translate_with_bisect(preview_repair, _preview_row, _preview_val, SYSTEM_REPAIR, base_url, chosen, headers, feedback_fn=_preview_fb))
     if preview_fresh:
-        ans.update(translate_with_bisect(preview_fresh, _preview_row, _preview_val, SYSTEM_GENERAL, base_url, chosen, headers))
+        ans.update(translate_with_bisect(preview_fresh, _preview_row, _preview_val, SYSTEM_GENERAL, base_url, chosen, headers, feedback_fn=_preview_fb))
     now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
     append_jsonl_tm(
         AI_TM_PATH,
@@ -2596,7 +2635,7 @@ def pack_outputs(
             return imported_text_mem[ep_id]
         if use_glossary_exact and not forced and ep in curated_keys and ep in glossary_exact_map and is_valid_translation(ep, glossary_exact_map[ep]):
             return glossary_exact_map[ep]
-        if reuse_official_tm and not forced and ep_id in official_mem and ok_sta(ep, official_mem[ep_id]):
+        if reuse_official_tm and not forced and ep_id in official_mem and ok_sta(ep, official_mem[ep_id]) and not _official_is_station_suffixed(ep, official_mem[ep_id], glossary_exact_map):
             return official_mem[ep_id]
         if use_glossary_exact and not forced and ep in glossary_exact_map and is_valid_translation(ep, glossary_exact_map[ep]):
             return glossary_exact_map[ep]

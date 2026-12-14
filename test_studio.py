@@ -1932,6 +1932,199 @@ class StudioTests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_audit_repo_deep_fixes(self):
+        import audit_repair
+        import extract_pack
+        from zipfile import ZipFile
+
+        # 1. Stopword filtering: exact_map keeps single-word UI buttons, build_term_matcher skips them in prose
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ns = load_colab_engine(root)
+            exact_map, compiled = ns['resolve_glossary_and_terms'](
+                {'On': '打开', 'Off': '关闭', 'Set': '设置', 'High': '高', 'Doncaster': '唐卡斯特', 'Door': '车门'},
+                {},
+                official_mem={text_ops.text_sha16('Doncaster'): '唐卡斯特站'},
+                reuse_official_tm=True,
+            )
+            self.assertEqual(exact_map['On'], '打开')
+            self.assertEqual(exact_map['Set'], '设置')
+            matcher = ns['build_term_matcher'](compiled)
+            self.assertEqual(
+                matcher('Before we can move anywhere, the cab needs to be set up on Kilburn High Road near the Door.'),
+                {'Cab': '司机室', 'Door': '车门'},
+            )
+
+            # 1b. Standalone Doncaster exact-match resolves to '唐卡斯特' even when official_mem has '唐卡斯特站'
+            sid_don = text_ops.text_sha16('Doncaster')
+            sid_svc = text_ops.text_sha16('1A00: Doncaster to Crewe')
+            plan_don = ns['compute_work_plan'](
+                {
+                    sid_don: {'s': 'Doncaster', 'de': '', 'scopes': ['dlc'], 'paks': ['DLC1']},
+                    sid_svc: {'s': '1A00: Doncaster to Crewe', 'de': '', 'scopes': ['dlc'], 'paks': ['DLC1']},
+                },
+                {'DLC1.locres': {'pak': 'DLC1', 'entries': []}},
+                {'core_path': 'CSXHeavyHaul.locres', 'stock_core': [], 'mods': {}},
+                {sid_don: '唐卡斯特站', text_ops.text_sha16('Crewe'): '克鲁'},
+                {'Doncaster': '唐卡斯特'},
+                reuse_drive_tm=False, reuse_official_tm=True, use_glossary_exact=True,
+            )
+            self.assertEqual(plan_don['resolved'][sid_don], '唐卡斯特')
+            self.assertEqual(plan_don['resolved'][sid_svc], '1A00: 唐卡斯特 — 克鲁')
+
+        # 2. audit_translation: decades/currency/single Chinese numerals must NOT false-trigger number_mismatch
+        self.assertEqual(text_ops.audit_translation('Introduced in the 1950s.', '20 世纪 50 年代引入。'), [])
+        self.assertEqual(text_ops.audit_translation('Wait 2 minutes.', '等待两分钟。'), [])
+        self.assertIn('number_mismatch', text_ops.audit_translation('Track 3', '1 道'))
+        self.assertIn('number_mismatch', text_ops.audit_translation('Speed 80 km/h', '限速 120 公里/小时'))
+
+        # 3. extract_pack: renamed patch PAK with /zh/*.locres + .uexp is skipped; zero-gap host_dlc skips gapped DLC; broken patch skips gracefully
+        self.assertTrue(
+            extract_pack.is_loc_patch_pak(
+                Path('MyCustomPatch.pak'),
+                [
+                    'TS2Prototype/Plugins/DLC/MedwayValley/Content/RouteDefinition/MedwayValleyRouteDefinition.uexp',
+                    'TS2Prototype/Plugins/DLC/Foo/Content/Localization/Foo/zh/Foo.locres',
+                ],
+            )
+        )
+        self.assertFalse(
+            extract_pack.is_loc_patch_pak(
+                Path('RealGameplayMod.pak'),
+                [
+                    'TS2Prototype/Plugins/DLC/Bar/Content/Scenarios/S1.uexp',
+                    'TS2Prototype/Plugins/DLC/Bar/Content/Localization/Bar/en/Bar.locres',
+                    'TS2Prototype/Plugins/DLC/Bar/Content/Localization/Bar/zh/Bar.locres',
+                ],
+            )
+        )
+
+        # 4. audit_repair preserves binary_patches/* & skips gap DLC as host_dlc
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dlc_dir, core_dir, mod_dir = root / 'dlc', root / 'core', root / 'mods'
+            for d in (dlc_dir, core_dir, mod_dir):
+                d.mkdir()
+            core_stage = root / 'core_stage'
+            core_path = 'TS2Prototype/Content/Localization/CSXHeavyHaul/zh/CSXHeavyHaul.locres'
+            locres.save(core_stage / core_path, {'CORE/K0': (locres.native_hash('Core'), '核心')})
+            subprocess.run([str(REPAK), 'pack', str(core_stage), str(core_dir / 'Core.pak'), '--version', 'V11', '-q'], check=True)
+
+            # GappedOK has 9/10 translated (90% >= 70% so not unlocalized, yet has 1 gap 'Gap Key') -> MUST NOT be picked as host_dlc!
+            gapped_stage = root / 'gapped'
+            gap_en = {f'GP/K{i}': (locres.native_hash(f'Text {i}'), f'Text {i}') for i in range(9)}
+            gap_zh = {f'GP/K{i}': (locres.native_hash(f'Text {i}'), f'文本 {i}') for i in range(9)}
+            gap_en['GP/GAP'] = (locres.native_hash('English Gap'), 'English Gap')
+            locres.save(gapped_stage / 'TS2Prototype/Plugins/DLC/GappedOK/Content/Localization/GappedOK/en/GappedOK.locres', gap_en)
+            locres.save(gapped_stage / 'TS2Prototype/Plugins/DLC/GappedOK/Content/Localization/GappedOK/zh/GappedOK.locres', gap_zh)
+            subprocess.run([str(REPAK), 'pack', str(gapped_stage), str(dlc_dir / 'TS2Prototype-WindowsNoEditor-GappedOK.pak'), '--version', 'V11', '-q'], check=True)
+
+            zero_gap_stage = root / 'zerogap'
+            zg_en = {f'ZG/K{i}': (locres.native_hash(f'Zero {i}'), f'Zero {i}') for i in range(12)}
+            zg_zh = {f'ZG/K{i}': (locres.native_hash(f'Zero {i}'), f'零缺口 {i}') for i in range(12)}
+            locres.save(zero_gap_stage / 'TS2Prototype/Plugins/DLC/ZeroGapOK/Content/Localization/ZeroGapOK/en/ZeroGapOK.locres', zg_en)
+            locres.save(zero_gap_stage / 'TS2Prototype/Plugins/DLC/ZeroGapOK/Content/Localization/ZeroGapOK/zh/ZeroGapOK.locres', zg_zh)
+            subprocess.run([str(REPAK), 'pack', str(zero_gap_stage), str(dlc_dir / 'TS2Prototype-WindowsNoEditor-ZeroGapOK.pak'), '--version', 'V11', '-q'], check=True)
+
+            # Also add MedwayValleyRouteDefinition.uasset/.uexp WITHOUT expected ASCII -> patch warns & skips without crashing
+            mv_stage = root / 'mv'
+            mv_uasset = mv_stage / 'TS2Prototype/Plugins/DLC/MedwayValley/Content/RouteDefinition/MedwayValleyRouteDefinition.uasset'
+            mv_uexp = mv_stage / 'TS2Prototype/Plugins/DLC/MedwayValley/Content/RouteDefinition/MedwayValleyRouteDefinition.uexp'
+            mv_uasset.parent.mkdir(parents=True, exist_ok=True)
+            mv_uasset.write_bytes(b'BAD_UASSET')
+            mv_uexp.write_bytes(b'BAD_UEXP')
+            locres.save(mv_stage / 'TS2Prototype/Plugins/DLC/MedwayValley/Content/Localization/MedwayValley/en/MedwayValley.locres', {'MV/K1': (locres.native_hash('Medway Line'), 'Medway Line')})
+            subprocess.run([str(REPAK), 'pack', str(mv_stage), str(dlc_dir / 'TS2Prototype-WindowsNoEditor-MedwayValley.pak'), '--version', 'V11', '-q'], check=True)
+
+            out_zip = root / 'deep.zip'
+            old_paths = (extract_pack.CACHE_DIR, extract_pack.INDEX_CACHE_PATH, extract_pack.MOD_SNAPSHOT_PATH,
+                         extract_pack.MOD_KEY_REGISTRY_PATH, extract_pack.OUTPUT_DIR)
+            try:
+                extract_pack.CACHE_DIR = root / 'cache'
+                extract_pack.INDEX_CACHE_PATH = extract_pack.CACHE_DIR / 'pak_index_cache.json'
+                extract_pack.MOD_SNAPSHOT_PATH = extract_pack.CACHE_DIR / 'last_mod_snapshot.json'
+                extract_pack.MOD_KEY_REGISTRY_PATH = extract_pack.CACHE_DIR / 'mod_key_registry.json'
+                extract_pack.OUTPUT_DIR = root / 'output'
+                extract_pack.OUTPUT_DIR.mkdir()
+                extract_pack.main([
+                    '--mode', 'all', '--no-fix-ref',
+                    '--core-dir', str(core_dir), '--dlc-dir', str(dlc_dir), '--mod-dir', str(mod_dir),
+                    '--out', str(out_zip),
+                ])
+            finally:
+                (extract_pack.CACHE_DIR, extract_pack.INDEX_CACHE_PATH, extract_pack.MOD_SNAPSHOT_PATH,
+                 extract_pack.MOD_KEY_REGISTRY_PATH, extract_pack.OUTPUT_DIR) = old_paths
+
+            with ZipFile(out_zip) as zf:
+                mod_tbls = json.loads(zf.read('mod_tables.json'))
+            self.assertEqual(mod_tbls['host_dlc']['pak'], 'ZeroGapOK')
+
+            # Verify audit_and_repair_workspace preserves binary_patches/* inside rebuilt TSW7-ZH-DLC.pak
+            with ZipFile(out_zip, 'a') as zf:
+                zf.writestr('binary_patches/TS2Prototype/Plugins/DLC/MedwayValley/Content/RouteDefinition/MedwayValleyRouteDefinition.uasset', b'UA_PATCH')
+                zf.writestr('binary_patches/TS2Prototype/Plugins/DLC/MedwayValley/Content/RouteDefinition/MedwayValleyRouteDefinition.uexp', b'UE_PATCH')
+
+            ws = root / 'ws'
+            (ws / 'library').mkdir(parents=True)
+            sid_mv = text_ops.text_sha16('Medway Line')
+            (ws / 'library' / 'ai_tm.jsonl').write_text(
+                json.dumps({'k': sid_mv, 's': 'Medway Line', 'zh': '梅德韦线', 'run': 'r1'}, ensure_ascii=False) + '\n',
+                encoding='utf-8',
+            )
+            res = audit_repair.audit_and_repair_workspace(ws, out_zip, pack=True, repak_bin=REPAK)
+            dlc_pak_built = next(p for p in res['built_paks'] if p.name == 'TSW7-ZH-DLC.pak')
+            listed = subprocess.check_output([str(REPAK), 'list', str(dlc_pak_built)], text=True).splitlines()
+            self.assertIn('TS2Prototype/Plugins/DLC/MedwayValley/Content/RouteDefinition/MedwayValleyRouteDefinition.uexp', listed)
+
+        # 5. translate_with_bisect keeps system_prompt byte-identical and puts prev_bad + defect in user JSON on single-item retry
+        calls = []
+
+        class PrefixCacheRetryHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))))
+                calls.append((body['messages'][0]['content'], json.loads(body['messages'][1]['content'])))
+                items = calls[-1][1]
+                rows = []
+                for it in items:
+                    if len(calls) == 1:
+                        rows.append({'id': it['id'], 'zh': '170/5 型 SEB'})  # triggers awkward_vehicle_card!
+                    else:
+                        rows.append({'id': it['id'], 'zh': '东南铁路 170/5 型动车组'})
+                payload = json.dumps({'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps({'rows': rows})}}]})
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(payload.encode('utf-8'))
+
+            def log_message(self, *args):
+                pass
+
+        srv = ThreadingHTTPServer(('127.0.0.1', 0), PrefixCacheRetryHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                ns = load_colab_engine(Path(tmp))
+                url = f'http://127.0.0.1:{srv.server_port}'
+                src_text = 'Class 170/5 SEB'
+                ans = ns['translate_with_bisect'](
+                    ['s1'],
+                    lambda k, pos: ({'id': pos, 'src': src_text}, None),
+                    lambda k, zh, _t: zh if text_ops.is_acceptable_translation(src_text, zh) else None,
+                    'FIXED_SYS_PROMPT',
+                    url, 'qwen4', {},
+                    feedback_fn=lambda k, bad: text_ops.describe_defects(src_text, bad),
+                )
+                self.assertEqual(ans, {'s1': '东南铁路 170/5 型动车组'})
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[0][0], 'FIXED_SYS_PROMPT')
+                self.assertEqual(calls[1][0], 'FIXED_SYS_PROMPT')  # Prefix Cache preserved!
+                self.assertEqual(calls[1][1][0]['prev_bad'], '170/5 型 SEB')
+                self.assertIn('生硬', calls[1][1][0]['defect'])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

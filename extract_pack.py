@@ -203,10 +203,18 @@ def is_loc_patch_pak(pak: Path, paths: list[str]) -> bool:
     if any(stem_low.startswith(prefix) for prefix in LOC_PATCH_PREFIXES):
         return True
     patch_exts = ('.locres', '.locmeta', '.uplugin', '.upluginmanifest', '.ugc')
-    has_locres = any(p.endswith('.locres') for p in paths)
+    locres_files = [p for p in paths if p.endswith('.locres')]
+    has_locres = bool(locres_files)
     has_uexp = any(p.endswith('.uexp') for p in paths)
     if has_locres and not has_uexp:
         return True
+    if locres_files:
+        has_zh_locres = any('/zh/' in p or '/zh-CN/' in p or '/zh-Hans/' in p for p in locres_files)
+        has_en_locres = any('/en/' in p or '/en-GB/' in p for p in locres_files)
+        if has_zh_locres and not has_en_locres:
+            return True
+        if len(locres_files) >= 5 and len(locres_files) / max(len(paths), 1) >= 0.5:
+            return True
     return bool(paths) and not has_uexp and all(p.endswith(patch_exts) for p in paths)
 
 
@@ -615,17 +623,29 @@ def main(argv=None):
                 continue
             if any(k in zh and zh[k][0] != h for k, (h, _) in en.items()):
                 continue
+            if any((k not in zh or zh[k][0] != h or not HAN.search(zh[k][1])) and is_translatable(src) for k, (h, src) in en.items()):
+                continue
             host_candidates.append((len(zh), slot, zh))
 
         if host_candidates:
             host_candidates.sort(key=lambda item: (item[0], item[1]))
-            _, best_slot, best_zh = host_candidates[0]
+            host_cache_path = CACHE_DIR / 'mod_host_dlc.json'
+            chosen_candidate = None
+            if not include_dlc and host_cache_path.is_file():
+                try:
+                    cached_slot = json.loads(host_cache_path.read_text(encoding='utf-8')).get('slot')
+                    chosen_candidate = next((c for c in host_candidates if c[1] == cached_slot), None)
+                except Exception:
+                    chosen_candidate = None
+            _, best_slot, best_zh = chosen_candidate or host_candidates[0]
             host_pak = sorted(dlc_owners[best_slot])[-1].removeprefix('TS2Prototype-WindowsNoEditor-')
             mod_tables_out['host_dlc'] = {
                 'slot': best_slot,
                 'pak': host_pak,
                 'base_entries': [[k, h, text] for k, (h, text) in best_zh.items()],
             }
+            if include_dlc:
+                host_cache_path.write_text(json.dumps({'slot': best_slot, 'pak': host_pak}, ensure_ascii=False), encoding='utf-8')
             print(f'Selected Mod carrier DLC slot: {best_slot} (pak={host_pak}, preserved={len(best_zh)})', flush=True)
 
         genuine_mods: list[Path] = []
@@ -813,12 +833,16 @@ def main(argv=None):
             if owner is None:
                 continue
             root = unpack_selected(owner, 'DLC', [uasset_rel, uexp_rel], force=args.force_rescan)
-            new_uasset, new_uexp = patch_culture_invariant_ftext(
-                (root / uasset_rel).read_bytes(),
-                (root / uexp_rel).read_bytes(),
-                old_ascii,
-                new_zh,
-            )
+            try:
+                new_uasset, new_uexp = patch_culture_invariant_ftext(
+                    (root / uasset_rel).read_bytes(),
+                    (root / uexp_rel).read_bytes(),
+                    old_ascii,
+                    new_zh,
+                )
+            except ValueError as err:
+                print(f'[WARNING] Skipped binary patch {asset_base}: {err}', flush=True)
+                continue
             binary_patches[uasset_rel] = new_uasset
             binary_patches[uexp_rel] = new_uexp
             print(f'Prepared embedded DLC binary patch: {asset_base} ({old_ascii!r} -> {new_zh!r})', flush=True)

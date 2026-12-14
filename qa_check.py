@@ -15,6 +15,51 @@ ROOT = Path(__file__).resolve().parent
 REPAK = ROOT / 'tools' / 'repak.exe'
 
 
+def unpack_locres_map(pak_path: Path, repak_bin: Path = REPAK) -> dict[str, dict[str, tuple[int, str]]]:
+    listing = [
+        line.strip()
+        for line in subprocess.check_output(
+            [str(repak_bin), 'list', str(pak_path)], text=True, encoding='utf-8', errors='replace'
+        ).splitlines()
+        if line.strip().endswith('.locres')
+    ]
+    tables: dict[str, dict[str, tuple[int, str]]] = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        subprocess.run([str(repak_bin), 'unpack', str(pak_path), '-o', str(tmp_dir), '-q'], check=True)
+        for rel_str in listing:
+            tables[rel_str] = read(tmp_dir.joinpath(*PurePosixPath(rel_str).parts))
+    return tables
+
+
+def detect_mod_additions_slot(unpacked_tables: dict, mod_tables: dict, dlc_tables: dict) -> str:
+    mod_plugin_slot = 'TS2Prototype/Plugins/DLC/TSW7_ZH_Mods/Content/Localization/TSW7_ZH_Mods/zh/TSW7_ZH_Mods.locres'
+    host_slot = (mod_tables.get('host_dlc') or {}).get('slot', '')
+    core_path = mod_tables.get('core_path', '')
+    for cand in (host_slot, mod_plugin_slot, core_path):
+        if cand and cand in unpacked_tables:
+            return cand
+    if mod_tables.get('mods') and len(unpacked_tables) == 1:
+        sole_slot = next(iter(unpacked_tables))
+        if sole_slot not in dlc_tables:
+            return sole_slot
+    return ''
+
+
+def record_service_stations(source: str, zh: str, station_variants: dict[str, set[str]]) -> None:
+    parts = decompose_service(source)
+    if parts and ' — ' in zh:
+        prefix = parts.get('lead_ws', '') + parts['prefix']
+        suffix_zh = parts['suffix_zh'] + parts.get('trail_ws', '')
+        body_zh = zh[len(prefix):] if zh.startswith(prefix) else zh
+        if suffix_zh and body_zh.endswith(suffix_zh):
+            body_zh = body_zh[:-len(suffix_zh)]
+        segs = body_zh.split(' — ')
+        if len(segs) == 2:
+            station_variants[parts['origin']].add(segs[0].strip())
+            station_variants[parts['destination']].add(segs[1].strip())
+
+
 def inspect_pak(input_zip: Path, pak_path: Path, repak_bin: Path = REPAK) -> tuple[Counter, list[dict]]:
     if not repak_bin.is_file():
         raise FileNotFoundError(f'Missing repak.exe at {repak_bin}')
@@ -23,17 +68,7 @@ def inspect_pak(input_zip: Path, pak_path: Path, repak_bin: Path = REPAK) -> tup
         dlc_tables = json.loads(zf.read('dlc_tables.json'))
         mod_tables = json.loads(zf.read('mod_tables.json'))
 
-    listing = [
-        line.strip()
-        for line in subprocess.check_output([str(repak_bin), 'list', str(pak_path)], text=True, encoding='utf-8', errors='replace').splitlines()
-        if line.strip().endswith('.locres')
-    ]
-    unpacked_tables: dict[str, dict[str, tuple[int, str]]] = {}
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_dir = Path(tmp)
-        subprocess.run([str(repak_bin), 'unpack', str(pak_path), '-o', str(tmp_dir), '-q'], check=True)
-        for rel_str in listing:
-            unpacked_tables[rel_str] = read(tmp_dir.joinpath(*PurePosixPath(rel_str).parts))
+    unpacked_tables = unpack_locres_map(pak_path, repak_bin)
 
     summary = Counter()
     issues_out: list[dict] = []
@@ -67,31 +102,10 @@ def inspect_pak(input_zip: Path, pak_path: Path, repak_bin: Path = REPAK) -> tup
                 'pak': pak_name, 'slot': slot, 'key': key, 'issues': '|'.join(tags),
                 'source': src, 'zh': zh,
             })
-        parts = decompose_service(src)
-        if parts and ' — ' in zh:
-            prefix = parts.get('lead_ws', '') + parts['prefix']
-            suffix_zh = parts['suffix_zh'] + parts.get('trail_ws', '')
-            body_zh = zh[len(prefix):] if zh.startswith(prefix) else zh
-            if suffix_zh and body_zh.endswith(suffix_zh):
-                body_zh = body_zh[:-len(suffix_zh)]
-            segs = body_zh.split(' — ')
-            if len(segs) == 2:
-                station_variants[parts['origin']].add(segs[0].strip())
-                station_variants[parts['destination']].add(segs[1].strip())
+        record_service_stations(src, zh, station_variants)
 
     # Detect whether this PAK is DLC or Mods based on internal paths
-    mod_plugin_slot = 'TS2Prototype/Plugins/DLC/TSW7_ZH_Mods/Content/Localization/TSW7_ZH_Mods/zh/TSW7_ZH_Mods.locres'
-    host_slot = (mod_tables.get('host_dlc') or {}).get('slot', '')
-    core_path = mod_tables.get('core_path', '')
-    additions_slot = ''
-    for cand in (host_slot, mod_plugin_slot, core_path):
-        if cand and cand in unpacked_tables:
-            additions_slot = cand
-            break
-    if not additions_slot and mod_tables.get('mods') and len(unpacked_tables) == 1:
-        sole_slot = next(iter(unpacked_tables))
-        if sole_slot not in dlc_tables:
-            additions_slot = sole_slot
+    additions_slot = detect_mod_additions_slot(unpacked_tables, mod_tables, dlc_tables)
 
     if additions_slot and additions_slot in unpacked_tables:
         summary['pak_kind_mods'] = 1

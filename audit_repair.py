@@ -29,27 +29,11 @@ from zipfile import ZipFile
 import requests
 
 import locres
+import qa_check
 import text_ops
 
 ROOT = Path(__file__).resolve().parent
 REPAK = ROOT / 'tools' / 'repak.exe'
-
-
-def _unpack_locres_map(pak_path: Path, repak_bin: Path) -> dict[str, dict[str, tuple[int, str]]]:
-    listing = [
-        line.strip()
-        for line in subprocess.check_output(
-            [str(repak_bin), 'list', str(pak_path)], text=True, encoding='utf-8', errors='replace'
-        ).splitlines()
-        if line.strip().endswith('.locres')
-    ]
-    tables: dict[str, dict[str, tuple[int, str]]] = {}
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_dir = Path(tmp)
-        subprocess.run([str(repak_bin), 'unpack', str(pak_path), '-o', str(tmp_dir), '-q'], check=True)
-        for rel_str in listing:
-            tables[rel_str] = locres.read(tmp_dir.joinpath(*PurePosixPath(rel_str).parts))
-    return tables
 
 
 def audit_paks(
@@ -75,8 +59,8 @@ def audit_paks(
         dlc_tables = json.loads(zf.read('dlc_tables.json'))
         mod_tables = json.loads(zf.read('mod_tables.json'))
 
-    dlc_map = _unpack_locres_map(dlc_pak, repak_bin) if dlc_pak else {}
-    mod_map = _unpack_locres_map(mods_pak, repak_bin) if mods_pak else {}
+    dlc_map = qa_check.unpack_locres_map(dlc_pak, repak_bin) if dlc_pak else {}
+    mod_map = qa_check.unpack_locres_map(mods_pak, repak_bin) if mods_pak else {}
 
     struct_counts = Counter()
     hard_counts = Counter()
@@ -113,17 +97,7 @@ def audit_paks(
         src = strings[sid]['s']
         resolved_by_sid[sid] = zh
         sid_meta.setdefault(sid, (kind, pak_name, slot, key))
-        parts = text_ops.decompose_service(src)
-        if parts and ' — ' in zh:
-            prefix = parts.get('lead_ws', '') + parts['prefix']
-            suffix_zh = parts['suffix_zh'] + parts.get('trail_ws', '')
-            body_zh = zh[len(prefix):] if zh.startswith(prefix) else zh
-            if suffix_zh and body_zh.endswith(suffix_zh):
-                body_zh = body_zh[:-len(suffix_zh)]
-            segs = body_zh.split(' — ')
-            if len(segs) == 2:
-                station_variants[parts['origin']].add(segs[0].strip())
-                station_variants[parts['destination']].add(segs[1].strip())
+        qa_check.record_service_stations(src, zh, station_variants)
 
         hard = text_ops.hard_rejection_reasons(src, zh, mode='general')
         if hard:
@@ -161,18 +135,7 @@ def audit_paks(
                 inspect_entry('DLC', tbl_meta['pak'], dlc_map, slot, key, h, sid, literal)
 
     if mods_pak:
-        mod_plugin_slot = 'TS2Prototype/Plugins/DLC/TSW7_ZH_Mods/Content/Localization/TSW7_ZH_Mods/zh/TSW7_ZH_Mods.locres'
-        host_slot = (mod_tables.get('host_dlc') or {}).get('slot', '')
-        core_path = mod_tables.get('core_path', '')
-        additions_slot = ''
-        for cand in (host_slot, mod_plugin_slot, core_path):
-            if cand and cand in mod_map:
-                additions_slot = cand
-                break
-        if not additions_slot and mod_tables.get('mods') and len(mod_map) == 1:
-            sole_slot = next(iter(mod_map))
-            if sole_slot not in dlc_tables:
-                additions_slot = sole_slot
+        additions_slot = qa_check.detect_mod_additions_slot(mod_map, mod_tables, dlc_tables)
         for mod_name, mod_data in mod_tables.get('mods', {}).items():
             for slot, rows in mod_data.get('native_tables', {}).items():
                 for key, h, literal, sid in rows:
@@ -311,6 +274,8 @@ def _load_colab_namespace(
         'FORCE_RETRANSLATE_PAKS': [],
         'EXCLUDE_DLC_PAKS': [],
         'EXCLUDE_MOD_PAKS': [],
+        'INCLUDE_BINARY_PATCHES': True,
+        'DLC_BINARY_PATCHES': {},
         'PRUNE_LIBRARY_TO_CURRENT': prune_stale,
         'RESUME_CURRENT_RUN': True,
         'RUN_TAG': run_tag,
@@ -383,8 +348,14 @@ def audit_and_repair_workspace(
         strings = json.loads(zf.read('strings.json'))
         dlc_tables = json.loads(zf.read('dlc_tables.json'))
         mod_tables = json.loads(zf.read('mod_tables.json'))
+        dlc_binary_patches = {
+            name[len('binary_patches/'):]: zf.read(name)
+            for name in zip_names
+            if name.startswith('binary_patches/') and not name.endswith('/')
+        }
 
     ns['ZIP_CURATED_OVERRIDES'] = zip_curated
+    ns['DLC_BINARY_PATCHES'] = dlc_binary_patches
     ns['BUILTIN_TERM_OVERRIDES'] = ns['load_curated_overrides']()
 
     bundle_mode = meta.get('bundle_mode', 'full')
@@ -432,6 +403,7 @@ def audit_and_repair_workspace(
             allow_partial=True,
             active_mod_paks=active_mods,
             prune_library=prune_stale,
+            dlc_binary_patches=dlc_binary_patches,
             repak_bin=repak_bin,
         )
     res['built_paks'] = built

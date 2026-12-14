@@ -753,13 +753,21 @@ def audit_translation(source: str, target: str) -> list[str]:
         issues.append('untranslated')
     if TOKEN.findall(source) != TOKEN.findall(target):
         issues.append('token_mismatch')
-    src_norm = _normalize_number_text(source)
-    tgt_norm = _normalize_number_text(target)
-    if NUMBER.search(src_norm) and sorted(NUMBER.findall(src_norm)) != sorted(NUMBER.findall(tgt_norm)):
+    src_cmp = _normalize_number_text(_DECADE_OR_CURRENCY_RE.sub('', TOKEN.sub('', source)))
+    tgt_cmp = _normalize_number_text(TOKEN.sub('', target))
+    if NUMBER.search(src_cmp) and sorted(NUMBER.findall(src_cmp)) != sorted(NUMBER.findall(tgt_cmp)):
         sig_src = _extract_significant_src_numbers(source)
         tgt_nums = _extract_target_numbers(source, target)
-        if not (sig_src and sig_src.issubset(tgt_nums)):
-            issues.append('number_mismatch')
+        if sig_src:
+            if not sig_src.issubset(tgt_nums):
+                issues.append('number_mismatch')
+        else:
+            src_small = {int(n) for n in NUMBER.findall(src_cmp)}
+            tgt_small = {int(n) for n in NUMBER.findall(tgt_cmp)} | {
+                _ZH_DIGITS[ch] for ch in target if ch in _ZH_DIGITS
+            }
+            if not src_small.issubset(tgt_small):
+                issues.append('number_mismatch')
     if not HAN.search(target) and not verbatim_exempt:
         issues.append('no_han')
     if has_model_artifact(target):
