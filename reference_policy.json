@@ -1,0 +1,14 @@
+{
+  "version": 2,
+  "hold_paks": {
+    "TSW2PaddingtonReading": "大西快线的 Swansea 终点和 HC 服务存在可复现错译，复核前暂停整包供稿",
+    "RivieraLine": "里维埃拉线的显示名称和站名有历史反馈，暂隔离供稿，等待游戏内核验"
+  },
+  "hold_table_types": ["unlocalized", "official_fix", "official_stale"],
+  "reject_pairs": [
+    ["Swansea", "梅登黑德", "目的地不符"],
+    [" HC service ", "遗产", "大西快线运营商语义错误"],
+    ["Master Key", "主密钥", "驾驶室钥匙误用计算机术语"]
+  ],
+  "min_paks": 1
+}

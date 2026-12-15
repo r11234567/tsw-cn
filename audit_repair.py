@@ -66,8 +66,8 @@ def audit_paks(
     hard_counts = Counter()
     soft_counts = Counter()
     station_variants: dict[str, set[str]] = defaultdict(set)
-    resolved_by_sid: dict[str, str] = {}
-    sid_meta: dict[str, tuple[str, str, str, str]] = {}
+    targets = {}
+    target_strings = {}
     seen_hard_sids: set[str] = set()
     hard_rows: list[dict] = []
     soft_rows: list[dict] = []
@@ -93,23 +93,30 @@ def audit_paks(
                 'issues': 'hash_mismatch', 'source': strings[sid]['s'] if sid else (literal or ''), 'zh': zh, 'hint': '原文哈希不一致',
             })
         if sid is None:
+            if zh != literal:
+                struct_counts['literal_changed'] += 1
+                struct_rows.append(dict(severity='STRUCT', kind=kind, pak=pak_name, slot=slot, key=key,
+                                        issues='literal_changed', source=literal, zh=zh, hint='固定文本与输入包不符'))
             return
         src = strings[sid]['s']
-        resolved_by_sid[sid] = zh
-        sid_meta.setdefault(sid, (kind, pak_name, slot, key))
+        identity = (kind, pak_name, slot, key)
+        targets[identity] = zh
+        target_strings[identity] = strings[sid]
+        edit = dlc_tables.get(slot, {}).get('key_edits', {}).get(key) if kind == 'DLC' else None
+        if edit and edit == [expected_hash, src, zh, 'preserve']:
+            return
         qa_check.record_service_stations(src, zh, station_variants)
 
         hard = text_ops.hard_rejection_reasons(src, zh, mode='general')
         if hard:
             for tag in hard:
                 hard_counts[tag] += 1
-            if sid not in seen_hard_sids:
-                seen_hard_sids.add(sid)
-                hard_rows.append({
-                    'severity': 'HARD', 'kind': kind, 'pak': pak_name, 'slot': slot, 'key': key,
-                    'issues': '|'.join(hard), 'source': src, 'zh': zh,
-                    'hint': text_ops.describe_defects(src, zh, hard),
-                })
+            seen_hard_sids.add(sid)
+            hard_rows.append({
+                'severity': 'HARD', 'kind': kind, 'pak': pak_name, 'slot': slot, 'key': key,
+                'issues': '|'.join(hard), 'source': src, 'zh': zh,
+                'hint': text_ops.describe_defects(src, zh, hard),
+            })
             return
 
         soft = text_ops.audit_translation(src, zh)
@@ -155,15 +162,15 @@ def audit_paks(
     canonical_stations = {st: next(iter(vs)) for st, vs in station_variants.items() if len(vs) == 1}
     canonical_stations.setdefault('Strood', '斯特鲁德')
     canonical_stations.setdefault('Marlow', '马洛')
-    drift_map = text_ops.find_station_consistency_issues(resolved_by_sid, strings, canonical_stations)
+    drift_map = text_ops.find_station_consistency_issues(targets, target_strings, canonical_stations)
     if drift_map:
         soft_counts['station_drift'] += len(drift_map)
         for sid, hints in drift_map.items():
             if len(soft_rows) < 5000:
-                kind, pak_name, slot, key = sid_meta[sid]
+                kind, pak_name, slot, key = sid
                 soft_rows.append({
                     'severity': 'WARN', 'kind': kind, 'pak': pak_name, 'slot': slot, 'key': key,
-                    'issues': 'station_drift', 'source': strings[sid]['s'], 'zh': resolved_by_sid[sid],
+                    'issues': 'station_drift', 'source': target_strings[sid]['s'], 'zh': targets[sid],
                     'hint': '；'.join(hints),
                 })
 
@@ -180,7 +187,7 @@ def audit_paks(
         'checked_entries': checked,
         'struct_counts': dict(struct_counts),
         'hard_counts': dict(hard_counts),
-        'hard_unique_count': len(hard_rows),
+        'hard_unique_count': len(seen_hard_sids),
         'soft_counts': dict(soft_counts),
         'hard_rows': hard_rows,
         'struct_rows': struct_rows,
@@ -204,7 +211,7 @@ def _load_colab_namespace(
         name, body = part.split('\n', 1)
         sections[name.strip()] = body
 
-    local_cache = Path('/content/tsw7-studio') if Path('/content').is_dir() else (Path.home() / '.cache' / 'tsw7-studio')
+    local_cache = Path('/content/tsw7-studio') if Path('/content').is_dir() else (work_root / 'cache')
     local_cache.mkdir(parents=True, exist_ok=True)
     for d in ('inputs', 'imports', 'library', 'outputs'):
         (work_root / d).mkdir(parents=True, exist_ok=True)
@@ -382,6 +389,8 @@ def audit_and_repair_workspace(
         }
 
     ns['ZIP_CURATED_OVERRIDES'] = zip_curated
+    ns['META'] = meta
+    ns['SEPARATE_ASSETS'] = meta.get('binary_mode') == 'separate'
     ns['ZIP_DICTIONARIES'] = zip_dictionaries
     ns['DLC_BINARY_PATCHES'] = dlc_binary_patches
     ns['BUILTIN_TERM_OVERRIDES'] = ns['load_curated_overrides']()

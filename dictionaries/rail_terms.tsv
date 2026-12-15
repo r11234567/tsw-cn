@@ -1,0 +1,161 @@
+domain	en	zh
+brake	Train Brake	列车制动
+brake	Brake Test	制动测试
+brake	Parking Brake	驻车制动
+brake	Release Parking Brake	缓解驻车制动
+brake	Apply Parking Brake	施加驻车制动
+brake	Release the Train Brake	缓解列车制动
+brake	Direct Brake	直接制动
+brake	Hand Brake	手制动
+brake	Handbrake	手制动
+brake	Brake Force	制动力
+brake	Loco Brake	机车制动
+brake	Locomotive Brake	机车制动
+brake	Brake Pipe	列车管
+brake	Brake Cylinder	制动缸
+brake	Brake Indicator	制动指示器
+brake	Brake Control	制动控制
+brake	Brake Selector	制动选择器
+brake	Main Reservoir	总风缸
+brake	Main Reservoir Pipe	总风管
+brake	Electric Brake	电力制动
+brake	Vacuum Brake	真空制动
+brake	EP Brake	电空制动
+brake	Emergency Brake Valve	紧急制动阀
+brake	Train Brake Handle	列车制动手柄
+brake	Max Brake	最大制动
+brake	Air Compressor	空气压缩机
+brake	Compressor	压缩机
+brake	Dynamic Brake	动力制动
+brake	Independent Brake	单独制动
+brake	Automatic Brake	自动制动
+brake	Full Service Brake	常用全制动
+traction	Master Key	主控钥匙
+traction	Insert the Master Key	插入主控钥匙
+traction	Reverser Key	换向器钥匙
+traction	Reverser Handle	换向器手柄
+traction	Circuit Breaker	断路器
+traction	Main Circuit Breaker	主断路器
+traction	Pantograph Selector	受电弓选择器
+traction	Pantograph Isolation	受电弓隔离
+traction	Traction Lock	牵引锁定
+traction	Traction Motor	牵引电动机
+traction	Power Supply	电源
+traction	Battery Contactor	蓄电池接触器
+traction	Power Brake Controller	牵引制动控制器
+traction	Fuel Pump	燃油泵
+traction	Cold Start	冷启动
+traction	Wheel Slip	车轮空转
+traction	Speed Selector	速度选择器
+traction	Speed Control	速度控制
+traction	Slow Speed Control	低速控制
+traction	Control Fuse	控制保险丝
+traction	Engine Room	机械间
+cab	Control Panel	控制面板
+cab	Front Cab	前端司机室
+cab	Cab Door	司机室门
+cab	Cab Lights	司机室照明
+cab	Cab Light	司机室灯
+cab	Cab Lighting	司机室照明
+cab	Cab Heating	司机室供暖
+cab	Instrument Lights	仪表灯
+cab	Day Headlight	日间前照灯
+cab	Night Headlight	夜间前照灯
+cab	Signal Lights	信号灯
+cab	Signal Light	信号灯
+cab	Tail Light	尾灯
+cab	Tail Lamp	尾灯
+cab	Taillights	尾灯
+cab	Emergency Lights	应急灯
+cab	Exterior Lights	外部照明
+cab	Timetable Light	时刻表灯
+cab	Machine Room Lights	机械间照明
+cab	Windscreen Wiper	挡风玻璃雨刷
+cab	Windshield Heating	风挡加热
+cab	Air Conditioning	空调
+cab	Air Conditioner	空调
+cab	Door Key	车门钥匙
+cab	Door Locking	车门锁定
+cab	Door Control Fuse	车门控制保险丝
+cab	Left Side Doors	左侧车门
+cab	Right Side Doors	右侧车门
+cab	Close All Doors	关闭所有车门
+cab	Unlock Doors	解锁车门
+cab	Open the Doors	打开车门
+cab	Driver Seat	司机座椅
+operation	Signaller	信号员
+operation	Contact the Signaller	联系信号员
+operation	Safety Systems	安全系统
+operation	Red Signal	红灯信号
+operation	Speed Restriction	限速
+operation	Overspeed	超速
+operation	Train Length	列车长度
+operation	Failed Train	故障列车
+operation	Test Train	试验列车
+operation	Board the Train	登车
+operation	Diesel Locomotive	内燃机车
+operation	Electric Locomotive	电力机车
+operation	Diesel Multiple Unit	内燃动车组
+operation	Electric Multiple Unit	电力动车组
+operation	Train Sim World	模拟火车世界
+operation	Coupling	连挂
+operation	Uncoupling	解挂
+operation	Headshunt	牵出线
+operation	Light Loco Move	单机运行
+operation	Engineering Works	工程施工
+operation	Railhead Treatment Train	轨面处理列车
+operation	Driver Reminder Appliance	司机提醒装置（DRA）
+operation	Drivers Reminder Appliance	司机提醒装置（DRA）
+operation	TPWS Isolation	列车保护和警告系统隔离
+operation	British Rail	英国铁路
+operation	British Railways	英国铁路
+station	London Kings Cross	伦敦国王十字
+station	York	约克
+station	Brighton	布莱顿
+station	Newcastle	纽卡斯尔
+station	Euston	尤斯顿
+station	Hull	赫尔
+station	London St Pancras	伦敦圣潘克拉斯
+station	Lindau Hbf	林道总站
+station	Slough	斯劳
+station	Birmingham International	伯明翰国际
+station	Cardiff Queen Street	卡迪夫皇后街
+station	Ramsgate	拉姆斯盖特
+station	Northampton	北安普敦
+station	Barry Island	巴里岛
+station	London Paddington	伦敦帕丁顿
+station	Seaford	西福德
+station	St. Margrethen	圣玛格丽腾
+station	Norwich	诺维奇
+station	Wembley Inter City Depot	温布利城际车辆段
+station	Treherbert	特雷赫伯尔特
+station	Dover Priory	多佛修道院
+station	London Charing Cross	伦敦查令十字
+station	Liverpool	利物浦
+station	Plymouth	普利茅斯
+station	Gillingham	吉林厄姆
+station	Eastbourne	伊斯特本
+station	Merthyr Tydfil	梅瑟蒂德菲尔
+station	Bristol Temple Meads	布里斯托圣殿草地
+station	Aberdare	阿伯德尔
+station	Reading	雷丁
+station	Berlin Ostbahnhof	柏林东站
+station	Hamburg-Altona	汉堡阿尔托纳
+station	Wien Hbf	维也纳总站
+station	Dortmund	多特蒙德
+station	Lincoln	林肯
+station	Lewes	刘易斯
+station	Stoke-on-Trent	特伦特河畔斯托克
+station	Bournemouth	伯恩茅斯
+station	Wolverhampton	伍尔弗汉普顿
+station	Birmingham NS	伯明翰新街
+station	Manchester Picc	曼彻斯特皮卡迪利
+station	Coventry	考文垂
+station	Dartford	达特福德
+station	Clapham Junction	克拉珀姆枢纽
+station	Bedford	贝德福德
+station	Heidelberg Hbf	海德堡总站
+station	Innsbruck Hbf	因斯布鲁克总站
+station	Mainz Hbf	美因茨总站
+station	Frankfurt(Main)Hbf	法兰克福总站
+station	St Pancras International	圣潘克拉斯国际

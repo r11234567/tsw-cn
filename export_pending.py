@@ -14,7 +14,7 @@ import text_ops
 ROOT = Path(__file__).resolve().parent
 DEFAULT_INPUT = ROOT / 'output' / 'TSW7-Clean-Input.zip'
 DEFAULT_OUT_DIR = ROOT / 'output' / 'pending_export'
-DEFAULT_IMPORT_OUT = ROOT / 'output' / 'manual_overrides.csv'
+DEFAULT_IMPORT_OUT = ROOT / 'output' / 'scoped_candidates.csv'
 
 _SAFE_NAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _UNESCAPE_RE = re.compile(r'\\([\\rn])')
@@ -33,12 +33,15 @@ def _unescape_line(text: str) -> str:
     return _UNESCAPE_RE.sub(lambda m: {'\\': '\\', 'r': '\r', 'n': '\n'}[m.group(1)], text)
 
 
-def _collect_pak_sids(dlc_tables: dict, mod_tables: dict, strings: dict) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+def _collect_pak_sids(dlc_tables: dict, mod_tables: dict, strings: dict, *,
+                      skip_locked=False) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
     dlc_by_pak: dict[str, set[str]] = defaultdict(set)
     for tbl in dlc_tables.values():
         pak = tbl.get('pak') or 'unknown_dlc'
         for _k, _h, _lit, sid in tbl.get('entries', ()):
             if sid and sid in strings:
+                if skip_locked and tbl.get('key_edits', {}).get(_k, [])[:2] == [_h, strings[sid]['s']]:
+                    continue
                 dlc_by_pak[pak].add(sid)
 
     mod_by_pak: dict[str, set[str]] = defaultdict(set)
@@ -67,7 +70,7 @@ def export_pending(
         mod_tables = json.loads(zf.read('mod_tables.json'))
         official_mem = json.loads(zf.read('official_memory.json'))
 
-    dlc_by_pak, mod_by_pak = _collect_pak_sids(dlc_tables, mod_tables, strings)
+    dlc_by_pak, mod_by_pak = _collect_pak_sids(dlc_tables, mod_tables, strings, skip_locked=True)
     dlc_dir = out_dir / 'txt_by_dlc'
     mod_dir = out_dir / 'txt_by_mod'
     dlc_dir.mkdir(parents=True, exist_ok=True)
@@ -192,14 +195,13 @@ def import_pending_txts(
     merge_existing: bool = True,
 ) -> dict:
     """Import filled ZH: translations from txt_by_dlc/ and txt_by_mod/ into manual_overrides.csv."""
-    merged: dict[str, str] = {}
+    merged = {}
     if merge_existing and out_csv.is_file():
         with out_csv.open('r', encoding='utf-8-sig', newline='') as f:
             for row in csv.DictReader(f):
-                s = (row.get('source') or '').strip()
-                z = (row.get('zh') or '').strip()
+                s, z = row.get('source'), row.get('zh')
                 if s and z:
-                    merged[s] = z
+                    merged[tuple(row.get(k) or '' for k in ('scope','pak','slot','key','hash')) + (s,)] = z
 
     txt_files = sorted(
         list((export_dir / 'txt_by_dlc').glob('*.txt')) + list((export_dir / 'txt_by_mod').glob('*.txt'))
@@ -207,6 +209,11 @@ def import_pending_txts(
     imported = 0
     conflicts: list[tuple[str, str, str, str]] = []
     seen_here: dict[str, tuple[str, str]] = {}
+    seen_local = {}
+    original_names = {}
+    if (export_dir/'index.csv').is_file():
+        with (export_dir/'index.csv').open(encoding='utf-8-sig', newline='') as f:
+            original_names = {row['file']:row['pak'] for row in csv.DictReader(f) if row['file']}
     for txt_path in txt_files:
         for src, zh in _parse_txt_blocks(txt_path):
             imported += 1
@@ -214,14 +221,18 @@ def import_pending_txts(
             if prev and prev[0] != zh:
                 conflicts.append((src, prev[1], prev[0], f'{txt_path.name}: {zh}'))
             seen_here[src] = (zh, txt_path.name)
-            merged[src] = zh
+            pak = original_names.get(txt_path.relative_to(export_dir).as_posix(),txt_path.stem)
+            identity = (txt_path.parent.name.removeprefix('txt_by_'),pak,'','','',src)
+            if seen_local.setdefault(identity,zh) != zh:
+                raise ValueError(f'同包原文冲突，需提供逐键译文: {pak} {src!r}')
+            merged[identity] = zh
 
     out_csv.parent.mkdir(parents=True, exist_ok=True)
     buf = io.StringIO(newline='')
-    w = csv.DictWriter(buf, ['source', 'zh'])
-    w.writeheader()
-    for src, zh in merged.items():
-        w.writerow({'source': src, 'zh': zh})
+    w = csv.writer(buf)
+    w.writerow(['scope','pak','slot','key','hash','source','zh'])
+    for identity, zh in merged.items():
+        w.writerow([*identity, zh])
     out_csv.write_bytes(buf.getvalue().encode('utf-8-sig'))
     return {
         'files_scanned': len(txt_files),
@@ -242,9 +253,9 @@ def main(argv=None):
     p_exp.add_argument('--include-official', action='store_true', help='包含已命中官方简中记忆库的条目（默认跳过）')
     p_exp.add_argument('--with-de', action='store_true', help='在 EN 与 ZH 之间附加 DE: 德文参考行')
 
-    p_imp = sub.add_parser('import', help='将填好 ZH: 的 TXT 汇总写入 manual_overrides.csv')
+    p_imp = sub.add_parser('import', help='将填好 ZH: 的 TXT 汇总写入分包候选表')
     p_imp.add_argument('--dir', type=Path, default=DEFAULT_OUT_DIR, help='含 txt_by_dlc/ 与 txt_by_mod/ 的导出目录')
-    p_imp.add_argument('--out', type=Path, default=DEFAULT_IMPORT_OUT, help='输出的 manual_overrides.csv 路径')
+    p_imp.add_argument('--out', type=Path, default=DEFAULT_IMPORT_OUT, help='输出的分包候选 CSV 路径')
     p_imp.add_argument('--no-merge', action='store_true', help='覆盖输出文件而不保留已有条目')
 
     args = parser.parse_args(argv)
@@ -266,7 +277,7 @@ def main(argv=None):
             f"输出共 {res['total_rows']:,} 条 -> {res['out_csv']}"
         )
         if res['conflicts']:
-            print(f"[注意] 发现 {len(res['conflicts'])} 条同原文不同译文冲突（以后读到的为准）：")
+            print(f"[注意] 发现 {len(res['conflicts'])} 条同原文不同译文，已按包分别保留")
             for src, f1, z1, f2z2 in res['conflicts'][:10]:
                 print(f"  {src!r}: {f1}={z1!r} vs {f2z2}")
 

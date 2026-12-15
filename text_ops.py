@@ -738,6 +738,18 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
 
     if has_model_artifact(zs):
         reasons.append('model_artifact')
+    if (('|' in zs and '|' not in ss) or ("','" in zs and "','" not in ss)
+            or re.search(r"""['"](?:ctx|terms|prev_bad|defect|src|id)['"]\s*:""", zs)):
+        reasons.append('model_artifact')
+    if mode=='station':
+        if re.search(r'\s+and\s+',ss,re.I) and not re.search(r'和|与|及|、|&',zs):
+            reasons.append('station_pair_dropped')
+        if ('和' in zs and not re.search(r'\band\b|&|[/+]',ss,re.I)
+                and not re.search(r'和平|和谐|和歌山|和泉|和田|大和',zs)):
+            reasons.append('station_pair_added')
+        if (re.search(r'\b(?:Part|Pt\.?)\s*\d+',zs,re.I)
+                or re.search(r'[a-z]{3,}', re.sub(r'[(（][^()（）]+[)）]', '', zs))):
+            reasons.append('inline_untranslated')
 
     bare = TOKEN.sub('', ss).strip()
     if zs == ss and is_translatable(ss):

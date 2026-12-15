@@ -1,0 +1,10 @@
+scope,pak,slot,key,hash,source,zh,action
+dlc,BRClass805,TS2Prototype/Plugins/DLC/AABS_Class805/Content/Localization/AABS_Class805/zh/AABS_Class805.locres,/65D7A85E48D1342B92696D831C3BED4A,1743251011,Remote tail light set to {in} on {id},远程尾灯已设为 {in}（{id}）,translate
+dlc,BRClass90Freight,TS2Prototype/Plugins/DLC/ATS_Class90Freight/Content/Localization/ATS_Class90Freight/zh/ATS_Class90Freight.locres,/47B54935481C91BC97A7C1B33218D5D5,3741054669,ClipBoard ,写字板 ,translate
+dlc,ECWClass171,TS2Prototype/Plugins/DLC/BrightonEastbourne_171Pack_Gameplay/Content/Localization/BrightonEastbourne_171Pack_Gameplay/zh/BrightonEastbourne_171Pack_Gameplay.locres,/004D912C445A6AE99A1D57A2BFD161DB,4067070332,O/W Peak,高峰时段单程票,translate
+dlc,BR145Expert,TS2Prototype/Plugins/DLC/CRG_DB_BR145_Expert/Content/Localization/CRG_DB_BR145_Expert/zh/CRG_DB_BR145_Expert.locres,/B9D468AE44441EE31F2B58A5440D631C,1898908386,LZB/Indusi,LZB/Indusi,preserve
+dlc,BR145Expert,TS2Prototype/Plugins/DLC/CRG_DB_BR145_Expert/Content/Localization/CRG_DB_BR145_Expert/zh/CRG_DB_BR145_Expert.locres,/99314CC94B981C27F8ADB7B0B77F5F4D,462796389,LZB/PZB,LZB/PZB,preserve
+dlc,BR145Expert,TS2Prototype/Plugins/DLC/CRG_DB_BR145_Expert_Gameplay/Content/Localization/CRG_DB_BR145_Expert_Gameplay/zh/CRG_DB_BR145_Expert_Gameplay.locres,/E6EA06834546271B0FCD169A771170CC,1733217647,HBU 1 (PZB/LZB/SIFA),HBU 1 (PZB/LZB/SIFA),preserve
+dlc,BR145Expert,TS2Prototype/Plugins/DLC/CRG_DB_BR145_Expert_Gameplay/Content/Localization/CRG_DB_BR145_Expert_Gameplay/zh/CRG_DB_BR145_Expert_Gameplay.locres,/F0AEEEFB4F88B14DB138A2BBD14F221F,1733217647,HBU 1 (PZB/LZB/SIFA),HBU 1 (PZB/LZB/SIFA),preserve
+dlc,ECWClass171,TS2Prototype/Plugins/DLC/BrightonEastbourne_171Pack_Gameplay/Content/Localization/BrightonEastbourne_171Pack_Gameplay/zh/BrightonEastbourne_171Pack_Gameplay.locres,/A3531662470C1CDAA9C9DE8D13373944,4067070332,O/W Peak,高峰时段单程票,translate
+dlc,ECWClass171,TS2Prototype/Plugins/DLC/BrightonEastbourne_171Pack_Gameplay/Content/Localization/BrightonEastbourne_171Pack_Gameplay/zh/BrightonEastbourne_171Pack_Gameplay.locres,/473C1A2545BF9678E2D288ADA37CDA88,4067070332,O/W Peak,高峰时段单程票,translate

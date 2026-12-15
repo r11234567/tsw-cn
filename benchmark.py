@@ -1,0 +1,163 @@
+"""Repeatable local and Colab calibration. Does not write translation memory."""
+def tsw_bench(runtime, data, url, model, slots=2, chars=1200, stations=96, general=48,
+              use_de=False, folder='.', mock=False):
+    import json, tempfile, time, types, threading, hashlib, subprocess
+    from pathlib import Path
+    from concurrent.futures import ThreadPoolExecutor
+    from urllib.parse import urlparse
+    from collections import Counter
+    from datetime import datetime
+    import requests
+    if urlparse(url).hostname not in ('127.0.0.1','localhost','::1'):
+        raise ValueError('测速只允许本地服务')
+    if not (1<=slots<=8 and chars>0 and min(stations,general)>=0 and stations+general):
+        raise ValueError("测速参数超出范围")
+    strings,dlc,mods,official,glossary=data
+    env=runtime.copy()
+    for k,v in list(env.items()):
+        if isinstance(v,types.FunctionType) and v.__globals__ is runtime and not v.__closure__:
+            env[k]=types.FunctionType(v.__code__,env,v.__name__,v.__defaults__,v.__closure__)
+            env[k].__kwdefaults__=v.__kwdefaults__
+    # Build fresh without reading/writing live TM or incorporating Drive manual edits.
+    env.update(load_jsonl_tm=lambda *a:({},{},{}),load_manual_overrides=lambda *a:{},
+               TERM_OVERRIDES={},DICTIONARIES_DIR=None,IN_COLAB=False,USE_TEMPLATE_COMPRESSION=False)
+    with tempfile.TemporaryDirectory() as td:
+        env['CURATED_OVERRIDES_PATH']=Path(td)/'seed.json'
+        env['MANUAL_CSV']=Path(td)/'manual.csv'
+        env['API_CLIENT']=None
+        plan=env['compute_work_plan'](*data,scope='all',reuse_drive_tm=False,reuse_official_tm=True,
+            use_glossary_exact=True,force_retranslate_paks=[],use_imported_paks=False)
+    trace=[]
+    local=threading.local()
+    class Meter:
+        def post(self,*args,**kwargs):
+            if not hasattr(local,'session'): local.session=requests.Session()
+            event=dict(rows=len(json.loads(kwargs['json']['messages'][1]['content'])))
+            start=time.perf_counter()
+            try:
+                if mock:
+                    response=requests.Response()
+                    response.status_code=200
+                    rows=[dict(id=i,zh='测试') for i in range(event['rows'])]
+                    response._content=json.dumps(dict(choices=[dict(message=dict(content=json.dumps(dict(rows=rows))))])).encode()
+                else:
+                    kwargs.update(timeout=(5,120),allow_redirects=False)
+                    response=local.session.post(*args,**kwargs)
+                event['status']=response.status_code
+                if response.ok:
+                    body=response.json()
+                    event.update(usage=body.get('usage'),timings=body.get('timings'),finish=body['choices'][0].get('finish_reason'))
+                return response
+            finally:
+                event['sec']=round(time.perf_counter()-start,4)
+                trace.append(event)
+    env['_get_http_session']=Meter
+    dest=Path(folder)/('tsw-'+('mock-' if mock else '')+datetime.now().strftime('%Y%m%d-%H%M%S-%f'))
+    dest.mkdir(exist_ok=False,parents=True)
+    print('Results:',dest)
+    gpu=[]
+    def collect():
+        try:
+            while not stop.is_set():
+                val=subprocess.check_output(['nvidia-smi','--query-gpu=utilization.gpu,utilization.memory,memory.used,power.draw','--format=csv,noheader,nounits'],timeout=4,text=True)
+                gpu.append([round(time.perf_counter()-start,2),val.strip().splitlines()[0]])
+                stop.wait(2)
+        except Exception as exc:
+            print('GPU monitoring unavailable:',exc)
+    def save(name,obj):
+        (dest/name).write_text(json.dumps(obj,ensure_ascii=False,indent=1),encoding='utf8')
+    for stage,count in [('station',stations),('general',general)]:
+        if not count: continue
+        st=stage=='station'
+        ids=plan['station_queue' if st else 'individual_queue'][:]
+        if not st: ids.sort(key=lambda k:hashlib.sha256(k.encode()).digest())
+        ids=ids[:count]
+        if not ids: continue
+        prompt=env['SYSTEM_STATION' if st else 'SYSTEM_GENERAL']
+        def source(k):
+            return plan['station_texts'][k] if st else strings[plan['item_meta'][k][0]]['s']
+        def build(k,pos):
+            s=source(k)
+            if st: reg,pak,ctx=plan['station_scopes'][k]
+            else:
+                sid,pak,reg,ctx,_=plan['item_meta'][k]
+                if env['is_passenger_vehicle_card'](s): ctx+=' | Passenger EMU/DMU'
+            masked,saved=env['mask_protected'](s)
+            row=dict(id=pos,ctx=ctx,src=masked)
+            if not st and use_de and strings[sid].get('de'): row['ref']=strings[sid]['de']
+            terms=plan['match_terms_for'](masked,reg,pak)
+            if terms: row['terms']=terms
+            return row,saved
+        def validate(k,zh,saved):
+            z=env['unmask_protected'](zh,saved)
+            if not z:return None
+            z=env['normalize_zh_punctuation'](source(k),z)
+            return z if not env['_blocked_pair'](source(k),z) and env['is_acceptable_translation'](source(k),z,mode=stage) else None
+        batches=list(env['make_batches'](ids,build,env.get('STATION_BATCH_ROWS',20) if st else env.get('BATCH_ROWS',10),max_chars=chars))
+        def run(batch):
+            return env['translate_with_bisect'](batch,build,validate,prompt,url,model,{},
+                   feedback_fn=lambda k,z:env['describe_defects'](source(k),z))
+        if not mock:
+            env['llm_translate_batch']([build(ids[0],0)[0]],prompt,url,model,{})
+        trace.clear()
+        gpu.clear()
+        stop=threading.Event()
+        start=time.perf_counter()
+        m=threading.Thread(target=collect,daemon=True)
+        if not mock:m.start()
+        answers={}
+        try:
+            with ThreadPoolExecutor(max_workers=slots) as pool:
+                for result in pool.map(run,batches): answers.update(result)
+        finally:
+            elapsed=time.perf_counter()-start
+            stop.set()
+            if not mock:m.join(timeout=5)
+            save(stage+'-http.json',trace)
+            save(stage+'-gpu.json',gpu)
+        times=sorted(e['sec'] for e in trace)
+        toks=[(e.get('usage') or {}).get('completion_tokens') for e in trace]
+        metrics=dict(stage=stage,mock=mock,model=model,slots=slots,chars=chars,de=use_de,
+            n=len(ids),passed=len(answers),elapsed_s=round(elapsed,2),passed_per_s=round(len(answers)/elapsed,3),
+            batches=len(batches),http=len(trace),calls_per_batch=round(len(trace)/len(batches),3),
+            submitted_rows=sum(e['rows'] for e in trace),p95_s=times[max(0,(len(times)*95+99)//100-1)],
+            finish=dict(Counter(str(e.get('finish')) for e in trace)),
+            generated_tps=round(sum(toks)/elapsed,2) if all(isinstance(x,int) for x in toks) else None,
+            inputs_sha=hashlib.sha256(json.dumps([build(k,0)[0] for k in ids],sort_keys=True).encode()).hexdigest())
+        save(stage+'-summary.json',metrics)
+        save(stage+'-samples.json',[dict(work_id=k,src=source(k),zh=answers.get(k)) for k in ids])
+        print(metrics,flush=True)
+    return dest
+
+
+def best_profile(folders):
+    """Compare only identical inputs and weights. Gate by completion, then useful throughput."""
+    import json
+    choices = []
+    reference = None
+    for folder in folders:
+        rows = [json.loads(p.read_text(encoding='utf8')) for p in sorted(folder.glob('*-summary.json'))]
+        if not rows or any(r['mock'] for r in rows):
+            continue
+        identity = [(r['model'], r['inputs_sha']) for r in rows]
+        if reference is None:
+            reference = identity
+        if identity != reference or any(r['passed'] < 0.90*r['n'] for r in rows):
+            continue
+        succeeded = sum(r['passed'] for r in rows)
+        seconds = sum(r['elapsed_s'] for r in rows)
+        choices.append(dict(slots=rows[0]['slots'], chars=rows[0]['chars'],
+                            passed_per_s=round(succeeded/max(0.001,seconds),3), model=rows[0]['model']))
+    return max(choices,key=lambda c:c['passed_per_s'],default=None)
+
+
+def sweep(runtime,data,url,model,capacity,profiles,folder,stations=96,general=48):
+    import json
+    folders = []
+    for slots,chars in profiles:
+        if slots<=capacity:
+            folders.append(tsw_bench(runtime,data,url,model,slots,chars,stations,general,folder=folder))
+    best = best_profile(folders)
+    (folder/'winner.json').write_text(json.dumps(best or {},indent=2),encoding='utf8')
+    print('通过率至少 90% 的最快配置',best)
+    return best

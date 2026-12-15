@@ -1,6 +1,7 @@
 import argparse
 import csv
 import ctypes
+import hashlib
 import io
 import json
 import os
@@ -14,6 +15,9 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from locres import asset_text, native_hash, patch_culture_invariant_ftext, read
+from official_sources import build_reference, resolve_fixes
+from rail_terms import build_terms
+from filter_official import dump_csv
 from text_ops import HAN, TOKEN, is_translatable, text_sha16
 
 ROOT = Path(__file__).resolve().parent
@@ -292,10 +296,15 @@ def main(argv=None):
     parser.add_argument('--mode', choices=('all', 'dlc', 'mods'), default='all', help='Extraction scope (default: all)')
     parser.add_argument('--dlc-scope', choices=('missing-and-fixes', 'all-gaps'), default='missing-and-fixes',
                         help='DLC selection scope: unlocalized tables + official-fix/stale keys, or all official gaps')
-    parser.add_argument('--fix-ref-dir', type=Path, default=ROOT.parent / 'tswloc' / 'dist',
+    parser.add_argument('--fix-ref-dir', type=Path,
                         help='Optional reference .locres tree used strictly to locate known-bad official keys')
     parser.add_argument('--no-fix-ref', action='store_true', help='Disable locating official-fix keys from --fix-ref-dir')
     parser.add_argument('--no-binary-patches', action='store_true', help='Disable generating embedded CultureInvariant .uasset/.uexp patches')
+    parser.add_argument('--fix-manifest', type=Path, default=ROOT/'official_fixes.json')
+    parser.add_argument('--reference-policy', type=Path, default=ROOT/'reference_policy.json')
+    parser.add_argument('--no-stock-fixes', action='store_true', help='禁用内置逐键官翻修正，仍保留来源过滤')
+    parser.add_argument('--key-decisions', type=Path, default=ROOT/'key_decisions.csv')
+    parser.add_argument('--reports', type=Path, help='诊断输出目录，默认在输入 ZIP 旁新建同名目录')
     parser.add_argument('--diff-against', type=Path, default=None, help='Optional prior input ZIP to compute removed/added tables')
     parser.add_argument('--only-mods', nargs='+', metavar='MOD', help='Extract only matching Mod PAKs (implies mods_delta)')
     parser.add_argument('--changed-mods', action='store_true', help='Extract only newly added or modified Mod PAKs since last snapshot')
@@ -333,6 +342,8 @@ def main(argv=None):
         }[bundle_mode]
         out_zip = OUTPUT_DIR / default_name
     out_zip.parent.mkdir(parents=True, exist_ok=True)
+    reports = args.reports or out_zip.with_suffix('.reports')
+    reports.mkdir(parents=True, exist_ok=True)
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
     if not REPAK.is_file():
@@ -469,28 +480,32 @@ def main(argv=None):
                         bad_official_pairs.add((text_sha16(src), old_t))
         slot_classification[slot] = (is_unlocalized, fix_keys)
 
-    # Build Official TSW7 Exact-Text Memory (zero third-party reuse; exclude known-bad fix_keys)
+    policy = json.loads(args.reference_policy.read_text(encoding='utf-8'))
+    exact_fixes, fix_audit = ({}, []) if args.no_stock_fixes else resolve_fixes(
+        args.fix_manifest, dlc_catalog, dlc_owners, LOCALES)
+    dump_csv(reports/'fix_keys.csv', ['state','pak','slot','key','hash','source','previous','translation','reason'], fix_audit)
+    # Never promote an ambiguous translation by eliminating other variants.
     official_mem_candidates: dict[str, set[str]] = defaultdict(set)
     for cat in (dlc_catalog, core_tables):
         for slot, tables in cat.items():
             en = select_locales(tables, LOCALES[:3])
             zh = select_locales(tables, LOCALES[3:])
-            fix_k = slot_classification.get(slot, (False, set()))[1]
             for k, (h, src) in en.items():
-                if k in fix_k:
-                    continue
                 oz = zh.get(k)
-                if oz and oz[0] == h and HAN.search(oz[1]) and TOKEN.findall(src) == TOKEN.findall(oz[1]):
-                    if (text_sha16(src), oz[1]) in bad_official_pairs:
-                        continue
+                if src.strip() and oz and oz[0] == h and HAN.search(oz[1]) and TOKEN.findall(src) == TOKEN.findall(oz[1]):
                     official_mem_candidates[src].add(oz[1])
 
     official_memory = {
         text_sha16(src): next(iter(choices))
         for src, choices in official_mem_candidates.items()
         if len(choices) == 1
+        and (text_sha16(src), next(iter(choices))) not in bad_official_pairs
     }
 
+    official_memory, reference_summary = build_reference(
+        reports, dlc_catalog, core_tables, dlc_owners, select_locales, LOCALES,
+        slot_classification, official_memory, exact_fixes, policy, keep_db=include_dlc)
+    print('官中筛选', reference_summary['memory'], flush=True)
     strings_map: dict[str, dict] = {}
 
     def _extract_ns(key_str: str, pak_name: str) -> str:
@@ -525,6 +540,7 @@ def main(argv=None):
     dlc_tables_out: dict[str, dict] = {}
     dlc_report: list[dict] = []
 
+    recovered = []
     if include_dlc:
         no_zh_paks: set[str] = set()
         pak_to_slots: dict[str, list[str]] = defaultdict(list)
@@ -543,14 +559,21 @@ def main(argv=None):
                 continue
             uexps = [
                 p for p in pak_paths_map[pak]
-                if p.endswith('.uexp') and DLC_UNLISTED_TEXT.search(p) and not EXCLUDE_ASSET.search(p)
+                if p.endswith('.uexp') and not EXCLUDE_ASSET.search(p)
+                and (DLC_UNLISTED_TEXT.search(p) or (
+                    pak_stem.removeprefix('TS2Prototype-WindowsNoEditor-') in {
+                        'BRClass90Freight','BRClass805','ECWClass171','GWRHSTFarewellRailtour',
+                        'BR145Expert','LiberecStaraPaka','WCMLTrentValleyCreweMiltonKeynes_2'}
+                    and re.search(r'/(Journey|Training|Tutorials?|Scenarios?|Gameplay|ServiceMode)/|/RVM_[^/]+\.uexp$', p, re.I)
+                    and '/Models/' not in p and 'DataTrack' not in p
+                ))
             ]
             if uexps:
                 unlisted_tasks.append((pak, uexps))
 
         def scan_dlc_unlisted(task):
             pak, uexps = task
-            root = unpack_selected(pak, 'DLC', uexps, force=args.force_rescan)
+            root = unpack_selected(pak, 'DLC', uexps)
             found = []
             for rel_str in uexps:
                 data = (root / rel_str).read_bytes()
@@ -568,12 +591,23 @@ def main(argv=None):
                         continue
                     gameplay_slot = next((s for s in slots if s.endswith('_Gameplay.locres')), None)
                     default_slot = next((s for s in slots if not s.endswith('_Gameplay.locres')), slots[0])
+                    variants = defaultdict(set)
+                    for _, k, s in found:
+                        variants[k].add(s)
                     seen_keys = set()
                     for rel_str, key, source in found:
                         if key in seen_keys:
                             continue
                         seen_keys.add(key)
-                        target_slot = gameplay_slot if (gameplay_slot and any(t in rel_str for t in ('/Timetable', '/Scenario', '/Tutorial', '/Training'))) else default_slot
+                        plugin = rel_str.partition('/Content/')[0]
+                        direct = [s for s in slots if s.startswith(plugin + '/Content/')]
+                        target_slot = direct[0] if len(direct) == 1 else (
+                            gameplay_slot if gameplay_slot and re.search('/(Timetable|Scenario|Tutorial|Training|Gameplay)', rel_str)
+                            else default_slot)
+                        if len(variants[key]) != 1:
+                            recovered.append([pak_stem, rel_str, target_slot, key, native_hash(source), source, 'ambiguous'])
+                            continue
+                        recovered.append([pak_stem, rel_str, target_slot, key, native_hash(source), source, 'recovered'])
                         unlisted_by_slot[target_slot].append((key, native_hash(source), source))
 
         for slot, tables in sorted(dlc_catalog.items()):
@@ -587,8 +621,11 @@ def main(argv=None):
 
             for key, (h, source) in en.items():
                 oz = zh.get(key)
-                if key in fix_keys:
-                    german = de_tbl.get(key, (0, ''))[1]
+                if (slot, key) in exact_fixes:
+                    entries_out.append([key, h, exact_fixes[slot,key], None])
+                    counts['stock_corrected'] += 1
+                elif key in fix_keys:
+                    german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
                     sid = register_string(source, 'dlc', pak_name, german, key)
                     entries_out.append([key, h, None, sid])
                     counts['fix_keys'] += 1
@@ -600,7 +637,7 @@ def main(argv=None):
                     entries_out.append([key, h, source, None])
                     counts['literal'] += 1
                 elif is_unlocalized or args.dlc_scope == 'all-gaps' or (oz is not None and oz[0] != h):
-                    german = de_tbl.get(key, (0, ''))[1]
+                    german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
                     sid = register_string(source, 'dlc', pak_name, german, key)
                     entries_out.append([key, h, None, sid])
                     counts['pending'] += 1
@@ -623,12 +660,16 @@ def main(argv=None):
                 counts['unlisted_recovered'] += 1
                 counts['pending'] += 1
 
-            if counts['pending'] > 0:
+            if counts['stock_corrected'] and not counts['pending']:
+                # A correction-only table must retain exactly the shipped Chinese key set.
+                entries_out = [[key, h, exact_fixes.get((slot, key), text), None]
+                               for key, (h, text) in zh.items()]
+            if counts['pending'] > 0 or counts['stock_corrected']:
                 dlc_tables_out[slot] = {'pak': pak_name, 'entries': entries_out}
 
             table_type = (
                 'unlocalized' if is_unlocalized
-                else 'official_fix' if counts['fix_keys'] > 0
+                else 'official_fix' if counts['fix_keys'] or counts['stock_corrected']
                 else 'official_stale' if counts['pending'] > 0
                 else 'official_ok'
             )
@@ -639,10 +680,35 @@ def main(argv=None):
                 'source_keys': len(en),
                 'official_zh': counts['official_zh'],
                 'literal': counts['literal'],
-                'fix_keys': counts['fix_keys'],
+                'fix_keys': counts['fix_keys'] + counts['stock_corrected'],
+                'stock_corrected': counts['stock_corrected'],
+                'skipped_gap': counts['official_skipped_gap'],
                 'unlisted_recovered': counts['unlisted_recovered'],
                 'pending': counts['pending'],
             })
+
+    # Bind label exceptions to actual pending occurrences, never a global word.
+    decisions = []
+    if include_dlc:
+        with args.key_decisions.open(encoding='utf-8-sig', newline='') as f:
+            for row in csv.DictReader(f):
+                slot, key = row['slot'], row['key']
+                table = dlc_tables_out.get(slot, {})
+                valid = any(
+                    k == key and h == int(row['hash']) and sid and strings_map[sid]['s'] == row['source']
+                    for k,h,_,sid in table.get('entries', ()))
+                if (row['action'] not in ('preserve','translate') or not row['zh'].strip()
+                        or (row['action'] == 'preserve' and row['zh'] != row['source'])
+                        or TOKEN.findall(row['source']) != TOKEN.findall(row['zh'])):
+                    raise ValueError(f'Invalid label decision: {key}')
+                applied = valid and table.get('pak') == row['pak'] and row['scope'] == 'dlc'
+                if applied:
+                    locks = table.setdefault('key_edits', {})
+                    if key in locks:
+                        raise ValueError(f'Duplicate label decision: {key}')
+                    locks[key] = [int(row['hash']), row['source'], row['zh'], row['action']]
+                decisions.append(['apply' if applied else 'review', *row.values()])
+        dump_csv(reports/'key_decisions.csv', ['state','scope','pak','slot','key','hash','source','zh','action'], decisions)
 
     # 6. Process Mods (full or delta)
     mod_tables_out = {
@@ -669,7 +735,7 @@ def main(argv=None):
             if slot in dlc_tables_out or not slot.startswith('TS2Prototype/Plugins/DLC/'):
                 continue
             is_unlocalized, fix_keys = slot_classification.get(slot, (True, set()))
-            if is_unlocalized or fix_keys:
+            if is_unlocalized or fix_keys or any(s == slot for s, k in exact_fixes):
                 continue
             en = select_locales(tables, LOCALES[:3])
             zh = select_locales(tables, LOCALES[3:])
@@ -834,7 +900,7 @@ def main(argv=None):
                         rows.append([key, h, source, None])
                         counts['literal'] += 1
                     else:
-                        german = de_tbl.get(key, (0, ''))[1]
+                        german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
                         sid = register_string(source, 'mod', mod_name, german, key)
                         rows.append([key, h, None, sid])
                         pending_here += 1
@@ -876,6 +942,7 @@ def main(argv=None):
 
     # 7. Write reports and content-addressed ZIP
     binary_patches: dict[str, bytes] = {}
+    binary_sources = {}
     if include_dlc and not args.no_binary_patches:
         for asset_base, old_ascii, new_zh in DLC_BINARY_PATCH_SPECS:
             uasset_rel = f'{asset_base}.uasset'
@@ -886,7 +953,7 @@ def main(argv=None):
             )
             if owner is None:
                 continue
-            root = unpack_selected(owner, 'DLC', [uasset_rel, uexp_rel], force=args.force_rescan)
+            root = unpack_selected(owner, 'DLC', [uasset_rel, uexp_rel])
             try:
                 new_uasset, new_uexp = patch_culture_invariant_ftext(
                     (root / uasset_rel).read_bytes(),
@@ -899,11 +966,16 @@ def main(argv=None):
                 continue
             binary_patches[uasset_rel] = new_uasset
             binary_patches[uexp_rel] = new_uexp
-            print(f'Prepared embedded DLC binary patch: {asset_base} ({old_ascii!r} -> {new_zh!r})', flush=True)
+            for rel in (uasset_rel, uexp_rel):
+                binary_sources[rel] = dict(pak=owner.stem.removeprefix('TS2Prototype-WindowsNoEditor-'),
+                                           original_sha256=hashlib.sha256((root / rel).read_bytes()).hexdigest())
+            print(f'Prepared optional DLC binary patch: {asset_base} ({old_ascii!r} -> {new_zh!r})', flush=True)
 
     glossary = load_glossary()
     curated_overrides = load_curated_overrides()
     tiered_dictionaries = load_tiered_dictionaries()
+    term_summary = build_terms(reports, strings_map, tiered_dictionaries, include_dlc)
+    print('专业词典',term_summary,flush=True)
     diff_summary = None
     if args.diff_against and args.diff_against.is_file():
         with ZipFile(args.diff_against) as old_zf:
@@ -918,6 +990,10 @@ def main(argv=None):
 
     meta = {
         'schema': 2,
+        'reference_v4': reference_summary,
+        'binary_mode': 'separate' if binary_patches else 'none',
+        'binary_sources': binary_sources,
+        'rail_terms': term_summary,
         'bundle_mode': bundle_mode,
         'dlc_scope': args.dlc_scope,
         'created_at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
@@ -948,16 +1024,22 @@ def main(argv=None):
         zip_write_json(archive, 'official_memory.json', official_memory)
         zip_write_json(archive, 'strings.json', strings_map)
         zip_write_json(archive, 'dlc_tables.json', dlc_tables_out)
+        if include_dlc:
+            zip_write_json(archive, 'stock_fixes.json', [row for row in fix_audit if row[0] == 'apply'])
         zip_write_json(archive, 'mod_tables.json', mod_tables_out)
         for rel_path, raw_bytes in sorted(binary_patches.items()):
             archive.writestr(ZipInfo(f'binary_patches/{rel_path}'), raw_bytes, compress_type=ZIP_DEFLATED)
 
+    report_dir = out_zip.parent if args.reports else OUTPUT_DIR
+    report_dir.mkdir(parents=True, exist_ok=True)
     if dlc_report:
-        (OUTPUT_DIR / 'DLC-report.csv').write_bytes(
+        dump_csv(reports/'recovered.csv', ['pak','asset','slot','key','hash','source','state'], recovered)
+        (reports/'DLC-report.csv').write_bytes(csv_bytes(list(dlc_report[0].keys()), dlc_report))
+        (report_dir / 'DLC-report.csv').write_bytes(
             csv_bytes(list(dlc_report[0].keys()), dlc_report)
         )
     if mod_report:
-        (OUTPUT_DIR / 'Mod-report.csv').write_bytes(
+        (report_dir / 'Mod-report.csv').write_bytes(
             csv_bytes(list(mod_report[0].keys()), mod_report)
         )
 

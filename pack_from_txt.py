@@ -51,6 +51,7 @@ def pack_from_txt(
     only_touched: bool = False,
     strict: bool = False,
     use_official: bool = True,
+    overrides: Path | None = None,
     repak_bin: Path | None = None,
 ) -> dict:
     """Build TSW7-ZH-DLC.pak and/or TSW7-ZH-Mods.pak directly from filled EN:/ZH: TXT files without GPU."""
@@ -121,7 +122,7 @@ def pack_from_txt(
     non_conflicting = {src: vals[0] for src, vals in global_vals.items() if len(vals) == 1}
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    manual_out_csv = out_dir / 'manual_overrides.csv'
+    manual_out_csv = out_dir / 'unique_candidates.csv'
     buf = io.StringIO(newline='')
     w = csv.DictWriter(buf, ['source', 'zh'])
     w.writeheader()
@@ -159,22 +160,39 @@ def pack_from_txt(
         ns = audit_repair._load_colab_namespace(
             ws, input_zip.name, 'local-txt', scope=effective_scope, reuse_drive_tm=True,
         )
-        ns['AUTO_HEAL_DRIVE_TM'] = False
+        ns['META'] = meta
+        ns['SEPARATE_ASSETS'] = meta.get('binary_mode') == 'separate'
         ns['ZIP_CURATED_OVERRIDES'] = zip_curated
         ns['ZIP_DICTIONARIES'] = zip_dictionaries
         ns['DLC_BINARY_PATCHES'] = dlc_binary_patches
         ns['BUILTIN_TERM_OVERRIDES'] = ns['load_curated_overrides']()
         ns['TIERED_DICTIONARIES'] = ns['load_tiered_dictionaries']()
 
-        # Seed workspace manual_overrides.csv & scoped ai_tm.jsonl
-        (ws / 'library' / 'manual_overrides.csv').write_bytes(manual_out_csv.read_bytes())
-        tm_rows = []
-        for _sc, pak_name, src, zh in per_pak_pairs:
-            sid = text_ops.text_sha16(src)
-            tm_k = ns['tm_key_for_item'](sid, src, pak_name)
-            tm_rows.append({'k': tm_k, 'sid': sid, 'ctx': pak_name, 's': src, 'zh': zh, 'run': 'local-txt'})
-        if tm_rows:
-            ns['append_jsonl_tm'](ns['AI_TM_PATH'], tm_rows, force_sync=True)
+        # TXT is scoped input for this build, never a global manual override or AI memory.
+        if overrides:
+            shutil.copyfile(overrides, ws/'library'/'scoped_overrides.csv')
+        scoped = ns['TXT_CANDIDATES'] = {}
+        rejected = []
+        valid_targets = dict(zip(('dlc','mod'), export_pending._collect_pak_sids(dlc_tables,mod_tables,strings)))
+        for kind, pak_name, src, zh in per_pak_pairs:
+            if text_ops.text_sha16(src) not in valid_targets.get(kind, {}).get(pak_name, set()):
+                rejected.append((kind,pak_name,src,zh,'unknown_target'))
+                continue
+            # Restore boundary control characters missing from line-based imports.
+            if not text_ops.is_valid_translation(src, zh):
+                zh = src[:len(src)-len(src.lstrip())] + zh.strip() + src[len(src.rstrip()):]
+            if not text_ops.is_valid_translation(src, zh) or ns['_blocked_pair'](src, zh):
+                rejected.append((kind,pak_name,src,zh,'invalid_or_blocked'))
+                continue
+            ident = (kind,pak_name,src)
+            if scoped.setdefault(ident, zh) != zh:
+                raise ValueError(f'同一包内有冲突，请用逐键定稿表处理: {ident}')
+        with (out_dir/'txt_rejected.csv').open('w', encoding='utf-8-sig',newline='') as f:
+            w = csv.writer(f)
+            w.writerow(['scope','pak','source','zh','reason'])
+            w.writerows(rejected)
+        if strict and rejected:
+            raise ValueError(f'有 {len(rejected)} 条未通过导入校验，详见 txt_rejected.csv')
 
         # Stage optional fallback .pak imports
         use_imports = False
@@ -213,6 +231,7 @@ def pack_from_txt(
             final_paks.append(dst)
 
         review_dst = out_dir / 'review_report.csv'
+        shutil.copy2(ws / 'outputs' / 'fallback.csv', out_dir / 'fallback.csv')
         review_src = ws / 'outputs' / 'review_report.csv'
         if review_src.is_file():
             shutil.copy2(review_src, review_dst)
@@ -222,7 +241,7 @@ def pack_from_txt(
     print(
         f'本地 TXT 打包完成: {[p.name for p in final_paks]} -> {out_dir}\n'
         f'  读取已填 ZH: {filled_count:,} 条（去重 {len(non_conflicting):,} 条，跨文件分歧保留分包隔离 {len(conflicts):,} 条）\n'
-        f'  已保存可复用词典: {manual_out_csv}'
+        f'  跨包无分歧候选清单（不自动复用）: {manual_out_csv}，拒收 {len(rejected)} 条'
     )
     return {
         'built_paks': final_paks,
@@ -240,7 +259,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description='TSW7 本地免 GPU 按已填 TXT 直接打包 .pak 工具')
     parser.add_argument('--input', type=Path, default=DEFAULT_INPUT, help='extract_pack.py 生成的输入 ZIP 路径')
     parser.add_argument('--txt-dir', type=Path, default=DEFAULT_TXT_DIR, help='含 txt_by_dlc/ 与 txt_by_mod/ 的目录，或单个 .txt 文件')
-    parser.add_argument('--out-dir', type=Path, default=DEFAULT_OUT_DIR, help='输出的 .pak 与 manual_overrides.csv 目录')
+    parser.add_argument('--out-dir', type=Path, default=DEFAULT_OUT_DIR, help='输出 .pak 与导入报告目录')
+    parser.add_argument('--overrides', type=Path, help='按包或逐键定稿 CSV')
     parser.add_argument('--scope', default='all', choices=['all', 'dlc', 'mods'], help='打包范围（默认 all）')
     parser.add_argument('--import-pak', action='append', type=Path, default=[], help='可选作为底座复用的已有 .pak（可多次传入）')
     parser.add_argument('--imports-dir', type=Path, default=None, help='可选包含底座复用 .pak 的目录')
@@ -260,6 +280,7 @@ def main(argv=None):
         only_touched=args.only_touched,
         strict=args.strict,
         use_official=not args.no_official,
+        overrides=args.overrides,
         repak_bin=args.repak,
     )
 
