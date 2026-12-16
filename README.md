@@ -55,6 +55,25 @@ python studio.py plan --mode 4060 --pak BRClass805
 
 同一包内只差大小写的英式车次情景标题会共用译文，相应的情景引用也随之更新。若包内同一车次只有一个标题和一段可匹配的说明，会将该说明作为语境。USE_GERMAN_REF 默认 auto，仅在短标题和易混铁路词上提供德语参考。预览会显示实际发送的参考文本。程序通过后仍需抽查站名、行车指令和车型。
 
+### 第 5a 节结束时回读缓存报 UnicodeDecodeError
+
+如果旧版在 load_jsonl_tm 报错，请保留当前会话、输入和 RUN_TAG，暂停其他写入同一份记忆的任务。在原 Notebook 新建代码格，运行下面的代码，只选择本仓库的 [recover_colab.py](recover_colab.py)。
+
+~~~python
+import sys
+_tsw_saved_tb = (globals().get('_tsw_saved_tb') or getattr(sys, 'last_traceback', None)
+                 or getattr(getattr(sys, 'last_exc', None), '__traceback__', None))
+from google.colab import files
+_repair = files.upload()
+exec(_repair['recover_colab.py'], globals())
+~~~
+
+脚本先把原文件按字节备份到 library/recovery-随机编号，再隔离无法解析的行。若能找到与输入、批次和会话匹配的异常现场，会从内存补回当前批次缺失且通过校验的站名和独立译文。会话已丢失时只能使用磁盘记录，需先在相同配置下加载输入。脚本只做恢复和核对，不调用模型。
+
+查看“恢复核对完成”和 outputs/audit_recovery.csv。待补为零直接运行 5b，少量缺口运行 5a 后再运行 5b。若缺口远超上次未通过数，先检查输入、RUN_TAG、RESUME_CURRENT_RUN 和备份，不要直接全量重跑。
+
+新版对翻译记忆和审校进度按行严格解码并报告损坏行号。Drive 翻译阶段结束时从挂载目录回读核对，缺失的记录从本阶段内存补写一次。若仍失败，先保留会话并检查 Drive 连接，未同步的本地暂存文件会随运行时销毁而丢失。
+
 ### Windows 4060 Laptop
 
 ~~~powershell

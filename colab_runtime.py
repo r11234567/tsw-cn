@@ -392,8 +392,59 @@ def _tm_spool_path(path: Path) -> Path:
     return spool_dir / f'{path_tag}_{path.name}'
 
 
+def _iter_jsonl_tm_records(path: Path, damaged=None):
+    """Decode one physical line at a time. Never insert replacement characters."""
+    bad = [] if damaged is None else damaged
+    with path.open('rb') as f:
+        for line_number, raw in enumerate(f, 1):
+            if not raw.strip():
+                continue
+            try:
+                record = json.loads(raw.decode('utf-8-sig'))
+                if (not isinstance(record, dict) or not isinstance(record.get('k'), str)
+                        or not record['k'] or any(not isinstance(record.get(key, ''), str)
+                                                 for key in ('sid', 's'))):
+                    raise ValueError('invalid TM record')
+                # JSON can contain escaped, unpaired surrogates even with valid UTF-8.
+                if b'\\u' in raw:
+                    json.dumps(record, ensure_ascii=False).encode('utf-8')
+            except (ValueError, RecursionError):
+                bad.append(line_number)
+                continue
+            yield record
+    if bad:
+        print(f'[缓存恢复] {path.name} 跳过 {len(bad)} 条损坏记录，前十个行号 {bad[:10]}。')
+
+
+def _append_tm_bytes(path: Path, payload: bytes) -> None:
+    """Keep the first new record separate from a truncated or unterminated tail."""
+    if not payload:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('a+b') as f:
+        if f.seek(0, 2):
+            f.seek(-1, 2)
+            if f.read(1) != b'\n':
+                payload = b'\n' + payload
+        f.write(payload)
+
+
+def _replace_tm_lines(path: Path, lines: list[str]) -> None:
+    _rotate_backup_file(path)
+    if path.with_suffix('.jsonl.bak').read_bytes() != path.read_bytes():
+        raise IOError(f'备份不一致，停止整理 {path}')
+    tmp = path.with_suffix('.jsonl.tmp')
+    data = (('\n'.join(lines) + '\n') if lines else '').encode('utf-8')
+    tmp.write_bytes(data)
+    if tmp.read_bytes() != data:
+        raise IOError(f'临时文件校验失败，保留原文件 {path}')
+    tmp.replace(path)
+    if path.read_bytes() != data:
+        raise IOError(f'整理后回读失败，请检查备份 {path}.bak')
+
+
 def flush_jsonl_tm(path: Path | None = None) -> None:
-    """Flush disk-spooled Drive TM records atomically (recovering any crash-leftover .spool/.flushing files)."""
+    """Drain old .flushing files before newer batches, retaining damaged spool bytes."""
     with _DRIVE_SYNC_LOCK:
         if path is not None:
             targets = [path]
@@ -419,12 +470,18 @@ def flush_jsonl_tm(path: Path | None = None) -> None:
             def _drain_flushing() -> None:
                 if not flushing.is_file():
                     return
-                payload = flushing.read_text(encoding='utf-8')
-                if payload:
+                damaged = []
+                payload = b''.join((json.dumps(rec, ensure_ascii=False) + '\n').encode('utf-8')
+                                   for rec in _iter_jsonl_tm_records(flushing, damaged))
+                if damaged:
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    with target.open('a', encoding='utf-8') as f:
-                        f.write(payload)
-                        f.flush()
+                    backup = target.with_name(f'{target.name}.{time.time_ns()}.spool.bak')
+                    shutil.copyfile(flushing, backup)
+                    if backup.read_bytes() != flushing.read_bytes():
+                        raise IOError(f'缓存暂存文件备份失败 {flushing}')
+                    print('[缓存恢复] 原始暂存文件已备份', backup)
+                if payload:
+                    _append_tm_bytes(target, payload)
                     with _TM_LOCK:
                         _LAST_TM_FLUSH[target] = time.monotonic()
                 flushing.unlink()
@@ -447,26 +504,17 @@ def prune_library_to_current(strings: dict, tm_path: Path | None = None) -> int:
         return 0
     kept_lines = []
     removed = 0
-    raw_lines = target.read_text(encoding='utf-8').splitlines()
-    for line in raw_lines:
-        s = line.strip()
-        if not s:
-            continue
-        try:
-            rec = json.loads(s)
-        except Exception:
-            continue
+    damaged = []
+    for rec in _iter_jsonl_tm_records(target, damaged):
         raw_k = rec.get('k', '')
         base_sid = rec.get('sid') or (raw_k.split('::', 1)[1] if isinstance(raw_k, str) and '::' in raw_k else raw_k)
         if base_sid in strings:
-            kept_lines.append(s)
+            kept_lines.append(json.dumps(rec, ensure_ascii=False))
         else:
             removed += 1
-    if removed:
-        _rotate_backup_file(target)
-        tmp = target.with_suffix('.jsonl.tmp')
-        tmp.write_text(('\n'.join(kept_lines) + '\n') if kept_lines else '', encoding='utf-8')
-        tmp.replace(target)
+    if removed or (damaged and kept_lines):
+        _replace_tm_lines(target, kept_lines)
+        removed += len(damaged)
     return removed
 
 
@@ -476,14 +524,8 @@ def _rewrite_clean_jsonl(path: Path, keep_fn) -> int:
         return 0
     latest: dict[tuple[str, str], dict] = {}
     total_valid_lines = 0
-    for line in path.read_text(encoding='utf-8').splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        try:
-            rec = json.loads(s)
-        except Exception:
-            continue
+    damaged = []
+    for rec in _iter_jsonl_tm_records(path, damaged):
         k = rec.get('k')
         if not isinstance(k, str) or not k:
             continue
@@ -498,11 +540,9 @@ def _rewrite_clean_jsonl(path: Path, keep_fn) -> int:
         if keep_fn(rec):
             kept_lines.append(json.dumps(rec, ensure_ascii=False))
     removed = max(0, total_valid_lines - len(kept_lines))
-    if removed:
-        _rotate_backup_file(path)
-        tmp = path.with_suffix('.jsonl.tmp')
-        tmp.write_text(('\n'.join(kept_lines) + '\n') if kept_lines else '', encoding='utf-8')
-        tmp.replace(path)
+    if removed or (damaged and kept_lines):
+        _replace_tm_lines(path, kept_lines)
+        removed += len(damaged)
     return removed
 
 
@@ -630,52 +670,77 @@ def load_jsonl_tm(path: Path, run_tag: str, session_id: str) -> tuple[dict[str, 
     all_hist, cur_run, cur_sess = {}, {}, {}
     if not path.is_file():
         return all_hist, cur_run, cur_sess
-    with path.open(encoding='utf-8') as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-                k = rec.get('k')
-                zh = rec.get('zh')
-                if not isinstance(k, str) or not isinstance(zh, str) or not zh.strip():
-                    continue
-                all_hist[k] = zh
-                if rec.get('run') == run_tag:
-                    cur_run[k] = zh
-                if rec.get('sess') == session_id:
-                    cur_sess[k] = zh
-            except Exception:
-                continue
+    for rec in _iter_jsonl_tm_records(path):
+        k = rec.get('k')
+        zh = rec.get('zh')
+        if not isinstance(k, str) or not isinstance(zh, str) or not zh.strip():
+            continue
+        all_hist[k] = zh
+        if rec.get('run') == run_tag:
+            cur_run[k] = zh
+        if rec.get('sess') == session_id:
+            cur_sess[k] = zh
     return all_hist, cur_run, cur_sess
 
 
 def append_jsonl_tm(path: Path, records: list[dict], *, force_sync: bool = False) -> None:
     if not records:
         return
-    lines = [json.dumps(rec, ensure_ascii=False) + '\n' for rec in records]
+    payload = ''.join(json.dumps(rec, ensure_ascii=False) + '\n' for rec in records).encode('utf-8')
     if not _is_drive_fuse_path(path):
         with _TM_LOCK:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open('a', encoding='utf-8') as f:
-                f.writelines(lines)
-                f.flush()
+            _append_tm_bytes(path, payload)
         return
 
     should_flush = force_sync
     with _TM_LOCK:
         spool = _tm_spool_path(path)
-        with spool.open('a', encoding='utf-8') as sf:
-            sf.writelines(lines)
-            sf.flush()
-        _PENDING_COUNTS[path] += len(lines)
+        _append_tm_bytes(spool, payload)
+        _PENDING_COUNTS[path] += len(records)
         now = time.monotonic()
         last = _LAST_TM_FLUSH.setdefault(path, now)
         if _PENDING_COUNTS[path] >= TM_SYNC_BATCH_LINES or (now - last) >= TM_SYNC_INTERVAL_SEC:
             should_flush = True
     if should_flush:
         flush_jsonl_tm(path)
+
+
+class _StageWrites:
+    """Keep accepted Drive translations until a stage-end readback succeeds."""
+    def __init__(self, path):
+        self.path = path
+        self.expected = {}
+
+    def append(self, records):
+        append_jsonl_tm(self.path, records)
+        if _is_drive_fuse_path(self.path):
+            with _TM_LOCK:
+                for rec in records:
+                    self.expected[rec['run'], rec['k']] = rec
+
+    def finish(self):
+        flush_jsonl_tm(self.path)
+        if not self.expected:
+            return
+        for attempt in range(2):
+            missing = self.expected.copy()
+            if self.path.is_file():
+                for rec in _iter_jsonl_tm_records(self.path):
+                    key = (rec.get('run'), rec['k'])
+                    if isinstance(key[0], str) and missing.get(key) == rec:
+                        del missing[key]
+            if not missing:
+                print(f'[缓存回读] {self.path.name} 本阶段 {len(self.expected):,} 个键已核对。')
+                self.expected.clear()
+                return
+            if attempt:
+                # Keep a replayable local spool even if the second Drive write failed.
+                spool = _tm_spool_path(self.path)
+                payload = ''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in missing.values())
+                _append_tm_bytes(spool, payload.encode('utf-8'))
+                raise IOError(f'{self.path.name} 仍缺 {len(missing)} 条，已暂存到 {spool}。请保持连接并检查 Drive。')
+            print(f'[缓存恢复] {self.path.name} 从内存补写 {len(missing)} 条，不重复调用模型。')
+            append_jsonl_tm(self.path, list(missing.values()), force_sync=True)
 
 
 def load_imported_paks(import_dir: Path, repak_bin: Path, dlc_tables: dict, mod_tables: dict, strings: dict):
@@ -2225,6 +2290,7 @@ def execute_translation_plan(
 
     # Stage 1: Stations / Endpoints
     if plan['station_queue']:
+        station_writes = _StageWrites(STATION_TM_PATH)
         @memoize_row_builder
         def _sta_row(ep_id, pos):
             ep = plan['station_texts'][ep_id]
@@ -2254,8 +2320,7 @@ def execute_translation_plan(
         def _sta_worker(batch, sys_prompt):
             ans = translate_with_bisect(batch, _sta_row, _sta_val, sys_prompt, endpoint_url, model_name, req_headers, feedback_fn=_sta_fb)
             now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
-            append_jsonl_tm(
-                STATION_TM_PATH,
+            station_writes.append(
                 [{'k': ep_id, 's': plan['station_texts'][ep_id], 'zh': zh, 'run': run_tag, 'sess': session_id, 'model': model_name, 'ts': now_iso}
                  for ep_id, zh in ans.items()],
             )
@@ -2281,7 +2346,7 @@ def execute_translation_plan(
                         tqdm_cls=tqdm_cls,
                     )
         finally:
-            flush_jsonl_tm(STATION_TM_PATH)
+            station_writes.finish()
 
     for sid, parts in plan['decomposed'].items():
         if sid in plan['resolved']:
@@ -2310,6 +2375,7 @@ def execute_translation_plan(
     # Stage 2: Template Representatives
     tpl_fallback = []
     if plan['tpl_queue']:
+        template_writes = _StageWrites(TEMPLATE_TM_PATH)
         def _tpl_row(tkey, pos):
             rep_sid = plan['tpl_groups'][tkey][0]
             p = plan['tpl_plans'][rep_sid]
@@ -2328,8 +2394,7 @@ def execute_translation_plan(
         def _tpl_worker(batch):
             ans = translate_with_bisect(batch, _tpl_row, _tpl_val, SYSTEM_TEMPLATE, endpoint_url, model_name, req_headers)
             now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
-            append_jsonl_tm(
-                TEMPLATE_TM_PATH,
+            template_writes.append(
                 [{'k': tkey, 'src': plan['tpl_plans'][plan['tpl_groups'][tkey][0]]['src'], 'zh': zh_pat, 'run': run_tag, 'sess': session_id, 'model': model_name, 'ts': now_iso}
                  for tkey, zh_pat in ans.items()],
             )
@@ -2350,7 +2415,7 @@ def execute_translation_plan(
                 tqdm_cls=tqdm_cls,
             )
         finally:
-            flush_jsonl_tm(TEMPLATE_TM_PATH)
+            template_writes.finish()
         for tkey in plan['tpl_queue']:
             for sid in plan['tpl_groups'][tkey]:
                 if sid not in plan['resolved']:
@@ -2369,6 +2434,8 @@ def execute_translation_plan(
             stage3_queue.append(sid)
 
     if stage3_queue:
+        ai_writes = _StageWrites(AI_TM_PATH)
+
         @memoize_row_builder
         def _ind_row(wid, pos):
             return general_row(plan, strings, wid, pos)
@@ -2397,7 +2464,7 @@ def execute_translation_plan(
                     's': strings[sid]['s'], 'zh': zh,
                     'run': run_tag, 'sess': session_id, 'model': model_name, 'ts': now_iso,
                 })
-            append_jsonl_tm(AI_TM_PATH, recs_out)
+            ai_writes.append(recs_out)
             with _TM_LOCK:
                 for wid, zh in ans.items():
                     sid, pak_name, _reg, _lbl, _tm_k = item_meta[wid]
@@ -2436,7 +2503,7 @@ def execute_translation_plan(
                         tqdm_cls=tqdm_cls,
                     )
         finally:
-            flush_jsonl_tm(AI_TM_PATH)
+            ai_writes.finish()
 
     return compute_work_plan(
         strings, dlc_tables, mod_tables, official_mem, glossary,
@@ -2680,19 +2747,12 @@ def load_review_done(path: Path | None = None, run_tag=None) -> set[tuple[str, s
     done: set[tuple[str, str]] = set()
     if not p.is_file():
         return done
-    for line in p.read_text(encoding='utf-8').splitlines():
-        s = line.strip()
-        if not s:
+    for rec in _iter_jsonl_tm_records(p):
+        if run_tag is not None and rec.get('run')!=run_tag:
             continue
-        try:
-            rec = json.loads(s)
-            if run_tag is not None and rec.get('run')!=run_tag:
-                continue
-            k, h = rec.get('k'), rec.get('h')
-            if isinstance(k, str) and isinstance(h, str):
-                done.add((k, h))
-        except Exception:
-            continue
+        k, h = rec.get('k'), rec.get('h')
+        if isinstance(k, str) and isinstance(h, str):
+            done.add((k, h))
     return done
 
 
@@ -2921,6 +2981,7 @@ def run_ai_review(
     reviewed_total = 0
 
     if candidates:
+        review_writes = _StageWrites(AI_TM_PATH)
         item_meta = plan['item_meta']
         resolved_scoped = plan['resolved_scoped']
 
@@ -2992,7 +3053,7 @@ def run_ai_review(
                         'source': strings[sid]['s'], 'old_zh': old_zh, 'new_zh': final_zh,
                     })
             if tm_updates:
-                append_jsonl_tm(AI_TM_PATH, tm_updates)
+                review_writes.append(tm_updates)
             if done_records:
                 append_review_done(done_records)
             with _TM_LOCK:
@@ -3022,7 +3083,7 @@ def run_ai_review(
                     tqdm_cls=tqdm_cls,
                 )
         finally:
-            flush_jsonl_tm(AI_TM_PATH)
+            review_writes.finish()
             flush_jsonl_tm(AI_REVIEW_DONE_PATH)
 
     changes_csv = OUTPUT_DIR / 'ai_review_changes.csv'

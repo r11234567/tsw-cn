@@ -57,6 +57,7 @@ if (CALIBRATE or COMPARE_QUANTS) and not REVIEW_ONLY:
     4. 第一次保持 CALIBRATE=False 和 COMPARE_QUANTS=False，先试译到第 4 节。校准使用相同的 192 个站名、96 条普通文本，跨量化比较额外下载多个模型并消耗 CU。第 5a 节正式翻译，第 5b 节由 Gemma 4 31B 审核高风险项。续审可保持 RUN_TAG 不变，设 REVIEW_ONLY=True 后运行 1、2、3、5b。
     5. 第 6 节生成 DLC 和 Mods 包，梅德韦资产单独打包。检查 outputs/fallback.csv 与 review_report.csv。游戏版本更新后重新提取。
     6. Windows 和付费 API 模式见仓库中的 studio.py。跨设备续跑需指定相同的 --run-tag，使用同一份输入并同步 library 下的记忆文件，避免两端同时写入。
+    7. 发现缓存坏行会报告行号，5a 在 Drive 挂载目录回读本批译文并尝试补写缺失记录。旧版 5a 回读出错时保留原会话，按仓库 README 使用 recover_colab.py 核对待补数。
     ''')
 
     cell_specs = [
