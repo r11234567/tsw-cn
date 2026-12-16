@@ -151,8 +151,10 @@ class Modes(unittest.TestCase):
         exec(rt['config'],ns)
         exec(rt['load'].split('import csv')[0],ns)
         self.assertEqual(ns['MODEL'],studio.PRESETS['l4']['model'])
-        self.assertFalse(ns['AI_REVIEW_ENABLED'])
-        self.assertEqual(ns['PARALLEL_SLOTS'],3)
+        self.assertTrue(ns['AI_REVIEW_ENABLED'])
+        self.assertEqual(ns['AI_REVIEW_MODEL'],'gemma4-31b')
+        self.assertEqual(ns['L4_QUANT'],'Q5_K_M')
+        self.assertEqual(ns['PARALLEL_SLOTS'],6)
         self.assertIn('qwen3-14b',rt['backend'])
         self.assertEqual(ns['MODEL'],'qwen3.8-27b')
         self.assertEqual(ns['AI_REVIEW_REASONING_EFFORT'],'off')
@@ -197,14 +199,14 @@ class Modes(unittest.TestCase):
         ns.update(subprocess=sub, socket=studio.socket, binary=['llama-server'], env={}, LOCAL_CACHE=self.root,
                   gpu_name='L4', requests=Mock(), stop_server=lambda:None)
         src = rt['backend']
-        exec(src[src.index('def start_llama_server('):].split('chosen, active_slots = start_llama_server(MODEL)')[0],ns)
+        exec(src[src.index('def start_llama_server('):src.index('def run_secondary_review(')],ns)
         ns.update(_detect_host_ram_mib=lambda:32000,_ensure_hf_gguf=Mock(return_value='local.gguf'))
         name, slots = ns['start_llama_server'](ns['MODEL'])
-        self.assertIn('Qwen3.8-27B-UD-Q4_K_M.gguf', name)
-        self.assertEqual(slots,2)
+        self.assertIn('Qwen3.8-27B-UD-Q5_K_M.gguf', name)
+        self.assertEqual(slots,4)
         self.assertEqual(ns['_ensure_hf_gguf'].call_count,1)
         self.assertEqual([(cmd[cmd.index('-np')+1],cmd[cmd.index('-c')+1]) for cmd in commands],
-                         [('3','12288'), ('2','12288'), ('2','8192')])
+                         [('6','24576'), ('5','20480'), ('4','16384')])
         for cmd in commands:
             self.assertEqual(cmd[cmd.index('--reasoning')+1],'off')
             self.assertEqual(cmd[cmd.index('-ngl')+1],'999')

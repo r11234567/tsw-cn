@@ -121,10 +121,18 @@ def tsw_bench(runtime, data, url, model, slots=2, chars=1200, stations=96, gener
         metrics=dict(stage=stage,mock=mock,model=model,slots=slots,chars=chars,de=use_de,
             n=len(ids),passed=len(answers),elapsed_s=round(elapsed,2),passed_per_s=round(len(answers)/elapsed,3),
             batches=len(batches),http=len(trace),calls_per_batch=round(len(trace)/len(batches),3),
+            extra_requests=max(0,len(trace)-len(batches)),failed=len(ids)-len(answers),
             submitted_rows=sum(e['rows'] for e in trace),p95_s=times[max(0,(len(times)*95+99)//100-1)],
             finish=dict(Counter(str(e.get('finish')) for e in trace)),
             generated_tps=round(sum(toks)/elapsed,2) if all(isinstance(x,int) for x in toks) else None,
             inputs_sha=hashlib.sha256(json.dumps([build(k,0)[0] for k in ids],sort_keys=True).encode()).hexdigest())
+        readings=[row.split(',') for _,row in gpu]
+        if readings:
+            try:
+                metrics['peak_mib']=max(int(x[2]) for x in readings)
+                metrics['gpu_percent']=round(sum(int(x[0]) for x in readings)/len(readings),1)
+            except (IndexError,ValueError):
+                pass
         save(stage+'-summary.json',metrics)
         save(stage+'-samples.json',[dict(work_id=k,src=source(k),zh=answers.get(k)) for k in ids])
         print(metrics,flush=True)
@@ -147,7 +155,7 @@ def best_profile(folders):
             continue
         succeeded = sum(r['passed'] for r in rows)
         seconds = sum(r['elapsed_s'] for r in rows)
-        choices.append(dict(slots=rows[0]['slots'], chars=rows[0]['chars'],
+        choices.append(dict(slots=rows[0]['slots'], chars=rows[0]['chars'], folder=str(folder),
                             passed_per_s=round(succeeded/max(0.001,seconds),3), model=rows[0]['model']))
     return max(choices,key=lambda c:c['passed_per_s'],default=None)
 
@@ -162,3 +170,43 @@ def sweep(runtime,data,url,model,capacity,profiles,folder,stations=96,general=48
     (folder/'winner.json').write_text(json.dumps(best or {},indent=2),encoding='utf8')
     print('通过率至少 90% 的最快配置',best)
     return best
+
+
+def l4_profiles(capacity):
+    return [(n,1800) for n in sorted({n for n in (2,3,4,6,8,capacity) if n<=capacity})]
+
+
+def calibrate_l4(runtime, data):
+    """Keep quality choice explicit. Rank concurrency only within each weight file."""
+    import json
+    import time
+    compare = runtime['COMPARE_QUANTS']
+    model = runtime['MODEL']
+    if compare and model!='qwen3.8-27b':
+        raise ValueError('跨量化比较仅支持 27B')
+    selected = runtime['L4_QUANT']
+    folder = runtime['OUTPUT_DIR']/'bench'
+    folder.mkdir(parents=True,exist_ok=True)
+    results = {}
+    order = [q for q in ('Q4_K_M','Q5_K_M','Q5_K_XL') if q!=selected] if compare else []
+    for q in order+[selected]:
+        if compare:
+            try:
+                runtime['start_llama_server'](model,quant=q,strict_quant=True,
+                    parallel_slots=8,reasoning_effort='off')
+            except MemoryError:
+                print(f'{q} 显存不足，已跳过，不用其他权重冒充该档。')
+                results[q] = None
+                continue
+        slots = runtime['active_slots']
+        result = sweep(runtime,data,runtime['base_url'],runtime['chosen'],slots,
+                       l4_profiles(slots),folder,stations=192,general=96)
+        results[q if compare else runtime['chosen']] = result
+    report = folder/f'comparison-{time.time_ns()}.json'
+    report.write_text(json.dumps(results,ensure_ascii=False,indent=2),encoding='utf8')
+    print('同样本测速结果',results,report)
+    best = results[selected if compare else runtime['chosen']]
+    if not best:
+        raise RuntimeError('所选模型显存不足或通过率未达 90%，请检查日志并重选预设。')
+    runtime.update(active_slots=best['slots'], MAX_BATCH_CHARS=best['chars'])
+    (folder/'winner.json').write_text(json.dumps(best,indent=2),encoding='utf8')

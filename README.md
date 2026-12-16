@@ -4,7 +4,7 @@
 
 |模式|入口|默认设置|
 |---|---|---|
-|Colab L4|[运行笔记本](TSW7-Colab-L4-Studio.ipynb) 或 Linux 下的 --mode l4|Qwen3.8-27B UD-Q4_K_M，最多三路，关闭思考和二审|
+|Colab L4|[运行笔记本](TSW7-Colab-L4-Studio.ipynb) 或 Linux 下的 --mode l4|Qwen3.8-27B Q5 最多六路，Gemma 4 31B 独立审校|
 |Windows RTX 4060 Laptop|--mode 4060|Qwen3-4B Q4_K_M，双路 1350 字符，显存不足退到单路|
 |商业 API|--mode api|OpenAI 及兼容接口、Gemini、Anthropic。默认不外发|
 
@@ -34,13 +34,24 @@ python studio.py plan --mode 4060 --pak BRClass805
 
 ### Colab L4
 
-原有 V5 ZIP 可直接放在 MyDrive/TSW7-LocStudio/inputs/。打开新版笔记本，先按顺序运行第 1–4 节。第 1 节的 L4_PROFILE 默认 quality，使用 [Qwen3.8-27B UD-Q4_K_M](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) 量化权重，文件约 16.56 GB。切到 balanced 可运行 Qwen3-14B（CLI 使用 --mode l4 --model qwen3-14b）。legacy 保留自定义模型和二审选项。切换后需从第 1 节重新执行。
+原有 V5 ZIP 无需重新提取。放入 MyDrive/TSW7-LocStudio/inputs/，打开[新版 Notebook](https://colab.research.google.com/github/r11234567/tsw-cn/blob/main/TSW7-Colab-L4-Studio.ipynb)，从第 1 节按顺序运行到第 4 节检查试译。
 
-27B 在空闲显存充足的 L4 上先尝试三路、每路 4096 上下文，显存不足会降低并发和上下文总量，必要时会另下载较小的 IQ4_XS。第 3 节打印实际加载的文件和槽位。模型占用、整卡利用率和每秒合格条数分别衡量不同指标，短预览包含冷启动开销，建议用相同样本比较。
+| L4_PROFILE | 翻译模型 | 最大并发 | 默认续跑名 |
+|---|---|---:|---|
+| quality（默认） | Qwen3.8-27B UD-Q5_K_M，约 19.87 GB | 6 | studio-v7-Q5_K_M |
+| quality，另设 L4_QUANT='Q5_K_XL' | 27B UD-Q5_K_XL | 3 | studio-v7-Q5_K_XL |
+| throughput | 27B UD-Q4_K_M | 8 | studio-v6-quality |
+| balanced | Qwen3-14B Q4_K_M | 3 | studio-v6-balanced |
 
-首次有足够 CU 时设 CALIBRATE = True，运行到第 3 节。固定同一模型和样本，依次比较 2 路 1200 字符、2 路 1800 字符、3 路 1800 字符。显存不足会尝试较低槽位。每组最多 96 个端点和 48 条普通文本。两类程序检查通过率都至少 90% 才参与排名，取每秒合格条数最高的配置。测试记录写到 outputs/bench，包括请求数、重试、P95 耗时、GPU 采样和译文，不写正式记忆。测速本身消耗 CU，续跑可关闭。未通过时先看样本再决定是否开展全量翻译。
+**第 2 节预审**。先按现有记忆与规则排除已完成项，再按地区统计待查铁路词。只读当前输入中的官中对照，按英文和中文摘要、供稿包及拒用策略核对 42 条精选整句。命中后最多提供一条例句作为语序参考，过滤相反动作、术语冲突，将例句中的线路起讫点改成 A 和 B。可通过 USE_OFFICIAL_EXAMPLES=False 关闭。实际可用例句及供稿包见 outputs/official_examples.csv。仓库只存摘要和供稿包，未提交游戏语料库。
 
-第 4 节将已命中条目和新试译分开展示，默认对 12 条待译原文并发试译，不写入正式记忆。第 5 节执行翻译，第 6 节打包。只重新拼装已有结果可跳过第 3–5 节。运行中查看进度条的通过数量和有效条数/秒。吞吐记录在 outputs/throughput.jsonl。需要修改默认配置时编辑 colab_runtime.py 和 build_notebook.py 后重新生成笔记本。
+预审内含按英国语境核查的术语提示，出处见 outputs/term_research.csv，例如 [Network Rail 的线路方向标记](https://www.networkrail.co.uk/wp-content/uploads/2025/02/Anglia-Sectional-Appendix-December-2024.pdf#page=57) 和 [OLE 说明](https://www.networkrail.co.uk/rail-travel/delays-explained/overhead-line-equipment-failures/)。WEB_LOOKUP 默认关闭。开启后按频次用 [MediaWiki 搜索](https://www.mediawiki.org/wiki/API:Search) 查询固定词表中的术语，默认最多 8 个，硬上限 20 个。只发送公开词和 railway，缓存链接，不下载网页正文。请求失败时继续离线运行。自动搜索的链接只用于查证，未审内容不会进入模型。要补充术语，将确认后的条目复制到 library/reviewed_terms.csv，保留 region、term、zh、url、approved 列，填入简短释义、HTTPS 出处和 yes，再运行第 2 节。只接受候选词表和明确地域，冲突的释义会被忽略。查证释义不写入翻译记忆，不能覆盖已有术语。
+
+**第 3–4 节启动和试译**。每路 4096 上下文，内存不足先逐路降低并发，再尝试较小量化，查看实际文件名。预览分开展示规则和模型试译，显示官中例句、参考释义、额外请求、每秒生成 token、显存峰值和 GPU 利用率。试译不写正式进度。填入 CU_PER_HOUR 后可估算当前阶段剩余 CU，未含下载、切模及其他阶段。
+
+测速默认关闭。CALIBRATE=True 会按当前容量比较 2、3、4、6、8 路中的可用档，固定每批上限 1800 字符，每档最多 192 个站名和 96 条普通文本。COMPARE_QUANTS=True 会依次加载[三档 27B 权重](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/main)并测试，合计下载约 57 GB，额外消耗 CU。显存不足的量化会标为跳过。每个模型只在两类结构通过率均达到 90% 的配置中选吞吐最高者，最后使用指定量化。按 outputs/bench/comparison-*.json 的 folder 查看同批译文和性能，人工对照译意再选模型。测速不写正式记忆。
+
+**第 5a 节正式翻译，第 5b 节独立审校**。默认卸载 Qwen，按需加载 [Gemma 4 31B IQ4_XS](https://huggingface.co/unsloth/gemma-4-31B-it-GGUF/tree/main)（约 16.37 GB），只审高风险项和告警。没有待审项时跳过下载。AI_REVIEW_SCOPE 可设为 prose、flagged 或 all，人工锁定条目不参与。审校修改需通过格式和硬性质量检查，变更见 outputs/ai_review_changes.csv。只续审时设置 REVIEW_ONLY=True，保留原 RUN_TAG，运行 1、2、3、5b。第 6 节打包。仅打包可跳过 3–5b。Linux 托管 L4 同步支持 --quant、--web-lookup、--no-review，外接 --endpoint 不自动切换模型。4060 保持精简提示，付费 API 不发送额外官中例句。
 
 同一包内只差大小写的英式车次情景标题会共用译文，相应的情景引用也随之更新。若包内同一车次只有一个标题和一段可匹配的说明，会将该说明作为语境。USE_GERMAN_REF 默认 auto，仅在短标题和易混铁路词上提供德语参考。预览会显示实际发送的参考文本。程序通过后仍需抽查站名、行车指令和车型。
 
@@ -79,7 +90,7 @@ plan 粗估仅供选范围。执行时按请求字节数和输出上限预留费
 
 ## 3. 切换、续跑与打包
 
-默认工作目录 output/v5/work。L4 的 quality 与 balanced 分别使用 studio-v6-quality 和 studio-v6-balanced，隔离旧版进度。4060 和 API 保持 studio-v5。跨模式续跑要显式使用同一 --run-tag、同一 --work、同一输入，例如在本机接着跑新版 27B 的进度时传入 --run-tag studio-v6-quality。打包也要使用对应批次名。在 Colab 和 Windows 之间切换，先停止写入，再同步两个工作目录的 library 子目录。手工词典与定稿在同一目录中共享。需完全隔离时用新 --work。
+默认工作目录 output/v5/work。L4 的续跑名见上表。4060 和 API 保持 studio-v5。跨模式续跑要显式使用同一 --run-tag、同一 --work、同一输入，例如在本机接着跑新版 27B 的进度时传入 --run-tag studio-v7-Q5_K_M。打包也要使用对应批次名。在 Colab 和 Windows 之间切换，先停止写入，再同步两个工作目录的 library 子目录。手工词典与定稿在同一目录中共享。需完全隔离时用新 --work。
 
 ~~~powershell
 python studio.py plan

@@ -2862,7 +2862,7 @@ class StudioTests(unittest.TestCase):
         self.assertIn('TM_SYNC_INTERVAL_SEC = 15.0', rt_src)
         self.assertIn('TM_SYNC_BATCH_LINES = 20', rt_src)
         self.assertIn('cache_ram_mib = 16384', rt_src)
-        self.assertIn('L4-27B-Q4M-NP3-12K', rt_src)
+        self.assertIn('L4-27B-{q}-NP{n}', rt_src)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

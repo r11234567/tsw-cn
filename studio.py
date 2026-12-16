@@ -14,13 +14,14 @@ import requests
 from tqdm import tqdm
 
 import audit_repair
-from benchmark import sweep
+from benchmark import sweep, l4_profiles
+from reference_pass import prepare_references
 from commercial_api import BudgetStop, CommercialClient
 from setup_4060 import BINARY, WEIGHTS
 
 ROOT = Path(__file__).resolve().parent
 PRESETS = {
-    'l4': dict(slots=3, rows=12, stations=24, chars=1800, model='qwen3.8-27b'),
+    'l4': dict(slots=6, rows=12, stations=24, chars=1800, model='qwen3.8-27b'),
     '4060': dict(slots=2, rows=8, stations=14, chars=1350, model='qwen3-4b'),
     'api': dict(slots=2, rows=16, stations=24, chars=2400, model=''),
 }
@@ -35,6 +36,9 @@ def arguments(argv=None):
     p.add_argument('--pak',action='append',help='Exact DLC or Mod name, repeatable')
     p.add_argument('--scope',choices=('all','dlc','mods'),default='all')
     p.add_argument('--run-tag')
+    p.add_argument('--quant',choices=['Q4_K_M','Q5_K_M','Q5_K_XL'],default='Q5_K_M')
+    p.add_argument('--web-lookup',action='store_true',help='Look up fixed railway terms in the preflight report')
+    p.add_argument('--no-review',action='store_true',help='Skip automatic Gemma review on managed L4 runs')
     p.add_argument('--slots',type=int)
     p.add_argument('--chars',type=int)
     p.add_argument('--model')
@@ -56,7 +60,8 @@ def arguments(argv=None):
         args.model = args.gguf.stem
     args.model = args.model or preset['model']
     if not args.run_tag:
-        tags = {'qwen3.8-27b':'studio-v6-quality', 'qwen3-14b':'studio-v6-balanced'}
+        tag = 'studio-v6-quality' if args.quant=='Q4_K_M' else 'studio-v7-'+args.quant
+        tags = {'qwen3.8-27b':tag, 'qwen3-14b':'studio-v6-balanced'}
         args.run_tag = tags.get(args.model,'studio-v6-legacy') if args.mode=='l4' else 'studio-v5'
     profile = {}
     winner = args.work/'bench'/'winner.json'
@@ -66,10 +71,13 @@ def arguments(argv=None):
             profile = saved
     if args.slots is None:
         args.slots = profile.get('slots',preset['slots'])
+        if args.mode=='l4':
+            args.slots = {'Q4_K_M':8,'Q5_K_M':6,'Q5_K_XL':3}[args.quant] if args.model=='qwen3.8-27b' else 3
     if args.chars is None:
         args.chars = profile.get('chars',preset['chars'])
-    if not 1<=args.slots<=4 or not 256<=args.chars<=4000:
-        p.error('并发须为 1–4，批次字符上限须为 256–4000')
+    cap = 8 if args.mode=='l4' and args.model=='qwen3.8-27b' else 4
+    if not 1<=args.slots<=cap or not 256<=args.chars<=4000:
+        p.error(f'并发须为 1–{cap}，批次字符上限须为 256–4000')
     if args.endpoint:
         u = urlsplit(args.endpoint)
         if (u.scheme!='http' or u.hostname not in ('localhost','127.0.0.1','::1')
@@ -101,7 +109,9 @@ def load(args):
         strings,dlc,mods,mem,glossary = [read(n) for n in ('strings','dlc_tables','mod_tables','official_memory','glossary')]
     preset = PRESETS[args.mode]
     if args.mode=='l4':
-        ns.update(AI_REVIEW_REASONING_EFFORT='off', USE_GERMAN_REF='auto')
+        ns.update(AI_REVIEW_REASONING_EFFORT='off', USE_GERMAN_REF='auto',L4_QUANT=args.quant,
+                  AI_REVIEW_ENABLED=not (args.no_review or args.endpoint), AI_REVIEW_MODEL='gemma4-31b',
+                  AI_REVIEW_SCOPE='risky')
     ns.update(MODEL=args.model,PARALLEL_SLOTS=args.slots,MAX_BATCH_CHARS=args.chars,COMPACT_LOCAL=args.mode=='4060',
               STATION_BATCH_ROWS=preset['stations'],BATCH_ROWS=preset['rows'],MAX_RETRY_DEPTH=3)
     dlc_names = {t['pak'] for t in dlc.values()} if args.scope!='mods' else set()
@@ -198,14 +208,14 @@ def backend(args,ns):
         code = build_notebook.load_sections(ROOT/'colab_runtime.py')['backend']
         try:
             exec(code,ns)
-            yield ns['base_url'],ns['chosen'],ns['active_slots']
+            yield ns['base_url'],ns.get('chosen'),ns.get('active_slots')
         finally:
             if 'stop_server' in ns:
                 ns['stop_server']()
 
 
-def report(ns,data):
-    plan = ns['compute_work_plan'](*data)
+def report(ns,data,plan=None):
+    plan = plan or ns['compute_work_plan'](*data)
     queue = plan['individual_queue']
     ids = [plan['item_meta'][wid][0] for wid in queue]
     source_bytes = sum(len(data[0][sid]['s'].encode()) for sid in ids)
@@ -225,10 +235,14 @@ def main(argv=None):
         return ns['pack_outputs'](*data,bundle_mode=ns['META']['bundle_mode'],scope=args.scope,
                  active_mod_paks=ns['META'].get('active_mod_paks'),allow_partial=args.partial,
                  repak_bin=audit_repair.REPAK if audit_repair.REPAK.exists() else ns['ensure_repak']())
-    stats = report(ns,data)
+    preflight = prepare_references(ns,data,online=args.web_lookup) if args.mode=='l4' or args.web_lookup else None
+    stats = report(ns,data,preflight)
+    del preflight
     if args.action=='run' and not stats['stations'] and not stats['individual']:
         print('选定范围没有待译任务。')
-        return stats
+        if not (args.mode=='l4' and ns['AI_REVIEW_ENABLED']):
+            return stats
+        ns['REVIEW_ONLY']=True
     if args.action=='plan':
         if args.mode=='api' and args.prices:
             approx = stats['source_bytes']*(args.prices[0]*2+args.prices[1])/1e6
@@ -236,15 +250,19 @@ def main(argv=None):
         return stats
     with backend(args,ns) as (url,model,slots):
         if args.action=='bench':
-            profiles = ([(2,1200),(2,1800),(3,1800)] if args.mode=='l4' else
+            profiles = (l4_profiles(slots) if args.mode=='l4' else
                         [(1,900),(1,1350),(2,1350)])
             if slots==1 and args.mode=='l4':
                 profiles = [(1,1200),(1,1800)]
             return sweep(ns,data,url,model,slots,profiles,args.work/'bench',args.stations,args.general)
         try:
+            if ns.get('REVIEW_ONLY'):
+                return ns['run_secondary_review'](data,tqdm)
             plan = ns['execute_translation_plan'](*data,endpoint_url=url,model_name=model,
                          req_headers={},active_slots=slots,tqdm_cls=tqdm)
             print('剩余端点',len(plan['station_queue']),'独立任务',len(plan['individual_queue']))
+            if args.mode=='l4' and ns['AI_REVIEW_ENABLED']:
+                ns['run_secondary_review'](data,tqdm)
         except BudgetStop as e:
             print(str(e))
             raise SystemExit(3) from None
