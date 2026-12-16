@@ -280,6 +280,24 @@ class Modes(unittest.TestCase):
         self.assertEqual(p['match_terms_for'](phrase,'uk','FreightlinerBRClass70')['Before we can move anywhere'],'列车起步前')
         self.assertNotIn('Before we can move anywhere',p['match_terms_for'](phrase,'uk','Other'))
 
+    def test_reviewed_railway_labels_and_sentence_final_decimals(self):
+        cases = [
+            ('Stop at kilometer 192.4.', '请在 192.4 公里处停车。', '请在 192.5 公里处停车。', 'number_dropped'),
+            ('This completes the basic introduction for the BR 628.2.',
+             'BR 628.2 型动车组的基础介绍到此结束。',
+             'BR 628.3 型动车组的基础介绍到此结束。', 'number_dropped'),
+            ('KWA Well Wagon x10 [Loaded] Tanks', 'KWA 凹底平车 ×10 [装载坦克]',
+             'KWA 凹底平车 ×10', 'tag_dropped'),
+            ('DB BR 101 + 7x MüNeX [Loaded]', 'DB BR 101 + 7 节 MüNeX 客车 [载客]',
+             'DB BR 101 + 7 节 ÚTD 客车 [载客]', 'untranslated_foreign_place'),
+            ('Jízda dle rozhledových poměrů / Driving according to visibility conditions',
+             '按瞭望条件行车', '行车', 'truncated_short'),
+        ]
+        for source, correct, wrong, defect in cases:
+            with self.subTest(source=source):
+                self.assertEqual(text_ops.hard_rejection_reasons(source, correct), [])
+                self.assertIn(defect, text_ops.hard_rejection_reasons(source, wrong))
+
     def test_unstick_is_not_unlock(self):
         source='Indetify and manually operate the door to unstick it.'
         self.assertIn('domain_mistranslation',

@@ -134,6 +134,8 @@ python audit_repair.py --input output/v5/TSW7-V5-Input.zip --dlc-pak output/v5/w
 
 默认严格打包，--partial 允许回退原文供检查。fallback.csv 为完整回退清单，review_report.csv 为质检提示。PAK 在 outputs 内逐表回读，DLC 和 Mods 分包，梅德韦资产单独放在可选的 Assets 包内。原版更新后重新提取。勿同时安装覆盖相同表的完整包与官中修复包。挂载和实际显示需要游戏内验证。
 
+已有成品可用 patch_paks.py 离线合入逐键勘误。输入 CSV 应包含 file、slot、key、hash、source、old_zh 和 zh 列。工具核对底包的键、哈希和旧译，保留其他资源，并回读拆包验证。使用一个新目录存放结果。逐键勘误也可按 scope、pak、slot、key、hash、source、zh 列保存到工作区的 library/scoped_overrides.csv，供后续同版本输入重新打包使用。
+
 按包人工翻译与独立打包仍可用以下命令。重复导出会刷新指定目录的 TXT，已填稿请另存。
 
 ~~~powershell

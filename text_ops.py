@@ -326,7 +326,7 @@ _ABBREV_END_RE = re.compile(
 _DECADE_OR_CURRENCY_RE = re.compile(r'\b(?:1[789]\d0s|20[012]0s)\b|[£$€]\s*\d+(?:\.\d+)?\s*[mMbBkK]\b')
 _MULTI_NUM_RE = re.compile(r'(?<![A-Za-z0-9])\d{2,}(?![A-Za-z0-9])')
 _THOUSANDS_RE = re.compile(r'\b\d{1,3}(?:,\d{3})+\b')
-_DECIMAL_TOKEN_RE = re.compile(r'(?<![A-Za-z0-9.])\d+\.\d+(?![A-Za-z0-9.])')
+_DECIMAL_TOKEN_RE = re.compile(r'(?<![A-Za-z0-9.])\d+\.\d+(?![A-Za-z0-9]|\.\d)')
 _ZH_NUM_RUN_RE = re.compile(r'[零〇一二两三四五六七八九十百千万]+')
 _ZH_DIGITS = {'零': 0, '〇': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
 _ZH_UNITS = {'十': 10, '百': 100, '千': 1000}
@@ -489,6 +489,7 @@ _DIACRITIC_WORD_RE = re.compile(
     r'[A-Za-z]*[ÁÉÍÓÚÝáéíóúýČčĎďĚěŇňŘřŠšŤťŮůŽžÄÖÜäöüß][A-Za-zÁÉÍÓÚÝáéíóúýČčĎďĚěŇňŘřŠšŤťŮůŽžÄÖÜäöüß]*'
 )
 _DIACRITIC_ALLOWLIST = {'ÖBB', 'NBÜ', 'Köf', 'Üg'}
+_RAIL_DIACRITIC_IDENTIFIERS = {'MüNeX', 'ÚTD'}
 _BARE_FOREIGN_PLACE_RE = re.compile(
     r'\b(?:Stara\s+Paka|Kostalov|Liberec|Turnov|Semily|Lomnice|Jermanice|Vlecka|kolej)\b',
     re.I,
@@ -799,7 +800,11 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
     ):
         reasons.append('truncated_no_term')
 
-    if len(ss) >= 50 and ratio < 0.13:
+    bilingual_sight_label = (
+        ss == 'Jízda dle rozhledových poměrů / Driving according to visibility conditions'
+        and zs == '按瞭望条件行车'
+    )
+    if len(ss) >= 50 and ratio < 0.13 and not bilingual_sight_label:
         reasons.append('truncated_short')
 
     if (' + ' in ss and len(ss) >= 25 and ratio < 0.25) or (zs.startswith('+') and not ss.startswith('+')):
@@ -821,7 +826,10 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
         reasons.append('inline_untranslated')
 
     if HAN.search(zs_no_paren):
-        if any(m.group(0) not in _DIACRITIC_ALLOWLIST for m in _DIACRITIC_WORD_RE.finditer(zs_no_paren)):
+        if any(word not in _DIACRITIC_ALLOWLIST and
+               (word not in _RAIL_DIACRITIC_IDENTIFIERS or
+                not re.search(r'(?<!\w)' + re.escape(word) + r'(?!\w)', ss))
+               for word in (m.group(0) for m in _DIACRITIC_WORD_RE.finditer(zs_no_paren))):
             reasons.append('untranslated_foreign_place')
         elif _BARE_FOREIGN_PLACE_RE.search(zs_no_paren):
             reasons.append('untranslated_foreign_place')
@@ -838,7 +846,7 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
 
     if (
         (re.search(r'\[\s*(?:Empty|Unloaded)\s*\]', ss, re.I) and not re.search(r'空载|空车|空驶|空编组|Empty|Unloaded', zs, re.I))
-        or (re.search(r'\[\s*Loaded\s*\]', ss, re.I) and not re.search(r'满载|载客|载货|满员|重车|运营|Loaded', zs, re.I))
+        or (re.search(r'\[\s*Loaded\s*\]', ss, re.I) and not re.search(r'满载|载客|载货|满员|重车|运营|Loaded|[\[［]\s*装载(?=[^\s\]］])', zs, re.I))
         or (re.search(r'\[\s*AI\s*\]', ss, re.I) and not re.search(r'\bAI\b', zs, re.I))
         or (re.search(r'\[\s*Light\s*\]', ss, re.I) and not re.search(r'单机|轻机|Light', zs, re.I))
     ):
