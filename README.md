@@ -4,7 +4,7 @@
 
 |模式|入口|默认设置|
 |---|---|---|
-|Colab L4|[运行笔记本](TSW7-Colab-L4-Studio.ipynb) 或 Linux 下的 --mode l4|Qwen3-14B Q4_K_M，最多三路，关闭思考和异构二审|
+|Colab L4|[运行笔记本](TSW7-Colab-L4-Studio.ipynb) 或 Linux 下的 --mode l4|Qwen3.8-27B UD-Q4_K_M，最多三路，关闭思考和二审|
 |Windows RTX 4060 Laptop|--mode 4060|Qwen3-4B Q4_K_M，双路 1350 字符，显存不足退到单路|
 |商业 API|--mode api|OpenAI 及兼容接口、Gemini、Anthropic。默认不外发|
 
@@ -34,11 +34,15 @@ python studio.py plan --mode 4060 --pak BRClass805
 
 ### Colab L4
 
-将 ZIP 放入 MyDrive/TSW7-LocStudio/inputs/，在 Colab 打开笔记本。第 1 节指定 INPUT_ZIP 文件名、L4_PROFILE 和 CALIBRATE。balanced 默认生效。legacy 保留原大模型及二审选项，使用前请自行确认对应权重仍可下载。
+原有 V5 ZIP 可直接放在 MyDrive/TSW7-LocStudio/inputs/。打开新版笔记本，先按顺序运行第 1–4 节。第 1 节的 L4_PROFILE 默认 quality，使用 [Qwen3.8-27B UD-Q4_K_M](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) 量化权重，文件约 16.56 GB。切到 balanced 可运行 Qwen3-14B（CLI 使用 --mode l4 --model qwen3-14b）。legacy 保留自定义模型和二审选项。切换后需从第 1 节重新执行。
+
+27B 在空闲显存充足的 L4 上先尝试三路、每路 4096 上下文，显存不足会降低并发和上下文总量，必要时会另下载较小的 IQ4_XS。第 3 节打印实际加载的文件和槽位。模型占用、整卡利用率和每秒合格条数分别衡量不同指标，短预览包含冷启动开销，建议用相同样本比较。
 
 首次有足够 CU 时设 CALIBRATE = True，运行到第 3 节。固定同一模型和样本，依次比较 2 路 1200 字符、2 路 1800 字符、3 路 1800 字符。显存不足会尝试较低槽位。每组最多 96 个端点和 48 条普通文本。两类程序检查通过率都至少 90% 才参与排名，取每秒合格条数最高的配置。测试记录写到 outputs/bench，包括请求数、重试、P95 耗时、GPU 采样和译文，不写正式记忆。测速本身消耗 CU，续跑可关闭。未通过时先看样本再决定是否开展全量翻译。
 
-第 4 节预览会保存合格译文，第 5 节执行翻译，第 6 节打包。只重新拼装已有结果可跳过第 3–5 节。运行中查看进度条的通过数量和有效条数/秒。吞吐记录在 outputs/throughput.jsonl。需要修改默认配置时编辑 colab_runtime.py 和 build_notebook.py 后重新生成笔记本。
+第 4 节将已命中条目和新试译分开展示，默认对 12 条待译原文并发试译，不写入正式记忆。第 5 节执行翻译，第 6 节打包。只重新拼装已有结果可跳过第 3–5 节。运行中查看进度条的通过数量和有效条数/秒。吞吐记录在 outputs/throughput.jsonl。需要修改默认配置时编辑 colab_runtime.py 和 build_notebook.py 后重新生成笔记本。
+
+同一包内只差大小写的英式车次情景标题会共用译文，相应的情景引用也随之更新。若包内同一车次只有一个标题和一段可匹配的说明，会将该说明作为语境。USE_GERMAN_REF 默认 auto，仅在短标题和易混铁路词上提供德语参考。预览会显示实际发送的参考文本。程序通过后仍需抽查站名、行车指令和车型。
 
 ### Windows 4060 Laptop
 
@@ -75,7 +79,7 @@ plan 粗估仅供选范围。执行时按请求字节数和输出上限预留费
 
 ## 3. 切换、续跑与打包
 
-默认工作目录 output/v5/work，默认批次名 studio-v5。换模式使用同一 --work、同一 --run-tag、同一输入即可。在 Colab 和 Windows 之间切换，先停止写入，再同步两个工作目录的 library 子目录。不要让两端同时写同一份记忆。首次使用旧工作目录时还会读取已存在的手工词典与定稿。需隔离对比时用新 --work。
+默认工作目录 output/v5/work。L4 的 quality 与 balanced 分别使用 studio-v6-quality 和 studio-v6-balanced，隔离旧版进度。4060 和 API 保持 studio-v5。跨模式续跑要显式使用同一 --run-tag、同一 --work、同一输入，例如在本机接着跑新版 27B 的进度时传入 --run-tag studio-v6-quality。打包也要使用对应批次名。在 Colab 和 Windows 之间切换，先停止写入，再同步两个工作目录的 library 子目录。手工词典与定稿在同一目录中共享。需完全隔离时用新 --work。
 
 ~~~powershell
 python studio.py plan
@@ -111,7 +115,7 @@ python verify_v4.py --input output/v5/TSW7-V5-Input.zip
 - `dictionaries/`：三层静态词典（`L1_global.json` 全局铁律、`L2_region/*.json` 国别隔离词表、`L3_dlc/*.json` 单 DLC 专有词表）。
 - `locres.py`：Unreal `.locres`（v0–v3 读、v1 写）、`FCrc::StrCrc32` 哈希与 `.uexp` GUID `FText` 解析器。
 - `text_ops.py`：噪声过滤、专码占位锁死、股道/班次拆解、编组直出、反义门禁与 `audit_translation` QA 引擎。
-- `colab_runtime.py` & `build_notebook.py`：Colab 运行时逻辑（默认 Qwen3-14B）与 Notebook 构建器。
+- `colab_runtime.py` & `build_notebook.py`：Colab 运行时逻辑（默认 Qwen3.8-27B）与 Notebook 构建器。
 - `qa_check.py`：独立离线 `.pak` 质量验收工具。
 - `audit_repair.py`：先核对后修补 CLI 工具（支持本机零 GPU 离线 PAK 缺陷审计与 Colab/Drive 缓存自动返修）。
 - `glossary.csv` & `curated_overrides.json`：基础铁路术语表与可独立编辑的内置车型/站名特例词典。

@@ -151,6 +151,13 @@ def decompose_service(source: str):
 
     suffix_raw = ''
     suffix_zh = ''
+    # Some UK timetable labels end in a full stop. Keep the sentence guard
+    # for prose and preserve abbreviated destinations such as F.L.T.
+    if (re.fullmatch(r'\d[A-Z]\d{2}\s*-\s*', prefix)
+            and re.fullmatch(r"[A-Z][\w' &().-]+ to [A-Z][\w' &().-]+\.", body)
+            and not _ABBREV_END_RE.search(body)):
+        body = body[:-1]
+        suffix_raw, suffix_zh = '.', '。'
     m_part = _SUFFIX_PART_RE.search(body)
     if m_part:
         suffix_raw = m_part.group(0)
@@ -646,6 +653,7 @@ _REASON_HINTS = {
     'truncated_short': '长英文段落译文异常过短、严重漏译',
     'truncated_formation': '编组名称在“+”或括号处截断，丢失车厢或编组状态后缀',
     'number_dropped': '丢失了原文中的关键数字/年份/车号（如年代、编号、速度或指令数字）',
+    'headcode_changed': '车次的数字与字母须完整保留，标题正文须译成中文',
     'inline_untranslated': '中文句子中夹杂未翻译的普通英文单词',
     'bare_foreign_word': '中文译文中裸留未翻译的外文词（请全部译为自然纯中文，不要附加英文括号注释）',
     'unsolicited_paren_gloss': '原文不含括号，请删除站名/地名/运营商后冗余的英文括号注释，直接输出自然纯中文',
@@ -797,6 +805,10 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
         reasons.append('truncated_formation')
 
     src_nums = _extract_significant_src_numbers(ss)
+    headcode = re.match(r'^(\d[A-Z]\d{2})\s+[-–—]\s+', ss)
+    if headcode and (not re.search(r'(?<![A-Za-z0-9])'+headcode[1]+r'(?![A-Za-z0-9])', zs)
+                     or (is_prefixed_non_service_title(ss) and re.search('[a-zA-Z]{4,}', ss) and not HAN.search(zs))):
+        reasons.append('headcode_changed')
     if src_nums:
         tgt_nums = _extract_target_numbers(ss, zs)
         if not src_nums.issubset(tgt_nums):
@@ -1056,6 +1068,7 @@ _FORMATION_DETECT_RE = re.compile(r'\s\+\s|\b\d+\s*[x×]\b|\b[x×]\s*\d+\b', re.
 _FORMATION_PRE_RE = re.compile(r'^(\d+)\s*[x×]\s+(.+)$', re.I)
 _FORMATION_POST_RE = re.compile(r'^(.+?)\s+[x×]\s*(\d+)$', re.I)
 _FORMATION_SUFFIX_UNIT_RE = re.compile(r'^(.*?)\s+(wagons?|coaches?|cars?)$', re.I)
+_CLASS_VARIANT_RE = re.compile(r'((?:[A-Z]+ )?Class (\d{3}))(/\d+)?(?: (\d+) Cars?)?', re.I)
 
 
 def try_compose_formation(source: str, term_lookup: dict[str, str]) -> str | None:
@@ -1094,6 +1107,15 @@ def try_compose_formation(source: str, term_lookup: dict[str, str]) -> str | Non
 
         # Check full segment first (in case term_lookup already maps e.g. 'MLA Wagons' or 'Light Locomotive')
         unit_zh = low_lookup.get(seg.lower())
+        variant = _CLASS_VARIANT_RE.fullmatch(seg) if is_pax and not unit_zh else None
+        if variant:
+            base, number, sub, cars = variant.groups()
+            known = low_lookup.get(base.lower(), '')
+            pattern = rf'(?<!\d){number}(?=\s*型)'
+            if len(re.findall(pattern, known)) == 1:
+                unit_zh = re.sub(pattern, number + (sub or ''), known)
+                if cars:
+                    unit_zh += f' {cars} 节编组'
         if unit_zh is None:
             m_suf = _FORMATION_SUFFIX_UNIT_RE.match(seg)
             if m_suf:

@@ -1937,11 +1937,11 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(flt_svc['origin'], 'Lawley Street F.L.T.')
         self.assertEqual(flt_svc['destination'], 'Felixstowe North F.L.T.')
 
-        # 2. Config default USE_GERMAN_REF=False & official_mem 'XX站' does not pollute city prompt_terms
+        # 2. Notebook uses selective German references, explicit False still opts out.
         src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
         cfg_ns = {}
         exec(src.split('# %% config\n', 1)[1].split('# %% load', 1)[0], cfg_ns)
-        self.assertFalse(cfg_ns['USE_GERMAN_REF'])
+        self.assertEqual(cfg_ns['USE_GERMAN_REF'], 'auto')
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

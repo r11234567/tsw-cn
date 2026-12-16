@@ -51,11 +51,11 @@ if CALIBRATE:
     # TSW7 简体中文工作台 · V5 / Colab L4
 
     1. 将 TSW7-V5-Input.zip 放到 MyDrive/TSW7-LocStudio/inputs/，有多个包时在第 1 节设置 INPUT_ZIP。第 2 节按 L4_PROFILE 载入参数。
-    2. balanced 使用 Qwen3-14B Q4_K_M、三路并发、关闭思考和异构二审。legacy 使用第 1 节的旧模型配置。
-    3. 首次建议将 CALIBRATE 设为 True，运行到第 3 节。比较相同的 96 个站名和 48 个普通任务。查看 outputs/bench 下的样本、耗时和 GPU 记录。测速消耗 CU，测试输出不写入正式记忆。通过率只表示通过程序检查。
-    4. 第 4 节预览后再执行第 5 节。断线续跑保持同一 RUN_TAG 并关闭重复测速。首次默认隔离历史记忆和外部 PAK。可将已审定的分包 CSV 放到 library/scoped_overrides.csv。
+    2. L4 默认 quality 使用 Qwen3.8-27B UD-Q4_K_M。balanced 使用 Qwen3-14B。均最多三路并发，关闭思考和二审。legacy 使用第 1 节的自定义参数。切换模式后从第 1 节重新执行。
+    3. 首次可保持 CALIBRATE=False，先运行到第 4 节。开启校准会额外消耗 CU，使用同一组 96 个站名和 48 个普通任务比较吞吐。结果见 outputs/bench。
+    4. 第 4 节分开显示规则命中和模型试译。检查原文、译文、语境、显存及有效速度后再执行第 5 节。测速和试译都不写入正式记忆。结构通过率无法衡量译意。各预设默认分开续跑，旧版进度需手动填入原 RUN_TAG。已审定的分包 CSV 可放到 library/scoped_overrides.csv。
     5. 第 6 节生成 DLC 和 Mods 包，梅德韦资产单独打包。检查 outputs/fallback.csv 与 review_report.csv。游戏版本更新后重新提取。
-    6. Windows 和付费 API 模式见仓库中的 studio.py。跨设备续跑需同步同一份输入和 library 下的记忆文件，避免两端同时写入。
+    6. Windows 和付费 API 模式见仓库中的 studio.py。跨设备续跑需指定相同的 --run-tag，使用同一份输入并同步 library 下的记忆文件，避免两端同时写入。
     ''')
 
     cell_specs = [

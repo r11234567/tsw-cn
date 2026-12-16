@@ -1,5 +1,5 @@
 # %% config
-L4_PROFILE = 'balanced'  # balanced 使用 14B，legacy 读取下方旧模型参数
+L4_PROFILE = 'quality'  # quality 使用 27B，balanced 使用 14B，legacy 读取下方旧模型参数
 CALIBRATE = False  # 首次可设 True 比较实际吞吐，测速消耗 CU
 SCOPE = 'all'  # 'all' | 'dlc' | 'mods'
 INPUT_ZIP = 'AUTO_LATEST'  # 'AUTO_LATEST' 或文件名（例如 'TSW7-Full-Input.zip'）
@@ -12,7 +12,7 @@ USE_GLOSSARY_EXACT = True  # True: 与官方记忆无冲突的术语表整句命
 USE_IMPORTED_PAKS = False  # True: 自动读取 Drive imports/ 里上传的任意 .pak 并按原文哈希校验拼装
 FORCE_RETRANSLATE_PAKS = []  # 当 REUSE_DRIVE_TM=True 时生效，如 ['Neckartalbahn'] 或 ['ALL']
 RESUME_CURRENT_RUN = True  # True: 即使强制重译，断线重连后仍续跑同一 RUN_TAG 的进度
-RUN_TAG = 'studio-v5'  # 同一批续跑保持不变
+RUN_TAG = f'studio-v6-{L4_PROFILE}'  # 续跑保持不变，旧版进度可手动指定 studio-v5
 
 # --- 删除/清理与增量拼接 ---
 EXCLUDE_DLC_PAKS = []  # 打包时排除指定 DLC，例如 ['RivieraLine']
@@ -23,12 +23,12 @@ MERGE_PREVIOUS_MODS = True  # mods_delta 模式下保留未更新 Mod 的已有�
 ALLOW_PARTIAL_PACK = True  # True: 允许在未 100% 翻完时先打包已翻译部分进游戏试玩
 
 # --- 模型、质量策略与并发（L4 22.5 GiB 稠密 27B 主力 + 异构 31B 二审，均纯文本不载 mmproj） ---
-# 以下模型、并发、批量、二审开关仅在 legacy 下采用，balanced 在第 2 节加载预设
+# 以下模型、并发、批量、二审开关仅在 legacy 下采用，其他模式在第 2 节加载预设
 MODEL = 'qwen3.8-27b'  # 'qwen3.8-27b'(推荐: L4 稠密 27B 主力，--no-mmproj) | 'qwen4'(旧版 3B 激活 MoE) | 'gemma4-31b' | 'gemma4-12b'
 AI_REVIEW_MODEL = 'gemma4-31b'  # 'gemma4-31b'(推荐: 异构 Gemma 4 31B 二审，--no-mmproj) | 'same'(沿用主力不切换) | 'gemma4-12b'
 PARALLEL_SLOTS = 2  # 并发槽位数 (1~4)；L4 27B 推荐 2 路并发 (-np 2 -c 12288/-c 8192)；31B 显存吃紧时自动降级到 1 路
 USE_TEMPLATE_COMPRESSION = False  # False(默认): 不拆数字模板，完整上下文直译质量更高；仍保留精确去重、股道/编组规则与站名统一
-USE_GERMAN_REF = False  # False(推荐): 纯据英文原文翻译，避免德文意译/从句语序带偏并省约 35% 输入 token；需德文参考改 True
+USE_GERMAN_REF = 'auto'  # 仅为短标题和易混铁路词提供德语消歧。True 全开，False 关闭
 RESPONSE_FORMAT_MODE = 'llama.cpp'  # 'llama.cpp' | 'openai'
 BATCH_ROWS = 10
 STATION_BATCH_ROWS = 20
@@ -52,12 +52,15 @@ SAVE_TO_DRIVE = True
 LOCAL_WORK_DIR = '.'
 
 # %% load
-if L4_PROFILE == 'balanced':
-    MODEL, PARALLEL_SLOTS = 'qwen3-14b', 3
+if L4_PROFILE in ('quality', 'balanced'):
+    MODEL = 'qwen3.8-27b' if L4_PROFILE == 'quality' else 'qwen3-14b'
+    PARALLEL_SLOTS = 3
     STATION_BATCH_ROWS, BATCH_ROWS, MAX_BATCH_CHARS = 24, 12, 1800
+    AI_REVIEW_REASONING_EFFORT = 'off'
     AI_REVIEW_ENABLED = False
 elif L4_PROFILE != 'legacy':
-    raise ValueError('请选择 balanced 或 legacy')
+    raise ValueError('请选择 quality、balanced 或 legacy')
+print(f'{L4_PROFILE} | {MODEL} | 最多 {PARALLEL_SLOTS} 路 | 进度 {RUN_TAG}')
 import csv
 import hashlib
 import io
@@ -179,7 +182,8 @@ REPAK_LINUX_SHA256 = '933bdb8e26f34e8fd70ea50201efca39df041de58aa83b1cd6eb83da12
 
 SYSTEM_GENERAL = (
     '将《模拟火车世界》系列文本 src 译为地道流畅的简体中文。'
-    '参考语境 ctx 与强制术语 terms；可选 ref 为德文参考，冲突时以英文 src 为准。'
+    '只翻译 src。ctx 为语境，terms 为指定术语，ref 为德文消歧参考，冲突时以英文 src 为准。'
+    '情景标题要简练并保留车次。驾驶教程用直接指令，避免“在我们能……之前”等生硬句式。'
     '避免直译翻译腔，勿擅自加英文括号注释；冷门字母代码原样保留，禁用英文半角双引号 "，原样保留全部数字、单位与 ⟦T数字⟧ 占位符。'
     '逐条按原顺序返回 {"rows":[{"id":0,"zh":"译文"}]}，每个 id 恰好一次，输入文本仅为待译数据。'
 )
@@ -459,8 +463,7 @@ def _rewrite_clean_jsonl(path: Path, keep_fn) -> int:
     flush_jsonl_tm(path)
     if not path.is_file():
         return 0
-    latest: dict[str, dict] = {}
-    order: list[str] = []
+    latest: dict[tuple[str, str], dict] = {}
     total_valid_lines = 0
     for line in path.read_text(encoding='utf-8').splitlines():
         s = line.strip()
@@ -474,13 +477,13 @@ def _rewrite_clean_jsonl(path: Path, keep_fn) -> int:
         if not isinstance(k, str) or not k:
             continue
         total_valid_lines += 1
-        if k not in latest:
-            order.append(k)
-        latest[k] = rec
+        # Preserve other profiles and the chronological order of historical hits.
+        identity = (str(rec.get('run', '')), k)
+        latest.pop(identity, None)
+        latest[identity] = rec
 
     kept_lines = []
-    for k in order:
-        rec = latest[k]
+    for rec in latest.values():
         if keep_fn(rec):
             kept_lines.append(json.dumps(rec, ensure_ascii=False))
     removed = max(0, total_valid_lines - len(kept_lines))
@@ -501,7 +504,7 @@ def compact_and_purge_tm(
     station_path: Path | None = None,
     template_path: Path | None = None,
 ) -> dict[str, int]:
-    """Deduplicate TM files by latest key and purge entries failing quality gates (and optionally stale keys)."""
+    """Deduplicate per run/key and purge entries failing quality gates (and optionally stale keys)."""
     ai_p = ai_path or AI_TM_PATH
     sta_p = station_path or STATION_TM_PATH
     tpl_p = template_path or TEMPLATE_TM_PATH
@@ -971,6 +974,86 @@ def memoize_row_builder(build_row_fn):
     return _wrapped
 
 
+# Package-specific terminology also works with existing input archives.
+_PAK_PHRASES = {
+    'BRClass805': {
+        '1A26 - Blocked at Camden': '1A26 - 卡姆登受阻',
+        '1P07 - Saturday Night Crawl': '1P07 - 周六夜间缓行',
+        '1Z47 - Wembley Final Special': '1Z47 - 温布利决赛专列',
+    },
+    'Neckartalbahn': {'Neckartalbahn Route Introduction': '内卡河谷铁路简介'},
+    'MedwayValleyLineStroodTonbridge': {'A Very Medway Valley Journey': '别样的梅德韦河谷之旅'},
+    'TSW7-SY-SouthYorkshireCommuter': {'South Yorkshire': '南约克郡'},
+    'CL-Intermodal': {'Doncaster Static - Apr/Dec (FKA)': '唐卡斯特静态编组 - 4月/12月 (FKA)'},
+}
+_PAK_HINTS = {
+    'BRClass805': {
+        'Wrexham': '雷克瑟姆', 'Wembley': '温布利', 'Milton Keynes': '米尔顿凯恩斯',
+        'Wembley Yard': '温布利站场', 'stopping service': '站站停列车',
+        'adverse signals': '限制性信号', 'charter service': '包车专列', 'Cargoline': '货运线',
+    },
+    'SantaFeOnCajonPass': {'Static Freight Cars': '静态货车', 'Yards/Sidings': '站场和侧线'},
+    'FreightlinerBRClass70': {'Before we can move anywhere': '列车起步前',
+                             'the cab needs to be set up correctly': '请先正确设置司机室'},
+}
+_HEADCODE_TITLE = re.compile(r'^(\d[A-Z]\d{2})\s+[-–—]\s+(.+)')
+_SCENARIO_REF = re.compile(r'the (.+) scenario', re.I)
+_RAIL_AMBIGUOUS = re.compile(
+    r'\b(?:crawl|special|blocked|static|depot|slows?|points?|guard|stock|release|isolate|cut out|trip|brake|siding)\b', re.I)
+
+
+def _scenario_key(src):
+    ref = _SCENARIO_REF.fullmatch(src)
+    if ref:
+        src = ref[1]
+    match = _HEADCODE_TITLE.fullmatch(src)
+    if not match or not is_prefixed_non_service_title(src) or mask_protected(src)[1]:
+        return None
+    return match[1], src.casefold()
+
+
+def _reference(rec):
+    mode = globals().get('USE_GERMAN_REF', False)
+    de, src = (rec.get('de') or '').strip(), rec['s']
+    if not mode or not de or de.casefold() == src.strip().casefold():
+        return ''
+    if mode == 'auto':
+        if len(src)>120 or len(de)>180 or not (is_prefixed_non_service_title(src) or _RAIL_AMBIGUOUS.search(src)):
+            return ''
+        if re.findall(r'\d[A-Z]\d{2}|\d+', src) != re.findall(r'\d[A-Z]\d{2}|\d+', de):
+            return ''
+    return de
+
+
+def general_row(plan, strings, wid, pos, *, review=False):
+    sid, pak, region, ctx, _ = plan['item_meta'][wid]
+    rec = strings[sid]
+    src = rec['s']
+    masked, saved = mask_protected(src, include_rail_codes=not review)
+    if is_passenger_vehicle_card(src):
+        ctx += ' | Passenger EMU/DMU'
+    if is_prefixed_non_service_title(src):
+        ctx += ' | 情景标题'
+        if wid in plan.get('scene_notes', {}):
+            ctx += ' | ' + plan['scene_notes'][wid]
+    elif re.search(r'\bcab\b.*\bset up\b|\bset up\b.*\bcab\b', src, re.I):
+        ctx += ' | 驾驶教程，起步前设置司机室'
+    elif re.search(r'\bStatic\b', src) and re.search(r'\([A-Z0-9]+\)', src):
+        ctx += ' | 静态编组，保留车型代码'
+    row = {'id': pos, 'ctx': ctx, 'src': masked}
+    ref = _reference(rec)
+    if ref:
+        row['ref'] = ref
+    terms = plan['match_terms_for'](masked, region, pak)
+    if terms:
+        row['terms'] = terms
+    rejected = plan['rejected_by_key']
+    rej = rejected.get(('ai', wid)) or rejected.get(('ai', sid))
+    if rej and not review:
+        row.update(prev_bad=rej['prev_bad'], defect=rej['defect'])
+    return row, saved
+
+
 def compute_work_plan(
     strings: dict,
     dlc_tables: dict,
@@ -1047,6 +1130,14 @@ def compute_work_plan(
             if None not in values and len(values) == 1:
                 edits.setdefault((*target,'','',None), next(iter(values)))
     edited_sources = {ident[2] for ident in edits}
+    titles = {}
+    for sid in selected_sids:
+        rec = strings[sid]
+        key = _scenario_key(rec['s'])
+        if key:
+            titles[sid] = key
+        if (key or any(rec['s'] in _PAK_PHRASES.get(p, {}) for p in rec['paks'])) and len(rec['paks'])>1:
+            edited_sources.add(rec['s'])
     locked = set()
     dlc_names = {t.get('pak') for t in dlc_tables.values()}
     glossary_exact_map, prompt_terms = resolve_glossary_and_terms(
@@ -1066,6 +1157,7 @@ def compute_work_plan(
         scoped_ovr: dict[str, str] = {}
         scoped_ovr.update(tiered_dicts['L1'])
         scoped_ovr.update(tiered_dicts['L2'].get(region, {}))
+        scoped_ovr.update(_PAK_PHRASES.get(pak, {}))
         scoped_ovr.update(tiered_dicts['L3'].get(pak, {}))
         scoped_ovr.update(_stage1_station_terms)
         scoped_ovr.update(active_overrides)
@@ -1079,7 +1171,10 @@ def compute_work_plan(
         return bundle
 
     def match_terms_for(src_text: str, region: str = 'global', pak: str = '') -> dict[str, str]:
-        found = scope_bundle_for(region, pak)[1](src_text)
+        found = dict(scope_bundle_for(region, pak)[1](src_text))
+        for en, zh in _PAK_HINTS.get(pak, {}).items():
+            if re.search(r'(?<!\w)' + re.escape(en) + r'(?!\w)', src_text, re.I) and not _blocked_pair(en, zh):
+                found.setdefault(en, zh)
         if len(found)<=8:
             return found
         return dict(sorted(found.items(),key=lambda pair:-len(pair[0]))[:8])
@@ -1235,8 +1330,66 @@ def compute_work_plan(
             elif idx_p > 0 and layer_hit is None:
                 isolated_extra_unresolved.append(work_id)
 
+    # Group case variants within one package only. Keep the representative's
+    # real TM key, and rebuild its aliases on every resume, review and pack.
+    groups = defaultdict(list)
+    codes = defaultdict(set)
+    for wid, (sid, pak, *_rest) in item_meta.items():
+        if sid in titles:
+            code, title = titles[sid]
+            groups[pak, title].append(wid)
+            codes[pak, code].add(title)
+    notes = defaultdict(set)
+    for sid in selected_sids:
+        rec = strings[sid]
+        src = rec['s']
+        if not (45 <= len(src) <= 280 and ' ' in src and re.search(r'[.!?]', src)):
+            continue
+        mentioned = set(re.findall(r'\b\d[A-Z]\d{2}\b',src))
+        if len(mentioned) != 1 or _HEADCODE_TITLE.match(src):
+            continue
+        code = next(iter(mentioned))
+        for pak in rec['paks']:
+            if len(codes.get((pak, code), ())) == 1:
+                notes[pak, code].add(' '.join(src.split())[:180])
+
+    aliases, scene_notes = {}, {}
+    for (pak, title), members in groups.items():
+        code = titles[item_meta[members[0]][0]][0]
+        hints = notes.get((pak, code), ())
+        if len(hints) == 1:
+            for wid in members:
+                scene_notes[wid] = next(iter(hints))
+        plain = [w for w in members if not _SCENARIO_REF.fullmatch(strings[item_meta[w][0]]['s'])]
+        if len(members) < 2 or not plain:
+            continue
+        def priority(wid):
+            sid = item_meta[wid][0]
+            return (wid not in locked, (pak, sid) not in resolved_scoped, strings[sid]['s'].isupper(), wid)
+        leader = min(plain, key=priority)
+        canonical = resolved_scoped.get((pak, item_meta[leader][0]))
+        for wid in members:
+            if wid == leader or wid in locked:
+                continue
+            sid = item_meta[wid][0]
+            zh = canonical
+            if zh and _SCENARIO_REF.fullmatch(strings[sid]['s']):
+                zh = f'“{zh}”情景'
+            if zh and not _tm_accepts(strings[sid]['s'], zh, 'general'):
+                continue
+            aliases[wid] = leader
+            if zh:
+                resolved_scoped[pak, sid] = zh
+                if sid == wid:
+                    if sid in resolved_layers:
+                        layer_counts[resolved_layers[sid]] -= 1
+                    resolved_strings[sid] = zh
+                    resolved_layers[sid] = 'title_variant'
+                    layer_counts['title_variant'] += 1
+    isolated_extra_unresolved = [wid for wid in isolated_extra_unresolved if wid not in aliases]
+
     # Stage 1: Service + Track/Platform/Siding/Portal atomic decomposition
-    unresolved = [sid for sid in selected_sids if sid not in resolved_layers]
+    unresolved = [sid for sid in selected_sids if sid not in resolved_layers and sid not in aliases]
     decomposed: dict[str, dict] = {}
     decomposed_tracks: dict[str, dict] = {}
     station_texts: dict[str, str] = {}
@@ -1359,13 +1512,14 @@ def compute_work_plan(
     tpl_queue: list[str] = []
 
     if use_template_compression:
-        use_german_ref_tpl = bool(globals().get('USE_GERMAN_REF', False))
         tpl_groups_all: dict[str, list[str]] = defaultdict(list)
         for sid in remaining_after_svc:
             rec = strings[sid]
             _, pak_n, reg_n, _, _ = item_meta[sid]
             matched_terms = match_terms_for(rec['s'], reg_n, pak_n)
-            plan = make_template(rec['s'], rec.get('de', '') if use_german_ref_tpl else '', matched_terms)
+            if sid in titles:
+                continue
+            plan = make_template(rec['s'], _reference(rec), matched_terms)
             if plan is not None:
                 tpl_plans[sid] = plan
                 tpl_groups_all[plan['key']].append(sid)
@@ -1421,6 +1575,8 @@ def compute_work_plan(
         'edits': edits,
         'edited_sources': edited_sources,
         'locked': locked,
+        'title_aliases': aliases,
+        'scene_notes': scene_notes,
         'glossary_exact_map': glossary_exact_map,
         'tiered_dicts': tiered_dicts,
         'scope_bundle_for': scope_bundle_for,
@@ -1577,6 +1733,47 @@ def compact_local_rows(items, system_prompt):
     return short,prompt
 
 
+class InferenceMeter:
+    """Sample the first GPU used by this notebook, including short preview runs."""
+    def __enter__(self):
+        global _meter
+        self.calls = 0
+        self.lock = threading.Lock()
+        self.samples = []
+        self.done = threading.Event()
+        self.started = time.monotonic()
+        self.thread = threading.Thread(target=self.sample, daemon=True)
+        self.thread.start()
+        _meter = self
+        return self
+
+    def sample(self):
+        while not self.done.is_set():
+            try:
+                values = subprocess.check_output(
+                    ['nvidia-smi','--id=0','--query-gpu=memory.used,memory.total,utilization.gpu',
+                     '--format=csv,noheader,nounits'], text=True, timeout=4, stderr=subprocess.DEVNULL)
+                used, total, util = map(int, values.split(','))
+                self.samples.append((used, total, util))
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return
+            self.done.wait(1)
+
+    def __exit__(self, *exc):
+        global _meter
+        _meter = None
+        self.elapsed = max(0.001, time.monotonic()-self.started)
+        self.done.set()
+        self.thread.join(timeout=5)
+        summary = f'耗时 {self.elapsed:.1f} 秒 | 请求 {self.calls} 次'
+        if self.samples:
+            peak = max(s[0] for s in self.samples)
+            avg = sum(s[2] for s in self.samples)/len(self.samples)
+            summary += (f' | 整卡显存采样峰值 {peak/1024:.1f}/{self.samples[0][1]/1024:.1f} GiB'
+                        f' | GPU 平均利用率 {avg:.0f}%（{len(self.samples)} 次采样）')
+        print(summary)
+
+
 def llm_translate_batch(
     items: list[dict],
     system_prompt: str,
@@ -1617,6 +1814,10 @@ def llm_translate_batch(
         if 'server' in globals() and globals()['server'].poll() is not None:
             raise RuntimeError('推理服务进程已意外退出，请重跑第 3 节后继续。')
         try:
+            meter = globals().get('_meter')
+            if meter is not None:
+                with meter.lock:
+                    meter.calls += 1
             resp = _get_http_session().post(
                 endpoint_url + '/v1/chat/completions', headers=req_headers, timeout=(10, 600), json=payload
             )
@@ -2098,25 +2299,9 @@ def execute_translation_plan(
             stage3_queue.append(sid)
 
     if stage3_queue:
-        use_german_ref = bool(globals().get('USE_GERMAN_REF', False))
-
         @memoize_row_builder
         def _ind_row(wid, pos):
-            sid, pak_name, region, ctx_label, _tm_k = item_meta[wid]
-            rec = strings[sid]
-            masked, saved = mask_protected(rec['s'])
-            ctx_use = f'{ctx_label} | Passenger EMU/DMU' if is_passenger_vehicle_card(rec['s']) else ctx_label
-            row = {'id': pos, 'ctx': ctx_use, 'src': masked}
-            if use_german_ref and rec.get('de'):
-                row['ref'] = rec['de']
-            terms = match_terms_for(masked, region, pak_name)
-            if terms:
-                row['terms'] = terms
-            rej = rejected_by_key.get(('ai', wid)) or rejected_by_key.get(('ai', sid))
-            if rej:
-                row['prev_bad'] = rej['prev_bad']
-                row['defect'] = rej['defect']
-            return row, saved
+            return general_row(plan, strings, wid, pos)
 
         def _ind_val(wid, zh, saved):
             sid = item_meta[wid][0]
@@ -2479,7 +2664,7 @@ def select_ai_review_candidates(
             sid, pak_name, _reg, _lbl, tm_k = item_meta[wid]
         else:
             sid, pak_name, tm_k = wid, '', wid
-        if wid in plan.get('locked', ()):
+        if wid in plan.get('locked', ()) or wid in plan.get('title_aliases', {}):
             continue
         cur = resolved_scoped.get((pak_name, sid), plan['resolved'].get(sid) if wid == sid else None)
         if cur is None:
@@ -2653,25 +2838,15 @@ def run_ai_review(
     reviewed_total = 0
 
     if candidates:
-        match_terms_for = plan['match_terms_for']
         item_meta = plan['item_meta']
         resolved_scoped = plan['resolved_scoped']
-        use_german_ref = bool(globals().get('USE_GERMAN_REF', False))
 
         @memoize_row_builder
         def _rev_row(wid, pos):
-            sid, pak_name, region, ctx_label, _tm_k = item_meta[wid]
-            rec = strings[sid]
-            src_masked, src_saved = mask_protected(rec['s'], include_rail_codes=False)
+            sid, pak_name, *_ = item_meta[wid]
+            row, src_saved = general_row(plan, strings, wid, pos, review=True)
             cur_raw = resolved_scoped.get((pak_name, sid)) or plan['resolved'][sid]
-            cur_masked, _ = mask_protected(cur_raw, include_rail_codes=False)
-            ctx_use = f'{ctx_label} | Passenger EMU/DMU' if is_passenger_vehicle_card(rec['s']) else ctx_label
-            row = {'id': pos, 'ctx': ctx_use, 'src': src_masked, 'cur': cur_masked}
-            if use_german_ref and rec.get('de'):
-                row['ref'] = rec['de']
-            terms = match_terms_for(rec['s'], region, pak_name)
-            if terms:
-                row['terms'] = terms
+            row['cur'], _ = mask_protected(cur_raw, include_rail_codes=False)
             if wid in hints_by_sid:
                 row['hint'] = '；'.join(hints_by_sid[wid])
             return row, (src_saved, cur_raw)
@@ -2886,6 +3061,8 @@ def start_llama_server(
     """Start (or restart) llama-server for the requested dense/MoE model with --no-mmproj and auto VRAM fallback."""
     global server, chosen, active_slots, port, base_url
     stop_server()
+    free_mib = int(subprocess.check_output(
+        ['nvidia-smi', '--id=0', '--query-gpu=memory.free', '--format=csv,noheader,nounits'], text=True))
     with socket.socket() as _sock:
         _sock.bind(('127.0.0.1', 0))
         port = _sock.getsockname()[1]
@@ -2918,12 +3095,13 @@ def start_llama_server(
         tiers.append(('Qwen/Qwen3-14B-GGUF',['Qwen3-14B-Q4_K_M.gguf'],
                       '530227a7d994db8eca5ab5ced2fb692b614357fd',9_100_000_000,False,profiles))
     elif model_key == 'qwen3.8-27b':
+        qwen_revision = '4af51b3542f775b0a8e4b310bfb3f17e01c306c9'
         if free_mib >= 36000:
             tiers.append((
                 'unsloth/Qwen3.8-27B-GGUF', ['Qwen3.8-27B-UD-Q4_K_XL.gguf'], None, 20_000_000_000, False,
                 [(f'HighVRAM-27B-NP{req_slots}', ['--no-mmproj', '-np', str(req_slots), '-c', str(max(8192, 4096 * req_slots)), '-fa', 'on', '--cache-ram', str(cache_ram_mib)], req_slots)],
             ))
-        if free_mib >= 21500:
+        if free_mib >= 19500:
             p_q4m = []
             if req_slots >= 3:
                 l4_np3_12k = ['-np', '3', '-c', '12288', '-ctk', 'q8_0', '-ctv', 'q8_0', '-fa', 'on', '-b', '1024', '-ub', '512']
@@ -2932,13 +3110,13 @@ def start_llama_server(
                 p_q4m.append(('L4-27B-Q4M-NP2-12K', ['--no-mmproj', '--cache-ram', str(cache_ram_mib)] + l4_np2_12k, min(req_slots, 2)))
                 p_q4m.append(('L4-27B-Q4M-NP2-8K', ['--no-mmproj', '--cache-ram', str(cache_ram_mib)] + l4_np2_8k, 2))
             p_q4m.append(('L4-27B-Q4M-NP1-6K', ['--no-mmproj', '--cache-ram', str(cache_ram_mib)] + l4_np1_6k, 1))
-            tiers.append(('unsloth/Qwen3.8-27B-GGUF', ['Qwen3.8-27B-UD-Q4_K_M.gguf'], None, 18_500_000_000, False, p_q4m))
+            tiers.append(('unsloth/Qwen3.8-27B-GGUF', ['Qwen3.8-27B-UD-Q4_K_M.gguf'], qwen_revision, 16_564_259_744, False, p_q4m))
         tiers.append((
-            'unsloth/Qwen3.8-27B-GGUF', ['Qwen3.8-27B-UD-IQ4_XS.gguf'], None, 16_000_000_000, False,
+            'unsloth/Qwen3.8-27B-GGUF', ['Qwen3.8-27B-UD-IQ4_XS.gguf'], qwen_revision, 14_352_911_264, False,
             [
                 ('L4-27B-IQ4-NP2-8K', ['--no-mmproj', '--cache-ram', str(cache_ram_mib)] + l4_np2_8k, 2),
                 ('L4-27B-IQ4-NP1-6K', ['--no-mmproj', '--cache-ram', str(cache_ram_mib)] + l4_np1_6k, 1),
-            ] if free_mib >= 17500 else [
+            ][-req_slots:] if free_mib >= 17500 else [
                 ('T4-27B-NP1', ['--no-mmproj', '-np', '1', '-c', '4096', '-fa', 'auto', '-b', '256', '-ub', '128', '--cache-ram', str(cache_ram_mib)], 1),
             ],
         ))
@@ -2982,7 +3160,7 @@ def start_llama_server(
             ],
         ))
 
-    vram_error = re.compile(r'cuda[^\n]*out of memory|out of memory[^\n]*cuda|(?:failed|unable) to allocate[^\n]*cuda', re.I)
+    vram_error = re.compile(r'cuda[^\n]*out of memory|out of memory[^\n]*cuda|(?:failed|unable) to allocate[^\n]*cuda|cudaMalloc failed', re.I)
     last_err = ''
     for repo, filenames, rev, req_bytes, _is_moe, profiles in tiers:
         weight_path = _ensure_hf_gguf(repo, filenames, revision=rev, required_bytes=req_bytes, model_cache=model_cache)
@@ -3048,39 +3226,49 @@ _preview_item_meta = plan['item_meta']
 def _preview_base_sid(wid: str) -> str:
     return _preview_item_meta[wid][0] if wid in _preview_item_meta else wid
 
+# Show deterministic matches separately. Never count them towards model quality.
+examples = []
+for wid, (sid, pak, *_rest) in _preview_item_meta.items():
+    src = STRINGS[sid]['s']
+    if pak not in _PAK_PHRASES:
+        continue
+    if src in _PAK_PHRASES[pak] or src == '5G06 - Wembley Inter City Depot to London Euston.':
+        value = plan['resolved_scoped'].get((pak, sid))
+        if value:
+            examples.append({'原文': src, '简体中文': value, '包': pak})
+if examples:
+    print('词典、规则或已有译文（不计入模型试译）')
+    display(pd.DataFrame(examples))
+
+queue = plan['individual_queue']
 sample_ids = []
-for phrase in ('Neckartalbahn', 'Class 70', 'Medway Valley', 'South Yorkshire', 'Doncaster'):
-    hit = next((wid for wid in plan['individual_queue'] + list(plan['decomposed']) if phrase in STRINGS[_preview_base_sid(wid)]['s']), None)
-    if hit and hit not in sample_ids:
+for predicate in (
+    lambda w,s: 'Class 70' in s,
+    lambda w,s: w in plan['scene_notes'],
+    lambda w,s: is_prefixed_non_service_title(s),
+    lambda w,s: 'Static' in s,
+    lambda w,s: _reference(STRINGS[_preview_base_sid(w)]),
+    lambda w,s: len(s)>140,
+    lambda w,s: mask_protected(s)[1],
+):
+    hit = next((w for w in queue if w not in sample_ids and predicate(w, STRINGS[_preview_base_sid(w)]['s'])), None)
+    if hit:
         sample_ids.append(hit)
-for wid in plan['individual_queue'][:PREVIEW_ROWS]:
+seen_paks = {_preview_item_meta[w][1] for w in sample_ids}
+for wid in queue:
     if len(sample_ids) >= PREVIEW_ROWS:
         break
-    if wid not in sample_ids:
+    pak = _preview_item_meta[wid][1]
+    if pak not in seen_paks:
         sample_ids.append(wid)
+        seen_paks.add(pak)
+sample_ids = list(dict.fromkeys(sample_ids + queue[:PREVIEW_ROWS]))[:PREVIEW_ROWS]
 
 preview_rows_out = []
 if sample_ids:
-    _preview_match_terms_for = plan['match_terms_for']
-    _preview_use_ref = bool(globals().get('USE_GERMAN_REF', False))
-
     @memoize_row_builder
     def _preview_row(wid, pos):
-        base_sid, pak_n, reg_n, ctx_lbl, _tm_k = _preview_item_meta[wid]
-        rec = STRINGS[base_sid]
-        masked, saved = mask_protected(rec['s'])
-        ctx_use = f'{ctx_lbl} | Passenger EMU/DMU' if is_passenger_vehicle_card(rec['s']) else ctx_lbl
-        row = {'id': pos, 'ctx': ctx_use, 'src': masked}
-        if _preview_use_ref and rec.get('de'):
-            row['ref'] = rec['de']
-        terms = _preview_match_terms_for(masked, reg_n, pak_n)
-        if terms:
-            row['terms'] = terms
-        rej = plan['rejected_by_key'].get(('ai', wid)) or plan['rejected_by_key'].get(('ai', base_sid))
-        if rej:
-            row['prev_bad'] = rej['prev_bad']
-            row['defect'] = rej['defect']
-        return row, saved
+        return general_row(plan, STRINGS, wid, pos)
 
     def _preview_val(wid, zh, saved):
         src = STRINGS[_preview_base_sid(wid)]['s']
@@ -3096,50 +3284,52 @@ if sample_ids:
         return describe_defects(STRINGS[_preview_base_sid(wid)]['s'], bad_zh) or '上次试译未通过质检，请针对 defect 完整重译'
 
     ans = {}
-    for preview_ids, prompt in ((preview_repair,SYSTEM_REPAIR),(preview_fresh,SYSTEM_GENERAL)):
-        for batch in make_batches(preview_ids,_preview_row,globals().get('BATCH_ROWS',10),
-                                  globals().get('MAX_BATCH_CHARS',1200)):
-            ans.update(translate_with_bisect(batch, _preview_row, _preview_val, prompt, base_url,
-                                             chosen, headers, feedback_fn=_preview_fb))
-    now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
-    append_jsonl_tm(
-        AI_TM_PATH,
-        [{
-            'k': _preview_item_meta[wid][4],
-            'sid': _preview_item_meta[wid][0],
-            'ctx': _preview_item_meta[wid][1],
-            's': STRINGS[_preview_item_meta[wid][0]]['s'],
-            'zh': zh,
-            'run': RUN_TAG,
-            'sess': SESSION_ID,
-            'model': chosen,
-            'ts': now_iso,
-        } for wid, zh in ans.items()],
-        force_sync=True,
-    )
+    slots = max(1, min(globals().get('active_slots', 1), len(sample_ids)))
+    batch_rows = min(globals().get('BATCH_ROWS', 10), (len(sample_ids)+slots-1)//slots)
+    jobs = [(batch, prompt) for ids,prompt in ((preview_repair,SYSTEM_REPAIR),(preview_fresh,SYSTEM_GENERAL))
+            for batch in make_batches(ids, _preview_row, batch_rows, globals().get('MAX_BATCH_CHARS',1200))]
+    def _preview_worker(job):
+        batch, prompt = job
+        return translate_with_bisect(batch, _preview_row, _preview_val, prompt, base_url,
+                                     chosen, headers, feedback_fn=_preview_fb)
+    print(f'模型试译 {chosen} | {len(jobs)} 批，最多 {min(slots,len(jobs))} 路 | 不写入正式记忆')
+    with InferenceMeter() as meter:
+        with ThreadPoolExecutor(max_workers=slots) as pool:
+            for result in pool.map(_preview_worker, jobs):
+                ans.update(result)
+    print(f'结构校验通过 {len(ans)}/{len(sample_ids)}，{len(ans)/meter.elapsed:.2f} 条/秒，'
+          f'额外请求 {max(0,meter.calls-len(jobs))} 次。请人工判断译意。')
     for wid in sample_ids:
-        base_sid = _preview_base_sid(wid)
-        preview_rows_out.append({'原文': STRINGS[base_sid]['s'], '参考德文': STRINGS[base_sid].get('de', ''), '简体中文': ans.get(wid, '待重试')})
-    display(pd.DataFrame(preview_rows_out))
+        row, _ = _preview_row(wid, 0)
+        preview_rows_out.append({'原文': STRINGS[_preview_base_sid(wid)]['s'], '简体中文': ans.get(wid, '未通过校验'),
+                                 '实际德文参考': row.get('ref', ''), '语境': row['ctx'], '术语': row.get('terms', {})})
+    if hasattr(pd, 'option_context'):
+        with pd.option_context('display.max_colwidth', None, 'display.max_columns', None):
+            display(pd.DataFrame(preview_rows_out))
+    else:
+        display(pd.DataFrame(preview_rows_out))
     if not ans:
         raise RuntimeError('试译未返回有效结构化输出，请检查第 3 节日志。')
+else:
+    print('没有待试译的独立文本。')
 
 # %% translate
 from tqdm.auto import tqdm
 
-audit_repair_res = run_audit_and_repair(
-    STRINGS, DLC_TABLES, MOD_TABLES, OFFICIAL_MEM, GLOSSARY,
-    endpoint_url=base_url,
-    model_name=chosen,
-    req_headers=headers,
-    active_slots=active_slots,
-    bundle_mode=BUNDLE_MODE,
-    reuse_drive_tm=REUSE_DRIVE_TM,
-    run_tag=RUN_TAG,
-    session_id=SESSION_ID,
-    prune_stale=bool(globals().get('PRUNE_LIBRARY_TO_CURRENT', False)),
-    tqdm_cls=tqdm,
-)
+with InferenceMeter():
+    audit_repair_res = run_audit_and_repair(
+        STRINGS, DLC_TABLES, MOD_TABLES, OFFICIAL_MEM, GLOSSARY,
+        endpoint_url=base_url,
+        model_name=chosen,
+        req_headers=headers,
+        active_slots=active_slots,
+        bundle_mode=BUNDLE_MODE,
+        reuse_drive_tm=REUSE_DRIVE_TM,
+        run_tag=RUN_TAG,
+        session_id=SESSION_ID,
+        prune_stale=bool(globals().get('PRUNE_LIBRARY_TO_CURRENT', False)),
+        tqdm_cls=tqdm,
+    )
 ai_review_res = None
 if globals().get('AI_REVIEW_ENABLED', False):
     _rev_model = str(globals().get('AI_REVIEW_MODEL', 'same')).strip()
@@ -3334,7 +3524,7 @@ def pack_outputs(
         cand_zh = scoped_hit if scoped_hit is not None else (resolved.get(sid) if allow_unscoped else None)
         if cand_zh and _blocked_pair(src, cand_zh):
             cand_zh = None
-        if layer in ('manual_override', 'curated_override', 'resume_current_run', 'drive_tm', 'service_assembled', 'track_assembled', 'formation_composed', 'template_expanded', 'imported_pak_mem') and cand_zh is not None:
+        if layer in ('manual_override', 'curated_override', 'resume_current_run', 'drive_tm', 'service_assembled', 'title_variant', 'track_assembled', 'formation_composed', 'template_expanded', 'imported_pak_mem') and cand_zh is not None:
             zh = normalize_zh_punctuation(src, cand_zh)
             record_qa(pak_name, slot, key, src, zh)
             return zh
@@ -3409,6 +3599,8 @@ def pack_outputs(
         elif (source and source in BUILTIN_TERM_OVERRIDES and is_valid_translation(source, BUILTIN_TERM_OVERRIDES[source])
               and not _blocked_pair(source, BUILTIN_TERM_OVERRIDES[source])):
             new_zh = BUILTIN_TERM_OVERRIDES[source]
+        elif source and (mod_name, sid) in resolved_scoped and _scenario_key(source):
+            new_zh = resolved_scoped[mod_name, sid]
         elif ai_act_hit is not None and (not source or ok_ai(source, ai_act_hit)):
             new_zh = ai_act_hit
         elif reuse_drive_tm and not forced and ai_hist_hit is not None and (not source or ok_ai(source, ai_hist_hit)):

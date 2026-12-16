@@ -20,7 +20,7 @@ from setup_4060 import BINARY, WEIGHTS
 
 ROOT = Path(__file__).resolve().parent
 PRESETS = {
-    'l4': dict(slots=3, rows=12, stations=24, chars=1800, model='qwen3-14b'),
+    'l4': dict(slots=3, rows=12, stations=24, chars=1800, model='qwen3.8-27b'),
     '4060': dict(slots=2, rows=8, stations=14, chars=1350, model='qwen3-4b'),
     'api': dict(slots=2, rows=16, stations=24, chars=2400, model=''),
 }
@@ -34,7 +34,7 @@ def arguments(argv=None):
     p.add_argument('--work',type=Path,default=ROOT/'output/v5/work')
     p.add_argument('--pak',action='append',help='Exact DLC or Mod name, repeatable')
     p.add_argument('--scope',choices=('all','dlc','mods'),default='all')
-    p.add_argument('--run-tag',default='studio-v5')
+    p.add_argument('--run-tag')
     p.add_argument('--slots',type=int)
     p.add_argument('--chars',type=int)
     p.add_argument('--model')
@@ -55,6 +55,9 @@ def arguments(argv=None):
     if not args.model and args.mode=='4060' and args.gguf!=WEIGHTS:
         args.model = args.gguf.stem
     args.model = args.model or preset['model']
+    if not args.run_tag:
+        tags = {'qwen3.8-27b':'studio-v6-quality', 'qwen3-14b':'studio-v6-balanced'}
+        args.run_tag = tags.get(args.model,'studio-v6-legacy') if args.mode=='l4' else 'studio-v5'
     profile = {}
     winner = args.work/'bench'/'winner.json'
     if args.action=='run' and args.mode=='4060' and winner.is_file() and not args.endpoint:
@@ -97,6 +100,8 @@ def load(args):
                   DLC_BINARY_PATCHES={p[15:]:z.read(p) for p in z.namelist() if p.startswith('binary_patches/')})
         strings,dlc,mods,mem,glossary = [read(n) for n in ('strings','dlc_tables','mod_tables','official_memory','glossary')]
     preset = PRESETS[args.mode]
+    if args.mode=='l4':
+        ns.update(AI_REVIEW_REASONING_EFFORT='off', USE_GERMAN_REF='auto')
     ns.update(MODEL=args.model,PARALLEL_SLOTS=args.slots,MAX_BATCH_CHARS=args.chars,COMPACT_LOCAL=args.mode=='4060',
               STATION_BATCH_ROWS=preset['stations'],BATCH_ROWS=preset['rows'],MAX_RETRY_DEPTH=3)
     dlc_names = {t['pak'] for t in dlc.values()} if args.scope!='mods' else set()

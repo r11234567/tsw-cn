@@ -1,6 +1,6 @@
 """Repeatable local and Colab calibration. Does not write translation memory."""
 def tsw_bench(runtime, data, url, model, slots=2, chars=1200, stations=96, general=48,
-              use_de=False, folder='.', mock=False):
+              use_de=None, folder='.', mock=False):
     import json, tempfile, time, types, threading, hashlib, subprocess
     from pathlib import Path
     from concurrent.futures import ThreadPoolExecutor
@@ -14,6 +14,9 @@ def tsw_bench(runtime, data, url, model, slots=2, chars=1200, stations=96, gener
         raise ValueError("测速参数超出范围")
     strings,dlc,mods,official,glossary=data
     env=runtime.copy()
+    if use_de is None:
+        use_de=runtime.get('USE_GERMAN_REF',False)
+    env['USE_GERMAN_REF']=use_de
     for k,v in list(env.items()):
         if isinstance(v,types.FunctionType) and v.__globals__ is runtime and not v.__closure__:
             env[k]=types.FunctionType(v.__code__,env,v.__name__,v.__defaults__,v.__closure__)
@@ -78,13 +81,11 @@ def tsw_bench(runtime, data, url, model, slots=2, chars=1200, stations=96, gener
             return plan['station_texts'][k] if st else strings[plan['item_meta'][k][0]]['s']
         def build(k,pos):
             s=source(k)
-            if st: reg,pak,ctx=plan['station_scopes'][k]
-            else:
-                sid,pak,reg,ctx,_=plan['item_meta'][k]
-                if env['is_passenger_vehicle_card'](s): ctx+=' | Passenger EMU/DMU'
+            if not st:
+                return env['general_row'](plan,strings,k,pos)
+            reg,pak,ctx=plan['station_scopes'][k]
             masked,saved=env['mask_protected'](s)
             row=dict(id=pos,ctx=ctx,src=masked)
-            if not st and use_de and strings[sid].get('de'): row['ref']=strings[sid]['de']
             terms=plan['match_terms_for'](masked,reg,pak)
             if terms: row['terms']=terms
             return row,saved
