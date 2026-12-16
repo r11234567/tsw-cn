@@ -992,6 +992,20 @@ _PAK_PHRASES = {
         '1P07 - Saturday Night Crawl': '1P07 - 周六夜间缓行',
         '1Z47 - Wembley Final Special': '1Z47 - 温布利决赛专列',
         'Cargoline HOA': 'Cargoline HOA',
+        'Drive the empty stock move for the Class 323 Farewell Tour from Soho to Birmingham.':
+            '驾驶 323 型动车组告别之旅的空车回送任务，从索霍开往伯明翰。',
+        'A special charter service is operating from Wrexham to Wembley for the football final. '
+        'Operate the leg foward from Milton Keynes before stabling the set on Wembley Yard.':
+            '足球决赛期间将开行从雷克瑟姆前往温布利的包车专列。请接手米尔顿凯恩斯至温布利的后续区段，随后将列车停放在温布利站场。',
+        'Begin your journey with the Class 805 Evero by learning the fundamentals of this modern bi-mode unit. '
+        'From cab setup to smooth departures, get familiar with the systems and handling needed for high-speed express service.':
+            '驾驶 805 型 Evero 双模动车组，熟悉这款现代列车的基本操作。从驾驶室准备到平稳起步，了解高速特快运营所需的系统和操控方式。',
+    },
+    'BirminghamCrewe': {
+        'A passenger door has become stuck. Indentify and manually operate the door to unstick it.':
+            '有扇乘客车门卡住了。找出故障车门的位置，通过手动操作解除卡死状态。',
+        'A passenger door has become stuck. Identify and manually operate the door to unstick it.':
+            '有扇乘客车门卡住了。找出故障车门的位置，通过手动操作解除卡死状态。',
     },
     'Neckartalbahn': {'Neckartalbahn Route Introduction': '内卡河谷铁路简介'},
     'MedwayValleyLineStroodTonbridge': {'A Very Medway Valley Journey': '别样的梅德韦河谷之旅'},
@@ -1001,7 +1015,10 @@ _PAK_PHRASES = {
 _PAK_HINTS = {
     'BRClass805': {
         'Wrexham': '雷克瑟姆', 'Wembley': '温布利', 'Milton Keynes': '米尔顿凯恩斯',
-        'Wembley Yard': '温布利站场', 'stopping service': '站站停列车',
+        'Wembley Yard': '温布利站场', 'Soho': '索霍', 'Birmingham': '伯明翰',
+        'Class 323': '323 型动车组', 'Farewell Tour': '告别之旅',
+        'Class 805 Evero': '805 型 Evero 双模动车组', 'Evero': 'Evero',
+        'stopping service': '站站停列车',
         'adverse signals': '限制性信号', 'charter service': '包车专列',
     },
     'SantaFeOnCajonPass': {'Static Freight Cars': '静态货车', 'Yards/Sidings': '站场和侧线'},

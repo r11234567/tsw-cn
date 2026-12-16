@@ -1207,7 +1207,7 @@ def clustering_stem_key(source: str) -> str:
 
 
 _HIGH_RISK_STRICT_RE = re.compile(
-    r'\b(?:unisolate|deactivate|isolate|bumper|trigger|shoes?|ac\b|cool|blind|switch(?:es)?|limit\s+of\s+shunt|possession|hpt|climb\s+up|bell)\b',
+    r'\b(?:unisolate|deactivate|isolate|unstick|stuck|stabling|empty\s+stock|charter\s+service|farewell\s+tour|bi[- ]mode|operate\s+the\s+leg|bumper|trigger|shoes?|ac\b|cool|blind|switch(?:es)?|limit\s+of\s+shunt|possession|hpt|climb\s+up|bell)\b',
     re.I,
 )
 _PHRASAL_UP_DOWN_RE = re.compile(
@@ -1247,7 +1247,9 @@ def is_high_risk_review_item(source: str) -> bool:
         return False
     if is_prefixed_non_service_title(s):
         return True
-    if len(s) <= 100 and _HIGH_RISK_STRICT_RE.search(s):
+    # These operational phrases are easy to render fluently while reversing or
+    # weakening the instruction. Include them even in longer tutorial prose.
+    if len(s) <= 500 and _HIGH_RISK_STRICT_RE.search(s):
         return True
     if len(s) <= 45 and _HIGH_RISK_DIR_RE.search(_PHRASAL_UP_DOWN_RE.sub(' ', s)):
         return True

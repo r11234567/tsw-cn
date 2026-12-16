@@ -2840,7 +2840,13 @@ class StudioTests(unittest.TestCase):
             'Set up the cab and slow down before the station',
         ):
             self.assertFalse(text_ops.is_high_risk_review_item(skip_s), skip_s)
-        for keep_s in ('Unisolate Brake', 'Shoes Down', '1P07 - Saturday Night Crawl', 'Check ZBS status'):
+        for keep_s in (
+            'Unisolate Brake', 'Shoes Down', '1P07 - Saturday Night Crawl', 'Check ZBS status',
+            'Drive the empty stock move for the Class 323 Farewell Tour from Soho to Birmingham.',
+            'A passenger door has become stuck. Identify and manually operate the door to unstick it.',
+            'Begin your journey with the Class 805 Evero by learning the fundamentals of this modern bi-mode unit. '
+            'From cab setup to smooth departures, get familiar with the systems and handling needed for high-speed express service.',
+        ):
             self.assertTrue(text_ops.is_high_risk_review_item(keep_s), keep_s)
 
         # 3) P1-7: try_compose_formation handles [AI], [Expert], [Light]
