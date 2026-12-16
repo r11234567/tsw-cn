@@ -991,6 +991,7 @@ _PAK_PHRASES = {
         '1A26 - Blocked at Camden': '1A26 - 卡姆登受阻',
         '1P07 - Saturday Night Crawl': '1P07 - 周六夜间缓行',
         '1Z47 - Wembley Final Special': '1Z47 - 温布利决赛专列',
+        'Cargoline HOA': 'Cargoline HOA',
     },
     'Neckartalbahn': {'Neckartalbahn Route Introduction': '内卡河谷铁路简介'},
     'MedwayValleyLineStroodTonbridge': {'A Very Medway Valley Journey': '别样的梅德韦河谷之旅'},
@@ -1001,7 +1002,7 @@ _PAK_HINTS = {
     'BRClass805': {
         'Wrexham': '雷克瑟姆', 'Wembley': '温布利', 'Milton Keynes': '米尔顿凯恩斯',
         'Wembley Yard': '温布利站场', 'stopping service': '站站停列车',
-        'adverse signals': '限制性信号', 'charter service': '包车专列', 'Cargoline': '货运线',
+        'adverse signals': '限制性信号', 'charter service': '包车专列',
     },
     'SantaFeOnCajonPass': {'Static Freight Cars': '静态货车', 'Yards/Sidings': '站场和侧线'},
     'FreightlinerBRClass70': {'Before we can move anywhere': '列车起步前',

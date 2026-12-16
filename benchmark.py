@@ -178,8 +178,11 @@ def l4_profiles(capacity):
 
 def calibrate_l4(runtime, data):
     """Keep quality choice explicit. Rank concurrency only within each weight file."""
+    import csv
+    import hashlib
     import json
     import time
+    from pathlib import Path
     compare = runtime['COMPARE_QUANTS']
     model = runtime['MODEL']
     if compare and model!='qwen3.8-27b':
@@ -204,6 +207,32 @@ def calibrate_l4(runtime, data):
         results[q if compare else runtime['chosen']] = result
     report = folder/f'comparison-{time.time_ns()}.json'
     report.write_text(json.dumps(results,ensure_ascii=False,indent=2),encoding='utf8')
+    quant_order = ('Q4_K_M','Q5_K_M','Q5_K_XL')
+    runs = {}
+    for q in quant_order:
+        record = results.get(q)
+        if not record or not record.get('folder'):
+            continue
+        sample_dir = Path(record['folder'])
+        for stage in ('station','general'):
+            path = sample_dir/f'{stage}-samples.json'
+            if path.is_file():
+                runs[q,stage] = {row.get('work_id'):row for row in json.loads(path.read_text(encoding='utf8'))}
+    review_path = folder/'quant-review.csv'
+    if runs:
+        with review_path.open('w',encoding='utf-8-sig',newline='') as f:
+            writer=csv.DictWriter(f,['stage','work_id','source','Q4_K_M','Q5_K_M','Q5_K_XL'])
+            writer.writeheader()
+            for stage in ('general','station'):
+                quant_rows={q:r for (q,s),r in runs.items() if s==stage}
+                common=set.intersection(*(set(r) for r in quant_rows.values())) if quant_rows else set()
+                ids=sorted(common,
+                           key=lambda wid:hashlib.sha256(wid.encode()).digest())[:48]
+                for wid in ids:
+                    records=[runs.get((q,stage),{}).get(wid,{}) for q in quant_order]
+                    writer.writerow(dict(stage=stage,work_id=wid,source=records[0].get('src',''),
+                                         **{q:records[i].get('zh','') for i,q in enumerate(quant_order)}))
+        print('不同量化相同样本对照（逐条人工盲审）：',review_path)
     print('同样本测速结果',results,report)
     best = results[selected if compare else runtime['chosen']]
     if not best:

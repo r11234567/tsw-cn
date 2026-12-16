@@ -253,14 +253,17 @@ class Modes(unittest.TestCase):
         depot = '5G06 - Wembley Inter City Depot to London Euston.'
         cases = {'1P07 - Saturday Night Crawl':'周六夜间缓行',
                  '1Z47 - Wembley Final Special':'温布利决赛专列',
-                 '1A26 - Blocked at Camden':'卡姆登受阻'}
+                 '1A26 - Blocked at Camden':'卡姆登受阻',
+                 'Cargoline HOA':'Cargoline HOA'}
         strings={s:dict(s=s,paks=['BRClass805'],scopes=['dlc'])
                  for s in [depot,*cases,*(t.upper() for t in cases)]}
         p = ns['compute_work_plan'](strings,{}, {}, {}, {'London Euston':'伦敦尤斯顿'})
-        for src,body in cases.items():
+        for src,body in list(cases.items())[:3]:
             self.assertEqual(p['resolved'][src],src[:7]+body)
             self.assertEqual(p['resolved'][src.upper()],p['resolved'][src])
         self.assertEqual(p['resolved'][depot],'5G06 - 温布利城际车辆段 — 伦敦尤斯顿。')
+        self.assertEqual(p['resolved']['Cargoline HOA'],'Cargoline HOA')
+        self.assertNotIn('Cargoline',p['match_terms_for']('Cargoline HOA','uk','BRClass805'))
         self.assertIsNone(text_ops.decompose_service('5G06 - Move the train to London Euston.'))
         self.assertEqual(text_ops.try_compose_formation('AWC Class 805/0 10 Car [Loaded]',
                          {'AWC Class 805':'阿万蒂西海岸 805 型动车组'}),
@@ -269,6 +272,12 @@ class Modes(unittest.TestCase):
         phrase = 'Before we can move anywhere, the cab needs to be set up correctly.'
         self.assertEqual(p['match_terms_for'](phrase,'uk','FreightlinerBRClass70')['Before we can move anywhere'],'列车起步前')
         self.assertNotIn('Before we can move anywhere',p['match_terms_for'](phrase,'uk','Other'))
+
+    def test_unstick_is_not_unlock(self):
+        source='Indetify and manually operate the door to unstick it.'
+        self.assertIn('domain_mistranslation',
+                      text_ops.hard_rejection_reasons(source,'请找到该车门并手动操作以将其解锁。'))
+        self.assertTrue(text_ops.is_acceptable_translation(source,'请找到该车门并手动操作，以解除卡滞。'))
 
     def test_preview_parallel_and_read_only(self):
         ns = self.ns

@@ -596,6 +596,7 @@ def find_unsolicited_paren_glosses(source: str, target: str) -> list[str]:
 
 
 _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
+    (re.compile(r'\bunstick\b', re.I), re.compile(r'解锁|开锁|上锁'), 'unstick it 指排除卡滞/恢复活动，非“解锁”；按上下文译为“解除卡滞”'),
     (re.compile(r'\b(?:Isle\s+of\s+Grain|Grain\s+Oil|Grain\b[^\n]*\bTerminal)\b', re.I), re.compile(r'谷物'), 'Grain Oil Terminal 为格雷恩油库/格雷恩石油码头，Grain 是地名非“谷物”'),
     (re.compile(r'\bCarlisle\s+N\.Y\.', re.I), re.compile(r'纽约'), 'Carlisle N.Y. 为“卡莱尔新编组场（New Yard）”，非“纽约”'),
     (re.compile(r'\bDrs\b', re.I), re.compile(r'司机室'), 'DRS 为 Direct Rail Services 货运公司缩写，非“司机室”'),

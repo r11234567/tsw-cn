@@ -1,3 +1,4 @@
+import csv
 import tempfile
 import requests
 import unittest
@@ -88,13 +89,26 @@ class ReferencePass(unittest.TestCase):
                 raise MemoryError()
             runtime.update(chosen=quant,active_slots=6 if quant=='Q5_K_M' else 8)
         runtime['start_llama_server']=start
-        with patch.object(benchmark,'sweep',return_value={'slots':4,'chars':1800}) as sweep:
+        def fake_sweep(runtime,data,url,model,slots,profiles,folder,**kwargs):
+            sample=Path(folder).parent/model
+            sample.mkdir(parents=True)
+            (sample/'general-samples.json').write_text(
+                '[{"work_id":"prose-1","src":"Drive this service from A to B.","zh":"驾驶该列车从A开往B。"}]',
+                encoding='utf8')
+            (sample/'station-samples.json').write_text(
+                '[{"work_id":"station-1","src":"Crewe","zh":"克鲁"}]',encoding='utf8')
+            return {'slots':4,'chars':1800,'folder':str(sample)}
+        with patch.object(benchmark,'sweep',side_effect=fake_sweep) as sweep:
             benchmark.calibrate_l4(runtime,())
         self.assertEqual(calls,[('Q4_K_M',True),('Q5_K_XL',True),('Q5_K_M',True)])
         self.assertEqual(sweep.call_count,2)
         self.assertEqual(runtime['active_slots'],4)
         self.assertEqual(runtime['chosen'],'Q5_K_M')
         self.assertIn((8,1800),benchmark.l4_profiles(8))
+        with (self.root/'bench'/'quant-review.csv').open(encoding='utf-8-sig',newline='') as f:
+            rows=list(csv.DictReader(f))
+        self.assertEqual([r['work_id'] for r in rows],['prose-1','station-1'])
+        self.assertEqual(rows[0]['Q5_K_M'],'驾驶该列车从A开往B。')
 
     def test_review_skip_and_switch(self):
         ns=self.ns
