@@ -211,6 +211,13 @@ class Modes(unittest.TestCase):
             self.assertEqual(cmd[cmd.index('--reasoning')+1],'off')
             self.assertEqual(cmd[cmd.index('-ngl')+1],'999')
             self.assertIn('--no-mmproj',cmd)
+        commands.clear()
+        name, slots = ns['start_llama_server']('gemma4-31b', parallel_slots=6)
+        self.assertIn('gemma-4-31B-it-IQ4_XS.gguf', name)
+        self.assertEqual(slots, 4)
+        self.assertEqual([(cmd[cmd.index('-np')+1],cmd[cmd.index('-c')+1]) for cmd in commands],
+                         [('6','24576'), ('5','20480'), ('4','16384')])
+        self.assertEqual(ns['_ensure_hf_gguf'].call_count,2)
 
     def test_titles_across_packages_and_context(self):
         title = '2Z36 - A Night Crawl'

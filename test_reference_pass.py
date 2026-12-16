@@ -1,4 +1,5 @@
 import csv
+import json
 import tempfile
 import requests
 import unittest
@@ -123,7 +124,57 @@ class ReferencePass(unittest.TestCase):
         ns['select_ai_review_candidates'].return_value=(['1'],{},{})
         ns['run_secondary_review'](({},),None)
         self.assertEqual(ns['start_llama_server'].call_args.args[0],'gemma4-31b')
+        self.assertEqual(ns['start_llama_server'].call_args.kwargs['parallel_slots'],6)
         self.assertEqual(ns['run_ai_review'].call_args.kwargs['model_name'],'critic')
         ns['append_review_done']([{'run':'v6','k':'1','h':'a'}])
         self.assertFalse(ns['load_review_done'](run_tag='v7'))
         self.assertTrue(ns['load_review_done'](run_tag='v6'))
+
+    def test_compact_review_rejects_ambiguous_decisions(self):
+        parse = self.ns['_compact_review_results']
+        result = parse('{"0":["OK"],"0":["OK"],"1":["OK"],"2":[],"3":["OK","bad"],'
+                       '"4":["改译","原因"],"5":["OK"]}',5)
+        self.assertEqual(result,{1:dict(ok=True,zh='',note=''),4:dict(ok=False,zh='改译',note='原因')})
+        self.assertEqual(parse('["OK"]',1),{})
+
+    def test_hot_review_preserves_checkpoints_and_retries_incomplete_results(self):
+        ns = self.ns
+        strings = {text_sha16(s):dict(s=s, de='', scopes=['dlc'], paks=['Sample'])
+                   for s in ['Show the light.', 'Move the handle.', 'Reset the alarm.', 'Wait here.']}
+        keys = list(strings)
+        ns.update(STRINGS=strings, AI_REVIEW_MODEL='gemma4-31b', AI_REVIEW_REASONING_EFFORT='off',
+                  AI_REVIEW_SCOPE='all', AI_REVIEW_ENABLED=True, start_llama_server=Mock(),
+                  _ensure_hf_gguf=Mock(), RESPONSE_FORMAT_MODE='llama.cpp')
+        ns['append_jsonl_tm'](ns['AI_TM_PATH'], [
+            dict(k=k, s=r['s'], zh='当前译文。', run='v7') for k,r in strings.items()])
+        ns['append_review_done']([dict(k=keys[0], h=text_sha16('当前译文。'), run='v7')])
+        lock = ns['_TM_LOCK']
+        code = build_notebook.review_patch(build_notebook.load_sections(studio.ROOT/'colab_runtime.py'))
+        exec(code, ns)
+        self.assertIs(ns['_TM_LOCK'], lock)
+        self.assertEqual(ns['RUN_TAG'], 'v7')
+        seen = []
+        def respond(*a, **kw):
+            payload = kw['json']
+            items = json.loads(payload['messages'][1]['content'])
+            seen.append([x['src'] for x in items])
+            schema = payload['response_format']['schema']
+            if len(seen)==1:
+                self.assertEqual(schema['required'], ['0','1','2'])
+                result = {'0':['OK'], '1':['复位报警。','术语']}
+            else:
+                self.assertIn('rows',schema['properties'])
+                result = {'rows':[dict(id=0,ok=True,zh=items[0]['cur'],note='')]}
+            response = Mock(status_code=200)
+            response.json.return_value = {'choices':[{'message':{'content':json.dumps(result)}}]}
+            return response
+        ns['_get_http_session'] = lambda: Mock(post=respond)
+        def review():
+            return ns['run_ai_review'](strings,{},{},{},{},endpoint_url='', req_headers={},
+                                       model_name='gemma-4-31B-it-IQ4_XS.gguf')
+        res = review()
+        self.assertEqual((res['reviewed'],res['fixed']), (3,1))
+        self.assertNotIn(strings[keys[0]]['s'], seen[0])
+        self.assertEqual(seen[1],seen[0][2:])
+        self.assertEqual(review()['reviewed'],0)
+        self.assertEqual(len(seen),2)

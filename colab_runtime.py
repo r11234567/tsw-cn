@@ -49,6 +49,9 @@ AI_REVIEW_SCOPE = 'risky'      # 'risky'(推荐: 反义陷阱短指令/缩写括
 AI_REVIEW_MIN_CHARS = 55       # 'prose' 模式下进入二审的最短英文字符数（自动过滤短标签/编组名）
 AI_REVIEW_MIN_WORDS = 8        # 'prose' 模式下进入二审的最少英文词数
 AI_REVIEW_BATCH_ROWS = 4       # 二审每批条数（配合 low 思考防止长思考截断）
+GEMMA_REVIEW_SLOTS = 6         # 31B 二审独立并发上限，启动显存不足逐路回退
+GEMMA_FAST_REVIEW = True       # 非思考 31B 逐项明确确认，只有修订才返回完整译文
+GEMMA_REVIEW_BATCH_ROWS = 8    # 快速审校每批上限，长句会提前分批
 AI_REVIEW_REASONING_EFFORT = 'low'  # 'low'(推荐) | 'off'(关闭思考二审)
 AI_REVIEW_REASONING_BUDGET = 512    # llama-server 原生思考硬上限（防个别条目死循环，仅二审会开启思考）
 AI_REVIEW_TEMPERATURE = 0.6    # 二审低思考推荐温度
@@ -2601,13 +2604,48 @@ def run_audit_and_repair(
     return {'before': before, 'after': after, 'compacted': compacted}
 
 
-SYSTEM_CRITIC = (
+_CRITIC_CHECKS = (
     'style 仅是其他官中句式示例，rail_ref 为词义提示。均不得引入原文没有的信息。核对接手地点、方向和操作先后。'
     '你是《模拟火车世界》系列铁路本地化审校员。对照语境 ctx、术语 terms、原文 src（可选 ref 冲突时以 src 为准）与当前译文 cur：\n'
     '重点核查：1) 漏译整句/定语/数字；2) 控制与反义陷阱（Unisolate=解除隔离、Deactivate=关闭停用、Up/Down、Left/Right、Left Bumper=左肩键、Low Cool=制冷低档、Shoes=受电靴、AC=交流电/空调按 ctx 区分）；'
     '3) 软告警提示 hint（如裸留外文词或冗余英文括号）；4) 生硬翻译腔。\n'
+)
+SYSTEM_CRITIC = _CRITIC_CHECKS + (
     '若 cur 已准确自然：ok=true，zh 原样返回 cur，note 留空。仅当确有错误或可明显改善时设 ok=false，zh 输出修正后简体中文（禁半角 "，原样保留 ⟦T数字⟧），note 简述原因。'
 )
+
+_FAST_CRITIC = _CRITIC_CHECKS + (
+    '逐条独立核对每个 id。输出 JSON 对象，键为 id 字符串，不得漏项、合并或调换。'
+    '当前译文准确自然才返回 ["OK"]。有错误或可明显改善则返回 ["完整修正译文","简短原因"]，'
+    '禁用半角双引号，原样保留 ⟦T数字⟧。不要重复输出已通过的译文。'
+)
+
+
+def _compact_review_schema(size):
+    keys = [str(i) for i in range(size)]
+    verdict = {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1, 'maxItems': 2}
+    return {'type': 'object', 'properties': {key: verdict for key in keys},
+            'required': keys, 'additionalProperties': False}
+
+
+def _compact_review_results(content, size):
+    # Preserve duplicate keys until validated. Absent or ambiguous IDs never pass.
+    pairs = json.loads(_strip_thinking_and_fence(content), object_pairs_hook=tuple)
+    if not isinstance(pairs, tuple):
+        return {}
+    counts = Counter(k for k, _ in pairs)
+    valid = {str(i): i for i in range(size)}
+    out = {}
+    for key, verdict in pairs:
+        if key not in valid or counts[key] != 1 or not isinstance(verdict, list):
+            continue
+        if verdict == ['OK']:
+            out[valid[key]] = dict(ok=True, zh='', note='')
+        elif (len(verdict) == 2 and all(isinstance(x, str) and x.strip() for x in verdict)
+              and verdict[0].strip().upper() != 'OK'):
+            out[valid[key]] = dict(ok=False, zh=verdict[0].strip(), note=verdict[1].strip())
+    return out
+
 
 REVIEW_SCHEMA = {
     'type': 'object',
@@ -2656,12 +2694,13 @@ def llm_review_batch(
     ).strip().lower()
     thinking_on = effort not in ('off', '', 'none', 'false')
     fmt_mode = response_format_mode or globals().get('RESPONSE_FORMAT_MODE', 'llama.cpp')
+    compact = system_prompt == _FAST_CRITIC
     response_format = (
         {'type': 'json_schema', 'json_schema': {'name': 'tsw_critic_review', 'schema': REVIEW_SCHEMA, 'strict': True}}
         if fmt_mode == 'openai'
-        else {'type': 'json_schema', 'schema': REVIEW_SCHEMA}
+        else {'type': 'json_schema', 'schema': _compact_review_schema(len(items)) if compact else REVIEW_SCHEMA}
     )
-    user_content = json.dumps(items, ensure_ascii=False)
+    user_content = json.dumps(items, ensure_ascii=False, separators=(',', ':') if compact else None)
     if thinking_on:
         chat_kwargs = {'enable_thinking': True} if 'gemma' in model_name.lower() else {'enable_thinking': True, 'reasoning_effort': effort}
         temp = float(globals().get('AI_REVIEW_TEMPERATURE', 0.6)) if temperature is None else temperature
@@ -2671,7 +2710,7 @@ def llm_review_batch(
         chat_kwargs = {'enable_thinking': False}
         temp = 0.15 if temperature is None else temperature
         tp = top_p
-        max_toks = min(2800, max(1200, len(user_content) * 2 + 600))
+        max_toks = 1536 if compact else min(2800, max(1200, len(user_content) * 2 + 600))
 
     payload = {
         'model': model_name,
@@ -2703,6 +2742,8 @@ def llm_review_batch(
             resp = _get_http_session().post(
                 endpoint_url + '/v1/chat/completions', headers=req_headers, timeout=(10, 600), json=payload
             )
+            if compact and resp.status_code in (400, 422, 500) and grammar_err_re.search(resp.text):
+                raise _GrammarThinkingConflict(resp.text[-600:])
             if use_json_schema and thinking_on and resp.status_code in (400, 422, 500) and not context_err_re.search(resp.text):
                 if resp.status_code in (400, 422) or grammar_err_re.search(resp.text):
                     raise _GrammarThinkingConflict(resp.text[-600:])
@@ -2726,6 +2767,10 @@ def llm_review_batch(
         meter.record(body)
     choice = body['choices'][0]
     content = choice.get('message', {}).get('content', '')
+    if compact:
+        if choice.get('finish_reason') == 'length':
+            return {}
+        return _compact_review_results(content, len(items))
     rows = _parse_json_rows(content, choice.get('finish_reason'))
     out = {}
     for row in unique_rows(rows, len(items)):
@@ -2887,6 +2932,9 @@ def _review_with_bisect(
         pass
 
     missing = [item_id for item_id in ids if item_id not in answers]
+    if system_prompt == _FAST_CRITIC:
+        # Recheck only unresolved items with the standard, verbose schema.
+        system_prompt = SYSTEM_CRITIC
     if depth >= globals().get('MAX_RETRY_DEPTH',3):
         return answers
     if len(missing) > 1:
@@ -2940,6 +2988,7 @@ def run_ai_review(
     term_overrides: dict | None = None,
     repak_bin: Path | None = None,
     tqdm_cls=None,
+    prepared_review=None,
 ) -> dict:
     """Opt-in Pass-2 AI Critic Review: inspects existing translations in context and fixes semantic/contextual errors safely."""
     r_scope = review_scope or globals().get('AI_REVIEW_SCOPE', 'risky')
@@ -2950,31 +2999,32 @@ def run_ai_review(
         reasoning_effort if reasoning_effort is not None else str(globals().get('AI_REVIEW_REASONING_EFFORT', 'low'))
     ).strip().lower()
     r_thinking_on = r_effort not in ('off', '', 'none', 'false')
+    compact = (globals().get('GEMMA_FAST_REVIEW', False) and not r_thinking_on
+               and globals().get('RESPONSE_FORMAT_MODE', 'llama.cpp') == 'llama.cpp'
+               and 'gemma-4-31b' in model_name.lower())
+    if compact and batch_rows is None:
+        r_batch = max(1, min(8, int(globals().get('GEMMA_REVIEW_BATCH_ROWS', 8))))
     r_skip = bool(globals().get('AI_REVIEW_SKIP_DONE', True) if skip_done is None else skip_done)
     effective_reuse = bool(globals().get('REUSE_DRIVE_TM', True)) if reuse_drive_tm is None else reuse_drive_tm
 
-    plan = compute_work_plan(
-        strings, dlc_tables, mod_tables, official_mem, glossary,
-        scope=scope,
-        reuse_drive_tm=effective_reuse,
-        auto_heal_drive_tm=True,
-        reuse_official_tm=reuse_official_tm,
-        use_glossary_exact=use_glossary_exact,
-        use_imported_paks=use_imported_paks,
-        force_retranslate_paks=force_retranslate_paks,
-        resume_current_run=resume_current_run,
-        run_tag=run_tag,
-        session_id=session_id,
-        term_overrides=term_overrides,
-        repak_bin=repak_bin,
-    )
-    candidates, hints_by_sid, drift_map = select_ai_review_candidates(
-        plan, strings, scope=r_scope, min_chars=r_min_chars, min_words=r_min_words, skip_done=r_skip,
-        review_run=run_tag
-    )
+    if prepared_review is None:
+        plan = compute_work_plan(
+            strings, dlc_tables, mod_tables, official_mem, glossary,
+            scope=scope, reuse_drive_tm=effective_reuse, auto_heal_drive_tm=True,
+            reuse_official_tm=reuse_official_tm, use_glossary_exact=use_glossary_exact,
+            use_imported_paks=use_imported_paks, force_retranslate_paks=force_retranslate_paks,
+            resume_current_run=resume_current_run, run_tag=run_tag, session_id=session_id,
+            term_overrides=term_overrides, repak_bin=repak_bin,
+        )
+        candidates, hints_by_sid, drift_map = select_ai_review_candidates(
+            plan, strings, scope=r_scope, min_chars=r_min_chars, min_words=r_min_words, skip_done=r_skip,
+            review_run=run_tag
+        )
+    else:
+        plan, candidates, hints_by_sid, drift_map = prepared_review
     print(
         f'[AI二审启动] model={model_name} | scope={r_scope} | thinking={r_effort if r_thinking_on else "off"} | '
-        f'batch={r_batch} | 待审校 {len(candidates):,} 条 (地名统一提醒 {len(drift_map):,} 条)...'
+        f'batch={r_batch} | slots={active_slots} | compact={compact} | 待审校 {len(candidates):,} 条 (地名统一提醒 {len(drift_map):,} 条)...'
     )
 
     changes: list[dict] = []
@@ -3011,13 +3061,16 @@ def run_ai_review(
                 return None
             return {'ok': False, 'zh': fixed, 'note': res['note'] or 'AI二审修正'}
 
-        review_state = {'use_json_schema': True}
+        review_state = {'use_json_schema': True, 'compact': compact}
 
         def _rev_worker(batch):
             nonlocal reviewed_total
             with _TM_LOCK:
                 use_schema = review_state['use_json_schema']
-            sys_prompt = SYSTEM_CRITIC if use_schema else (SYSTEM_CRITIC + SYSTEM_CRITIC_PLAIN_JSON_SUFFIX)
+                fast = review_state['compact']
+            sys_prompt = _FAST_CRITIC if fast else SYSTEM_CRITIC
+            if not use_schema:
+                sys_prompt += SYSTEM_CRITIC_PLAIN_JSON_SUFFIX
             try:
                 ans = _review_with_bisect(
                     batch, _rev_row, _rev_val, endpoint_url, model_name, req_headers,
@@ -3025,13 +3078,17 @@ def run_ai_review(
                 )
             except _GrammarThinkingConflict:
                 with _TM_LOCK:
-                    if review_state['use_json_schema']:
+                    if fast:
+                        if review_state['compact']:
+                            print('[AI二审] 服务不支持精简格式，切回标准审校格式。', flush=True)
+                        review_state['compact'] = False
+                    elif review_state['use_json_schema']:
                         print('[AI二审] 检测到 llama-server json_schema 与思考模式冲突，自动切换为纯 JSON 容错解析（保留 low 思考）...', flush=True)
                         review_state['use_json_schema'] = False
                 ans = _review_with_bisect(
                     batch, _rev_row, _rev_val, endpoint_url, model_name, req_headers,
-                    system_prompt=SYSTEM_CRITIC + SYSTEM_CRITIC_PLAIN_JSON_SUFFIX,
-                    reasoning_effort=r_effort, use_json_schema=False,
+                    system_prompt=SYSTEM_CRITIC if fast else SYSTEM_CRITIC + SYSTEM_CRITIC_PLAIN_JSON_SUFFIX,
+                    reasoning_effort=r_effort, use_json_schema=fast,
                 )
             now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
             tm_updates = []
@@ -3066,7 +3123,8 @@ def run_ai_review(
             src = strings[sid]['s']
             return (region, pak_name, clustering_stem_key(src), src.lower())
 
-        batches = list(make_batches(sorted(candidates, key=_rev_sort_key), _rev_row, r_batch, max_chars=1400))
+        batches = list(make_batches(sorted(candidates, key=_rev_sort_key), _rev_row, r_batch,
+                                    max_chars=1800 if compact else 1400))
         try:
             if r_thinking_on and batches:
                 _rev_worker(batches[0])
@@ -3220,7 +3278,8 @@ def start_llama_server(
 
     host_ram_mib = _detect_host_ram_mib()
     cache_ram_mib = 16384 if host_ram_mib >= 40000 else (8192 if host_ram_mib >= 24000 else (4096 if host_ram_mib >= 16000 else 0))
-    req_slots = max(1, min(8 if model_key=='qwen3.8-27b' else 4,
+    slot_limit = {'qwen3.8-27b': 8, 'gemma4-31b': 6}.get(model_key, 4)
+    req_slots = max(1, min(slot_limit,
                            int(PARALLEL_SLOTS if parallel_slots is None else parallel_slots)))
     model_cache = LOCAL_CACHE / 'hf-gguf'
 
@@ -3235,7 +3294,6 @@ def start_llama_server(
     # Candidate tiers: each entry is (repo, [filenames], revision, need_bytes, is_moe_cpu_fallback, [(prof_name, cli_args, slots)])
     tiers = []
     l4_np2_12k = ['-np', str(min(req_slots, 2)), '-c', '12288', '-ctk', 'q8_0', '-ctv', 'q8_0', '-fa', 'on', '-b', '1024', '-ub', '512']
-    l4_np2_8k = ['-np', '2', '-c', '8192', '-ctk', 'q8_0', '-ctv', 'q8_0', '-fa', 'on', '-b', '512', '-ub', '256']
     l4_np1_6k = ['-np', '1', '-c', '6144', '-ctk', 'q8_0', '-ctv', 'q8_0', '-fa', 'on', '-b', '512', '-ub', '256']
 
     if model_key == 'qwen3-14b':
@@ -3272,8 +3330,12 @@ def start_llama_server(
     elif model_key == 'gemma4-31b':
         gemma_revision = 'c1ac76e99d5513b141e8adde7288b85c3f9c32ec'
         for q,size in [('IQ4_XS',16_372_460_480),('UD-Q3_K_XL',15_380_222_912)]:
-            profiles = [(f'L4-31B-{q}-NP{n}', ['--no-mmproj','--cache-ram',str(cache_ram_mib)] + args, n)
-                        for n,args in [(2,l4_np2_8k),(1,l4_np1_6k)] if n<=req_slots]
+            profiles = []
+            for n in range(req_slots, 0, -1):
+                args = ['--no-mmproj','--cache-ram',str(cache_ram_mib),
+                        '-np',str(n),'-c',str(max(6144,4096*n)),'-ctk','q8_0','-ctv','q8_0','-fa','on',
+                        '-b','1024' if n>=3 else '512','-ub','512' if n>=3 else '256']
+                profiles.append((f'L4-31B-{q}-NP{n}',args,n))
             tiers.append(('unsloth/gemma-4-31B-it-GGUF',[f'gemma-4-31B-it-{q}.gguf'],
                           gemma_revision,size,False,profiles))
     elif model_key == 'gemma4-12b':
@@ -3348,8 +3410,9 @@ def run_secondary_review(data, progress):
     if not AI_REVIEW_ENABLED:
         print('已关闭模型二审。')
         return
-    plan = compute_work_plan(*data, reuse_drive_tm=REUSE_DRIVE_TM, run_tag=RUN_TAG, session_id=SESSION_ID)
-    ids, _, _ = select_ai_review_candidates(
+    plan = compute_work_plan(*data, reuse_drive_tm=REUSE_DRIVE_TM, auto_heal_drive_tm=True,
+                             run_tag=RUN_TAG, session_id=SESSION_ID)
+    ids, hints, drifts = select_ai_review_candidates(
         plan,data[0],scope=AI_REVIEW_SCOPE,skip_done=AI_REVIEW_SKIP_DONE,
         min_chars=AI_REVIEW_MIN_CHARS,min_words=AI_REVIEW_MIN_WORDS,review_run=RUN_TAG)
     if not ids:
@@ -3358,11 +3421,13 @@ def run_secondary_review(data, progress):
     critic = AI_REVIEW_MODEL if AI_REVIEW_MODEL not in ('same','') else MODEL
     print(f'待审 {len(ids):,} 条 | {critic}')
     if globals().get('serving_model')!=critic or server.poll() is not None:
-        chosen, active_slots = start_llama_server(critic,reasoning_effort=AI_REVIEW_REASONING_EFFORT)
+        slots = globals().get('GEMMA_REVIEW_SLOTS', 6) if critic == 'gemma4-31b' else None
+        chosen, active_slots = start_llama_server(critic,parallel_slots=slots,reasoning_effort=AI_REVIEW_REASONING_EFFORT)
     with InferenceMeter():
         return run_ai_review(*data,endpoint_url=base_url,model_name=chosen,req_headers=headers,
                              active_slots=active_slots,reuse_drive_tm=REUSE_DRIVE_TM,
-                             run_tag=RUN_TAG,session_id=SESSION_ID,tqdm_cls=progress)
+                             run_tag=RUN_TAG,session_id=SESSION_ID,tqdm_cls=progress,
+                             prepared_review=(plan,ids,hints,drifts))
 
 
 if not globals().get('COMPARE_QUANTS',False) and not globals().get('REVIEW_ONLY',False):

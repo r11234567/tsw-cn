@@ -55,6 +55,20 @@ python studio.py plan --mode 4060 --pak BRClass805
 
 同一包内只差大小写的英式车次情景标题会共用译文，相应的情景引用也随之更新。若包内同一车次只有一个标题和一段可匹配的说明，会将该说明作为语境。USE_GERMAN_REF 默认 auto，仅在短标题和易混铁路词上提供德语参考。预览会显示实际发送的参考文本。程序通过后仍需抽查站名、行车指令和车型。
 
+### Gemma 31B 快速审校与续跑
+
+Colab 非思考模式默认启用 GEMMA_FAST_REVIEW，审校范围仍由 AI_REVIEW_SCOPE 决定。GEMMA_REVIEW_SLOTS 默认 6 路，每路至少 4096 上下文，模型服务启动时显存不足会逐路回退。GEMMA_REVIEW_BATCH_ROWS 默认上限 8 条，超过 1800 字符提前分批。每个编号都要独立确认，合格项只返回 ["OK"]，改译项返回完整译文和简短原因。缺失、重复或未通过质检的结果按原格式重试，重试失败的项留待续审。设置 GEMMA_FAST_REVIEW=False 可恢复完整输出。
+
+旧版 Gemma 31B 非思考审校可在原会话切换。先用本地 python build_notebook.py 生成 output/fast_review.py。点一次 5b 的停止按钮，等原单元格完全停止，保持运行时连接。新建代码格，运行以下代码并只选择刚生成的 fast_review.py。
+
+~~~python
+from google.colab import files
+_patch = files.upload()
+exec(_patch['fast_review.py'], globals())
+~~~
+
+只需重跑 5b。服务重新加载后按原 RUN_TAG 和译文摘要续审。检查启动行的 slots、batch、compact，以及完成数百条后的条/秒、未通过和额外请求。若推理过程中显存不足，停止该格，设置 GEMMA_REVIEW_SLOTS=4 和 serving_model=None，再运行 5b。补丁只影响当前会话。
+
 ### 第 5a 节结束时回读缓存报 UnicodeDecodeError
 
 如果旧版在 load_jsonl_tm 报错，请保留当前会话、输入和 RUN_TAG，暂停其他写入同一份记忆的任务。在原 Notebook 新建代码格，运行下面的代码，只选择本仓库的 [recover_colab.py](recover_colab.py)。

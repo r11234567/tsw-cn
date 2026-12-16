@@ -111,7 +111,7 @@ def load(args):
     if args.mode=='l4':
         ns.update(AI_REVIEW_REASONING_EFFORT='off', USE_GERMAN_REF='auto',L4_QUANT=args.quant,
                   AI_REVIEW_ENABLED=not (args.no_review or args.endpoint), AI_REVIEW_MODEL='gemma4-31b',
-                  AI_REVIEW_SCOPE='risky')
+                  AI_REVIEW_SCOPE='risky', GEMMA_FAST_REVIEW=True, GEMMA_REVIEW_SLOTS=min(6, args.slots))
     ns.update(MODEL=args.model,PARALLEL_SLOTS=args.slots,MAX_BATCH_CHARS=args.chars,COMPACT_LOCAL=args.mode=='4060',
               STATION_BATCH_ROWS=preset['stations'],BATCH_ROWS=preset['rows'],MAX_RETRY_DEPTH=3)
     dlc_names = {t['pak'] for t in dlc.values()} if args.scope!='mods' else set()
