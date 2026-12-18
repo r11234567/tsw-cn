@@ -563,6 +563,8 @@ def find_bare_foreign_words(source: str, target: str) -> list[str]:
     seen: set[str] = set()
     for m in _LATIN_TOKEN_RE.finditer(bare):
         tok = m.group(0)
+        if tok in ('Esc', 'TfW', 'D-pad', 'OPTIONS') and tok in source:
+            continue
         if tok.lower() in _ALLOW_PROSE_LATIN_LOWER:
             continue
         if tok.isupper() and 2 <= len(tok) <= 5 and tok not in _FORBID_UPPER_IN_PROSE:
@@ -902,13 +904,22 @@ def audit_translation(source: str, target: str) -> list[str]:
     if not isinstance(target, str) or not target.strip() or target.strip() == 'TBT':
         return ['untranslated']
     t_stripped = target.strip()
-    verbatim_exempt = t_stripped == source.strip() and is_verbatim_exempt_vehicle_code(source)
+    unchanged = t_stripped == source.strip()
+    temp = re.fullmatch(r'(-?\d+(?:\.\d+)?)\s*°?[Cc]', source.strip())
+    same_temp = temp and re.fullmatch(re.escape(temp[1])+r'\s*(?:℃|°C)', t_stripped)
+    verbatim_exempt = same_temp or (unchanged and (
+        is_verbatim_exempt_vehicle_code(source) or t_stripped in {'Esc','BP','DRA','DSD','AWS','TPWS','ETCS','GSM-R','ERTMS'}
+        or re.fullmatch(r'(?:SJ|SO|SP)\s?\d{5,7} \d{5,7}', t_stripped)))
     if t_stripped == source.strip() and is_translatable(source) and not verbatim_exempt:
         issues.append('untranslated')
     if TOKEN.findall(source) != TOKEN.findall(target):
         issues.append('token_mismatch')
-    src_cmp = _normalize_number_text(_DECADE_OR_CURRENCY_RE.sub('', TOKEN.sub('', source)))
+    loc = re.fullmatch(r'NSLOCTEXT\("\[[A-Fa-f0-9]{32}\]",\s*"[A-Fa-f0-9]{32}",\s*"([^"]+)"\)',source)
+    number_source = loc[1] if loc else source
+    src_cmp = _normalize_number_text(_DECADE_OR_CURRENCY_RE.sub('', TOKEN.sub('', number_source)))
     tgt_cmp = _normalize_number_text(TOKEN.sub('', target))
+    if re.search(r'\b1st\.? application\b', source, re.I) and '初制动位' in target:
+        src_cmp = re.sub(r'\b1st\.? application\b', '', src_cmp, flags=re.I)
     if NUMBER.search(src_cmp) and sorted(NUMBER.findall(src_cmp)) != sorted(NUMBER.findall(tgt_cmp)):
         sig_src = _extract_significant_src_numbers(source)
         tgt_nums = _extract_target_numbers(source, target)
@@ -1087,8 +1098,17 @@ def try_compose_formation(source: str, term_lookup: dict[str, str]) -> str | Non
     s = source.strip()
     if not (_FORMATION_DETECT_RE.search(s) or _FORMATION_TAG_RE.search(s)):
         return None
-    is_pax = is_passenger_vehicle_card(s)
+    cargo = re.fullmatch(r'KWA Well Wagon x(\d+) \[Loaded\] (Tanks|Trucks)', s)
+    if cargo:
+        load = '坦克' if cargo[2] == 'Tanks' else '卡车'
+        return f'KWA 凹底平车 ×{cargo[1]} [装载{load}]'
+    is_pax = is_passenger_vehicle_card(s) or 'MüNeX' in s
     low_lookup = {k.strip().lower(): v.strip() for k, v in term_lookup.items() if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()}
+    for en, zh in [('Sdgkkmss Taschenwagen','Sdgkkmss 袋式平车'), ('DB BR 101','DB BR 101'),
+                   ('MüNeX','MüNeX 客车'), ('Bpmmbdzf 286.3','Bpmmbdzf 286.3'),
+                   ('ÖBB 4024 CityShuttle','奥铁 4024 型动车组 CityShuttle'),
+                   ('ÖBB 4024 CityShuttle Regiobahn/S-Bahn Steiermark','奥铁 4024 型动车组 CityShuttle Regiobahn/施蒂利亚州快铁')]:
+        low_lookup.setdefault(en.lower(),zh)
     segs = [seg.strip() for seg in s.split(' + ')]
     out_segs: list[str] = []
     for seg in segs:
@@ -1139,7 +1159,8 @@ def try_compose_formation(source: str, term_lookup: dict[str, str]) -> str | Non
             return None
 
         if pos == 'pre':
-            out_segs.append(f'{count} 辆 {unit_zh}{tag_zh}')
+            unit = '节' if seg == 'MüNeX' else '辆'
+            out_segs.append(f'{count} {unit} {unit_zh}{tag_zh}')
         elif pos == 'post':
             out_segs.append(f'{unit_zh} ×{count}{tag_zh}')
         else:

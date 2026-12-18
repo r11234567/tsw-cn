@@ -186,6 +186,7 @@ def prepare_references(runtime,data,*,online=False,limit=8):
     pairs = checked_examples(strings,memory,policy,blocked) if (
         runtime.get('USE_OFFICIAL_EXAMPLES',True) and runtime.get('REUSE_OFFICIAL_TM',True)) else []
     counts = Counter()
+    per_route = Counter()
     normalized = {t.casefold():t for t in (*RESEARCH,*VERIFIED)}
     for wid in plan['individual_queue']:
         sid,pak,region,*_ = plan['item_meta'][wid]
@@ -196,6 +197,14 @@ def prepare_references(runtime,data,*,online=False,limit=8):
                 continue
             if not any(k.casefold()==term.casefold() for k in plan['match_terms_for'](src,region,pak)):
                 counts[region,name] += 1
+                per_route[pak,name] += 1
+    profiles = runtime.get('META',{}).get('routes',{}).get('profiles',{})
+    with (root/'route_research.csv').open('w',encoding='utf-8-sig',newline='') as f:
+        w = csv.writer(f)
+        w.writerow(('pak','country','line','era','operator','source','term','count'))
+        for (pak,term),n in per_route.most_common():
+            p = profiles.get(pak,{})
+            w.writerow((pak,runtime['route_country'](pak),*(p.get(k,'') for k in ('line','era','operator','source')),term,n))
     queries = list(dict.fromkeys(t for (_,t),n in counts.most_common() if t in RESEARCH))
     links = lookup_terms(queries,root/'search_cache.json',limit if online else 0)
     reviewed = {('uk',k):v for k,v in VERIFIED.items()}
@@ -237,7 +246,14 @@ def prepare_references(runtime,data,*,online=False,limit=8):
                 meaning = reviewed[key][0]
                 if not blocked(term,meaning):
                     row.setdefault('rail_ref',{})[term] = meaning
-        ex = closest_example(src,pairs,terms) if not any(t in row['src'] for t in ('⟦','{','<')) else None
+        allowed = pairs
+        if runtime.get('META',{}).get('reference_v4'):
+            country = row.get('ctx','').split(' | ')[0].lower()
+            donors = runtime['META'].get('official_donors', {})
+            countries = runtime['META'].get('routes', {}).get('countries', {})
+            allowed = [p for p in pairs if countries.get(p[2]) == country
+                       and p[2] in donors.get(hashlib.sha256(p[0].encode()).hexdigest()[:16],())]
+        ex = closest_example(src,allowed,terms) if not any(t in row['src'] for t in ('⟦','{','<')) else None
         if ex:
             row['style'] = {'en':ex[0],'zh':ex[1]}
     runtime['ENRICH_REFERENCE'] = enrich

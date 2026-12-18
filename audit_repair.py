@@ -65,7 +65,8 @@ def audit_paks(
     struct_counts = Counter()
     hard_counts = Counter()
     soft_counts = Counter()
-    station_variants: dict[str, set[str]] = defaultdict(set)
+    station_variants = defaultdict(lambda: defaultdict(set))
+    route_targets = defaultdict(dict)
     targets = {}
     target_strings = {}
     seen_hard_sids: set[str] = set()
@@ -105,7 +106,8 @@ def audit_paks(
         edit = dlc_tables.get(slot, {}).get('key_edits', {}).get(key) if kind == 'DLC' else None
         if edit and edit == [expected_hash, src, zh, 'preserve']:
             return
-        qa_check.record_service_stations(src, zh, station_variants)
+        route_targets[pak_name][identity] = zh
+        qa_check.record_service_stations(src, zh, station_variants[pak_name])
 
         hard = text_ops.hard_rejection_reasons(src, zh, mode='general')
         if hard:
@@ -150,19 +152,17 @@ def audit_paks(
             for key, h, sid in mod_data.get('core_additions', []):
                 inspect_entry('MOD', mod_name, mod_map, additions_slot, key, h, sid, None)
 
-    inconsistent = {st: sorted(vs) for st, vs in station_variants.items() if len(vs) > 1}
-    if inconsistent:
-        struct_counts['inconsistent_station'] = len(inconsistent)
-        for st, vs in sorted(inconsistent.items()):
-            struct_rows.append({
-                'severity': 'STRUCT', 'kind': 'STATION', 'pak': 'STATION_CONSISTENCY', 'slot': '', 'key': '',
-                'issues': 'inconsistent_station', 'source': st, 'zh': ' | '.join(vs), 'hint': '站名译法不一致',
-            })
-
-    canonical_stations = {st: next(iter(vs)) for st, vs in station_variants.items() if len(vs) == 1}
-    canonical_stations.setdefault('Strood', '斯特鲁德')
-    canonical_stations.setdefault('Marlow', '马洛')
-    drift_map = text_ops.find_station_consistency_issues(targets, target_strings, canonical_stations)
+    drift_map = {}
+    for pak_name, variants in station_variants.items():
+        for st, vs in variants.items():
+            if len(vs) > 1:
+                struct_counts['inconsistent_station'] += 1
+                struct_rows.append({
+                    'severity': 'STRUCT', 'kind': 'STATION', 'pak': pak_name, 'slot': '', 'key': '',
+                    'issues': 'inconsistent_station', 'source': st, 'zh': ' | '.join(sorted(vs)), 'hint': '站名译法不一致',
+                })
+        canonical = {st: next(iter(vs)) for st, vs in variants.items() if len(vs) == 1}
+        drift_map.update(text_ops.find_station_consistency_issues(route_targets[pak_name], target_strings, canonical))
     if drift_map:
         soft_counts['station_drift'] += len(drift_map)
         for sid, hints in drift_map.items():
@@ -390,6 +390,8 @@ def audit_and_repair_workspace(
 
     ns['ZIP_CURATED_OVERRIDES'] = zip_curated
     ns['META'] = meta
+    with ZipFile(input_zip) as z:
+        ns['BASELINE'] = json.loads(z.read('baseline.json')) if 'baseline.json' in z.namelist() else []
     ns['SEPARATE_ASSETS'] = meta.get('binary_mode') == 'separate'
     ns['ZIP_DICTIONARIES'] = zip_dictionaries
     ns['DLC_BINARY_PATCHES'] = dlc_binary_patches

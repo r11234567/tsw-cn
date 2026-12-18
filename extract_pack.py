@@ -502,9 +502,10 @@ def main(argv=None):
         and (text_sha16(src), next(iter(choices))) not in bad_official_pairs
     }
 
+    donors = {}
     official_memory, reference_summary = build_reference(
         reports, dlc_catalog, core_tables, dlc_owners, select_locales, LOCALES,
-        slot_classification, official_memory, exact_fixes, policy, keep_db=include_dlc)
+        slot_classification, official_memory, exact_fixes, policy, keep_db=include_dlc, donors=donors)
     print('官中筛选', reference_summary['memory'], flush=True)
     strings_map: dict[str, dict] = {}
 
@@ -988,7 +989,10 @@ def main(argv=None):
             'removed_dlc_tables': sorted(old_slots - new_slots),
         }
 
+    routes = json.loads((DICTIONARIES_DIR / 'routes.json').read_text(encoding='utf8'))
     meta = {
+        'routes': routes,
+        'official_donors': donors,
         'schema': 2,
         'reference_v4': reference_summary,
         'binary_mode': 'separate' if binary_patches else 'none',

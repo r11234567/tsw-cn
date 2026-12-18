@@ -66,7 +66,7 @@ def evidence_rows(catalog, core, owners, select, locales):
 
 
 def build_reference(folder, catalog, core, owners, select, locales, classification,
-                    memory, applied, policy, keep_db=True):
+                    memory, applied, policy, keep_db=True, donors=None):
     folder.mkdir(parents=True, exist_ok=True)
     states = {}
     corrected_slots = {slot for slot, _ in applied}
@@ -87,6 +87,8 @@ def build_reference(folder, catalog, core, owners, select, locales, classificati
                        evidence_rows(catalog, core, owners, select, locales))
         decisions = [] if keep_db else None
         kept, reasons, counts, detail, bad, eligible = assess(db, states, memory, policy, decisions)
+        if donors is not None:
+            donors.update({sid: sorted(eligible[sid]) for sid in kept})
         if keep_db:
             db.execute('CREATE TABLE decisions(id INTEGER PRIMARY KEY,sid,status)')
             db.executemany('INSERT INTO decisions VALUES (?,?,?)',

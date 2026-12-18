@@ -19,8 +19,7 @@ USE_GLOSSARY_EXACT = True  # True: 与官方记忆无冲突的术语表整句命
 USE_IMPORTED_PAKS = False  # True: 自动读取 Drive imports/ 里上传的任意 .pak 并按原文哈希校验拼装
 FORCE_RETRANSLATE_PAKS = []  # 当 REUSE_DRIVE_TM=True 时生效，如 ['Neckartalbahn'] 或 ['ALL']
 RESUME_CURRENT_RUN = True  # True: 即使强制重译，断线重连后仍续跑同一 RUN_TAG 的进度
-RUN_TAG = ('studio-v7-'+L4_QUANT if L4_PROFILE == 'quality' else
-           'studio-v6-quality' if L4_PROFILE == 'throughput' else f'studio-v6-{L4_PROFILE}')
+RUN_TAG = 'studio-v8-' + (L4_QUANT if L4_PROFILE == 'quality' else L4_PROFILE)
 
 # --- 删除/清理与增量拼接 ---
 EXCLUDE_DLC_PAKS = []  # 打包时排除指定 DLC，例如 ['RivieraLine']
@@ -28,7 +27,7 @@ EXCLUDE_MOD_PAKS = []  # 打包时排除指定 Mod
 INCLUDE_BINARY_PATCHES = True  # V4 ZIP 将梅德韦资产单独打包，可独立卸载
 PRUNE_LIBRARY_TO_CURRENT = False  # True: 打包前自动备份并清理 ai_tm.jsonl 中已不在当前输入包里的旧条目（安全拦截：仅在 full + all 模式下生效）
 MERGE_PREVIOUS_MODS = True  # mods_delta 模式下保留未更新 Mod 的已有汉化，合并出完整 TSW7-ZH-Mods.pak
-ALLOW_PARTIAL_PACK = True  # True: 允许在未 100% 翻完时先打包已翻译部分进游戏试玩
+ALLOW_PARTIAL_PACK = False  # True: 允许在未 100% 翻完时先打包已翻译部分进游戏试玩
 
 # --- 模型、质量策略与并发（L4 22.5 GiB 稠密 27B 主力 + 异构 31B 二审，均纯文本不载 mmproj） ---
 # 以下主模型、并发、批量仅在 legacy 下采用，二审开关对全部预设生效
@@ -164,6 +163,7 @@ INPUT_FILE = resolve_input_zip()
 with ZipFile(INPUT_FILE) as _zf:
     _zip_names = set(_zf.namelist())
     META = json.loads(_zf.read('meta.json'))
+    BASELINE = json.loads(_zf.read('baseline.json')) if 'baseline.json' in _zip_names else []
     GLOSSARY = json.loads(_zf.read('glossary.json'))
     ZIP_CURATED_OVERRIDES = json.loads(_zf.read('curated_overrides.json')) if 'curated_overrides.json' in _zip_names else {}
     ZIP_DICTIONARIES = json.loads(_zf.read('dictionaries.json')) if 'dictionaries.json' in _zip_names else {}
@@ -975,9 +975,63 @@ def load_tiered_dictionaries(
     return {'L1': l1, 'L2': l2, 'L3': l3}
 
 
+def _route_mode():
+    return 'reference_v4' in globals().get('META', {})
+
+
+def route_context(pak, namespace='', source=''):
+    region, domain, label = infer_pak_region_context([pak], namespace)
+    cfg = globals().get('META', {}).get('routes', {})
+    profile = cfg.get('profiles', {}).get(pak, {})
+    country = cfg.get('countries', {}).get(pak, region)
+    region = 'de_at' if country in ('de','at') else country
+    details = [profile.get(key) for key in ('line','era','operator')]
+    if pak == 'BirminghamShrewsbury':
+        for year, era in (('2018 Sunday','2018 周日'), ('2019 Weekday','2019 工作日')):
+            if year in source or year in namespace:
+                details[1] = era
+    if namespace and len(namespace) <= 32 and namespace.lower() not in pak.lower():
+        details.append(namespace)
+    return region, domain, ' | '.join([country.upper(), domain] + [d for d in details if d])
+
+
+def route_country(pak):
+    countries = globals().get('META', {}).get('routes', {}).get('countries', {})
+    c = countries.get(pak) or infer_pak_region_context([pak])[0]
+    return '' if c in ('global', 'de_at') else c
+
+
+def official_by_country(memory):
+    # Only approved donors from this extraction. Legacy inputs without evidence fail closed.
+    countries = globals().get('META', {}).get('routes', {}).get('countries', {})
+    donors = globals().get('META', {}).get('official_donors', {})
+    index = defaultdict(dict)
+    for sid, sources in donors.items():
+        if sid in memory:
+            for donor in sources:
+                if donor in countries:
+                    index[countries[donor]][sid] = memory[sid]
+    return index
+
+
+def trusted_stations(pak):
+    dictionaries = globals().get('ZIP_DICTIONARIES', {})
+    stations = dictionaries.get('stations', {})
+    if not _route_mode():
+        return stations
+    country = route_country(pak)
+    countries = dictionaries.get('station_countries', {})
+    return {en:zh for en,zh in stations.items() if country and countries.get(en) == country}
+
+
+def endpoint_key(pak, ep):
+    digest = text_sha16(ep)
+    return f'{pak}::{digest}' if _route_mode() else digest
+
+
 def tm_key_for_item(sid: str, src: str, ctx_domain: str = '') -> str:
-    """Isolate TM keys by DLC domain for short/polysemous strings to prevent cross-DLC semantic bleed."""
-    if ctx_domain and needs_context_isolated_tm(src):
+    """V8 scopes every machine result. Legacy unversioned inputs keep their short keys."""
+    if ctx_domain and (_route_mode() or needs_context_isolated_tm(src)):
         return f'{ctx_domain}::{sid}'
     return sid
 
@@ -1122,6 +1176,25 @@ def _reference(rec):
     return de
 
 
+def compose_service_description(src, names):
+    match = re.fullmatch(r'Drive this ([A-Za-z-]+) service from (.+?) to (.+?)(?:\. Service calls at (.+?))?[./]?', src)
+    types = {'Stopping':'各站停车列车','Empty':'空车','Freight':'货物列车','Intercity':'城际列车',
+             'RHTT':'钢轨清洗列车（RHTT）','Railtour':'铁路旅游专列','Fast':'快车',
+             'Semi-Fast':'半快车','Express':'特快列车'}
+    if not match or match[1] not in types:
+        return
+    stops = re.split(r', | and ',match[4]) if match[4] else []
+    places = [match[2], match[3], *stops]
+    if not names.get(match[3]) and names.get(match[3]+'.'):
+        places[1] += '.'
+    if not all(names.get(p) and HAN.search(names[p]) for p in places):
+        return
+    result = f'驾驶{types[match[1]]}从{names[match[2]]}开往{names[places[1]]}。'
+    if stops:
+        result += '沿途停靠' + '、'.join(names[p] for p in stops) + '。'
+    return result
+
+
 def general_row(plan, strings, wid, pos, *, review=False):
     sid, pak, region, ctx, _ = plan['item_meta'][wid]
     rec = strings[sid]
@@ -1148,7 +1221,7 @@ def general_row(plan, strings, wid, pos, *, review=False):
     if enrich and not globals().get('COMPACT_LOCAL') and globals().get('API_CLIENT') is None:
         enrich(row, src, region)
     rejected = plan['rejected_by_key']
-    rej = rejected.get(('ai', wid)) or rejected.get(('ai', sid))
+    rej = rejected.get(('ai', wid))
     if rej and not review:
         row.update(prev_bad=rej['prev_bad'], defect=rej['defect'])
     return row, saved
@@ -1211,6 +1284,32 @@ def compute_work_plan(
     tiered_dicts = load_tiered_dictionaries(legacy_curated=BUILTIN_TERM_OVERRIDES)
     manual_map = load_manual_overrides(MANUAL_CSV, active_overrides)
     edits = _scoped_edits()
+    inherited = {}
+    inherited_targets = set()
+    for kind,pak,sid,slot,key,h,zh,locked_key in globals().get('BASELINE', ()):
+        if sid not in strings or pak not in strings[sid]['paks']:
+            continue
+        src = strings[sid]['s']
+        if not locked_key:
+            if src == 'US Freight Engineer' and route_country(pak) == 'us':
+                zh = '美国货运列车司机'
+            if route_country(pak) == 'uk':
+                if 'Bletchley CS' in src:
+                    zh = zh.replace('布莱奇利中央信号所','布莱奇利客车存车线')
+                if 'Coatbridge F.L.T' in src:
+                    zh = zh.replace('科特布里奇轻铁试验','科特布里奇货运集装箱站')
+        if locked_key and _blocked_pair(src,zh):
+            raise ValueError(f'基线定稿命中禁用译法 {pak} {key}')
+        if (not locked_key and is_forced_sid(sid)) or _blocked_pair(src,zh):
+            continue
+        if not is_acceptable_translation(src,zh):
+            if locked_key:
+                raise ValueError(f'基线定稿未通过校验 {pak} {key}')
+            continue
+        inherited[kind,pak,src,slot,key,h] = zh
+        if not locked_key:
+            inherited_targets.add((kind,pak,src))
+    edits = {**inherited, **edits}
     for slot, table in dlc_tables.items():
         for key, (h, src, zh, action) in table.get('key_edits', {}).items():
             if not is_valid_translation(src, zh) or _blocked_pair(src, zh):
@@ -1218,17 +1317,43 @@ def compute_work_plan(
             edits.setdefault(('dlc',table['pak'],src,slot,key,h),zh)
     # Collapse only if every occurrence in this package is locked to the same value.
     pending_edits = {(kind,pak,src) for kind,pak,src,slot,_,_ in edits if slot}
+    by_target = defaultdict(set)
+    matched_edits = set()
+    def bind(target, slot, key, h):
+        identity = (*target, slot, key, h)
+        if identity in edits:
+            matched_edits.add(identity)
+        by_target[target].add(edits.get(identity))
+
     if pending_edits:
-        by_target = defaultdict(set)
         for slot, table in dlc_tables.items():
             for key,h,_,sid in table['entries']:
                 if sid:
                     target = ('dlc',table['pak'],strings[sid]['s'])
                     if target in pending_edits:
-                        by_target[target].add(edits.get((*target,slot,key,h)))
+                        bind(target,slot,key,h)
+        for pak, table in mod_tables.get('mods', {}).items():
+            for slot, rows in table.get('native_tables', {}).items():
+                for key,h,_,sid in rows:
+                    if sid:
+                        target = ('mod',pak,strings[sid]['s'])
+                        if target in pending_edits:
+                            bind(target,slot,key,h)
+            for key,h,sid in table.get('core_additions', ()):
+                target = ('mod',pak,strings[sid]['s'])
+                if target in pending_edits:
+                    bind(target,mod_tables['core_path'],key,h)
         for target, values in by_target.items():
             if None not in values and len(values) == 1:
                 edits.setdefault((*target,'','',None), next(iter(values)))
+    # Report stale key/hash bindings even when another key with the same source still exists.
+    owners = {table['pak'] for table in dlc_tables.values()} | set(mod_tables.get('mods',{}))
+    stale = [ident for ident in edits if ident[3] and ident[1] in owners and ident not in matched_edits]
+    if stale:
+        message = f'{len(stale)} 条逐键定稿未命中，请核对包、槽位、键和源哈希 {stale[:3]}'
+        if any(k in inherited for k in stale) or 'TXT_CANDIDATES' not in globals():
+            raise ValueError(message)
+        print('[过期定稿已跳过]',message)
     edited_sources = {ident[2] for ident in edits}
     titles = {}
     for sid in selected_sids:
@@ -1240,13 +1365,18 @@ def compute_work_plan(
             edited_sources.add(rec['s'])
     locked = set()
     dlc_names = {t.get('pak') for t in dlc_tables.values()}
+    strict = _route_mode()
+    country_memory = official_by_country(official_mem) if strict and reuse_official_tm else {}
+    def official_for(pak):
+        return country_memory.get(route_country(pak), {}) if strict else official_mem
+
     glossary_exact_map, prompt_terms = resolve_glossary_and_terms(
-        glossary, active_overrides, official_mem=official_mem, reuse_official_tm=reuse_official_tm,
+        glossary, active_overrides, official_mem=official_for(""), reuse_official_tm=reuse_official_tm,
         extra_overrides=tiered_dicts['L1'], use_builtin_overrides=False,
     )
     match_terms = build_term_matcher(prompt_terms)
 
-    _stage1_station_terms: dict[str, str] = {}
+    _stage1_station_terms = defaultdict(dict)
     _scoped_cache: dict[tuple[str, str], tuple[dict[str, str], object, dict[str, str], set[str]]] = {}
 
     def scope_bundle_for(region: str, pak: str):
@@ -1259,11 +1389,11 @@ def compute_work_plan(
         scoped_ovr.update(tiered_dicts['L2'].get(region, {}))
         scoped_ovr.update(_PAK_PHRASES.get(pak, {}))
         scoped_ovr.update(tiered_dicts['L3'].get(pak, {}))
-        scoped_ovr.update(_stage1_station_terms)
+        scoped_ovr.update(_stage1_station_terms[pak])
         scoped_ovr.update(active_overrides)
         cur_keys = set(scoped_ovr) | user_override_keys
         exact_m, comp = resolve_glossary_and_terms(
-            glossary, active_overrides, official_mem=official_mem, reuse_official_tm=reuse_official_tm,
+            glossary, active_overrides, official_mem=official_for(pak), reuse_official_tm=reuse_official_tm,
             extra_overrides=scoped_ovr, use_builtin_overrides=False,
         )
         bundle = (exact_m, build_term_matcher(comp), scoped_ovr, cur_keys)
@@ -1351,8 +1481,8 @@ def compute_work_plan(
         ns_hint = rec.get('ns', '')
         paks = rec.get('paks') or ['global']
         forced = is_forced_sid(sid)
-        is_iso = needs_context_isolated_tm(src)
-        allow_global = src not in edited_sources and not (
+        is_iso = _route_mode() or needs_context_isolated_tm(src)
+        allow_global = not _route_mode() and src not in edited_sources and not (
             is_iso and (len(paks) > 1 or (is_polysemous_ctx_term(src) and len(src.split()) <= 2)))
 
         pak_slots = [paks[0]]
@@ -1362,12 +1492,13 @@ def compute_work_plan(
                     pak_slots.append(p_extra)
 
         for idx_p, pak_name in enumerate(pak_slots):
-            region, ctx_domain, ctx_label = infer_pak_region_context([pak_name], ns_hint)
+            region, ctx_domain, ctx_label = route_context(pak_name, ns_hint, src)
             work_id = sid if idx_p == 0 else f'{ctx_domain}::{sid}'
             tm_k = tm_key_for_item(sid, src, ctx_domain)
             if src in edited_sources:
                 tm_k = f'{ctx_domain}::{sid}'
             item_meta[work_id] = (sid, pak_name, region, ctx_label, tm_k)
+            local_mem = official_for(pak_name)
             scoped_exact_m, _, scoped_ovr, scoped_cur_keys = scope_bundle_for(region, pak_name)
 
             zh_hit = None
@@ -1375,10 +1506,19 @@ def compute_work_plan(
 
             kind = 'dlc' if pak_name in dlc_names else 'mod'
             approved = edits.get((kind,pak_name,src,'','',None))
+            fully_keyed = (kind,pak_name,src) in pending_edits and None not in by_target.get((kind,pak_name,src), {None})
+            description = compose_service_description(src, scoped_ovr)
             if approved and not (pak_name in dlc_names and pak_name in mod_tables.get('mods', {})):
-                zh_hit, layer_hit = approved, 'manual_override'
+                zh_hit = approved
+                layer_hit = 'baseline' if (kind,pak_name,src) in inherited_targets else 'manual_override'
+            elif fully_keyed:
+                layer_hit = 'key_covered'
+                locked.add(work_id)
             elif src in manual_map and is_valid_translation(src, manual_map[src]):
                 zh_hit, layer_hit = manual_map[src], 'manual_override'
+            elif description and not forced and src not in scoped_ovr and _tm_accepts(src, description, 'general'):
+                zh_hit, layer_hit = description, 'service_assembled'
+                locked.add(work_id)
             elif src in scoped_ovr and is_valid_translation(src, scoped_ovr[src]) and not _blocked_pair(src, scoped_ovr[src]):
                 cached_act = _lookup_ai_tm(active_ai, tm_k, sid, allow_global)
                 cached_hist = _lookup_ai_tm(hist_ai, tm_k, sid, allow_global)
@@ -1403,14 +1543,14 @@ def compute_work_plan(
                             _record_rejected('ai', work_id, src, cached_hist, 'general')
 
                 if zh_hit is None:
-                    if use_imported_paks and not forced and sid in imported_text_mem and is_valid_translation(src, imported_text_mem[sid]):
+                    if not strict and use_imported_paks and not forced and sid in imported_text_mem and is_valid_translation(src, imported_text_mem[sid]):
                         zh_hit, layer_hit = imported_text_mem[sid], 'imported_pak_mem'
                     elif use_imported_paks and not forced and sid in imported_full_sids:
                         layer_hit = 'imported_pak_key_covered'
                     elif use_glossary_exact and not forced and src in scoped_cur_keys and src in scoped_exact_m and is_valid_translation(src, scoped_exact_m[src]):
                         zh_hit, layer_hit = scoped_exact_m[src], 'glossary_exact'
-                    elif reuse_official_tm and not forced and sid in official_mem and _tm_accepts(src, official_mem[sid], 'general') and not _official_is_station_suffixed(src, official_mem[sid], scoped_exact_m):
-                        zh_hit, layer_hit = official_mem[sid], 'official_mem'
+                    elif reuse_official_tm and not forced and sid in local_mem and _tm_accepts(src, local_mem[sid], 'general') and not _official_is_station_suffixed(src, local_mem[sid], scoped_exact_m):
+                        zh_hit, layer_hit = local_mem[sid], 'official_mem'
                     elif use_glossary_exact and not forced and src in scoped_exact_m and is_valid_translation(src, scoped_exact_m[src]):
                         zh_hit, layer_hit = scoped_exact_m[src], 'glossary_exact'
                     else:
@@ -1418,7 +1558,7 @@ def compute_work_plan(
                         if form_zh and _tm_accepts(src, form_zh, 'general'):
                             zh_hit, layer_hit = form_zh, 'formation_composed'
 
-            if layer_hit in ('manual_override','curated_override'):
+            if layer_hit in ('manual_override','curated_override','baseline'):
                 locked.add(work_id)
             if zh_hit is not None:
                 resolved_scoped[(pak_name, sid)] = zh_hit
@@ -1496,15 +1636,15 @@ def compute_work_plan(
     station_forced: dict[str, bool] = {}
     station_scopes: dict[str, tuple[str, str, str]] = {}
 
-    for sid in unresolved:
-        _, pak_name, region, ctx_label, _ = item_meta[sid]
-        src = strings[sid]['s']
-        forced = is_forced_sid(sid)
+    for sid in unresolved + isolated_extra_unresolved:
+        base, pak_name, region, ctx_label, _ = item_meta[sid]
+        src = strings[base]['s']
+        forced = is_forced_sid(base)
         parts = decompose_service(src)
         if parts is not None:
             decomposed[sid] = parts
             for ep in (parts['origin'], parts['destination']):
-                ep_id = text_sha16(ep)
+                ep_id = endpoint_key(pak_name, ep)
                 station_texts[ep_id] = ep
                 station_forced[ep_id] = station_forced.get(ep_id, False) or forced
                 station_scopes.setdefault(ep_id, (region, pak_name, ctx_label))
@@ -1513,17 +1653,19 @@ def compute_work_plan(
         if t_parts is not None:
             decomposed_tracks[sid] = t_parts
             for pl in t_parts.get('places', ()):
-                ep_id = text_sha16(pl)
+                ep_id = endpoint_key(pak_name, pl)
                 station_texts[ep_id] = pl
                 station_forced[ep_id] = station_forced.get(ep_id, False) or forced
                 station_scopes.setdefault(ep_id, (region, pak_name, ctx_label))
 
     station_resolved: dict[str, str] = {}
-    station_terms = globals().get('ZIP_DICTIONARIES', {}).get('stations', {})
     station_queue: list[str] = []
     for ep_id, ep in sorted(station_texts.items()):
         forced = station_forced[ep_id]
         st_reg, st_pak, _ = station_scopes[ep_id]
+        station_terms = trusted_stations(st_pak)
+        local_mem = official_for(st_pak)
+        ep_sid = text_sha16(ep)
         st_exact_m, _, st_ovr, st_cur_keys = scope_bundle_for(st_reg, st_pak)
         if ep in manual_map and is_valid_translation(ep, manual_map[ep]):
             station_resolved[ep_id] = manual_map[ep]
@@ -1550,12 +1692,12 @@ def compute_work_plan(
                 continue
             _record_rejected('station', ep_id, ep, hist_sta[ep_id], 'station')
 
-        if use_imported_paks and not forced and ep_id in imported_text_mem and is_valid_translation(ep, imported_text_mem[ep_id]):
+        if not _route_mode() and use_imported_paks and not forced and ep_id in imported_text_mem and is_valid_translation(ep, imported_text_mem[ep_id]):
             station_resolved[ep_id] = imported_text_mem[ep_id]
         elif use_glossary_exact and not forced and ep in st_cur_keys and ep in st_exact_m and is_valid_translation(ep, st_exact_m[ep]):
             station_resolved[ep_id] = st_exact_m[ep]
-        elif reuse_official_tm and not forced and ep_id in official_mem and _tm_accepts(ep, official_mem[ep_id], 'station') and not _official_is_station_suffixed(ep, official_mem[ep_id], st_exact_m):
-            station_resolved[ep_id] = official_mem[ep_id]
+        elif reuse_official_tm and not forced and ep_sid in local_mem and _tm_accepts(ep, local_mem[ep_sid], 'station') and not _official_is_station_suffixed(ep, local_mem[ep_sid], st_exact_m):
+            station_resolved[ep_id] = local_mem[ep_sid]
         elif use_glossary_exact and not forced and ep in st_exact_m and is_valid_translation(ep, st_exact_m[ep]):
             station_resolved[ep_id] = st_exact_m[ep]
         else:
@@ -1563,39 +1705,50 @@ def compute_work_plan(
 
     assembled_count = 0
     for sid, parts in list(decomposed.items()):
-        o_zh = station_resolved.get(text_sha16(parts['origin']))
-        d_zh = station_resolved.get(text_sha16(parts['destination']))
+        o_zh = station_resolved.get(endpoint_key(item_meta[sid][1], parts['origin']))
+        d_zh = station_resolved.get(endpoint_key(item_meta[sid][1], parts['destination']))
         if o_zh and d_zh:
-            res = assemble_service(strings[sid]['s'], parts, o_zh, d_zh)
-            if res and _tm_accepts(strings[sid]['s'], res, 'general'):
-                resolved_strings[sid] = res
-                resolved_scoped[(item_meta[sid][1], sid)] = res
-                resolved_layers[sid] = 'service_assembled'
+            res = assemble_service(strings[item_meta[sid][0]]['s'], parts, o_zh, d_zh)
+            if res and _tm_accepts(strings[item_meta[sid][0]]['s'], res, 'general'):
+                if sid == item_meta[sid][0]:
+                    resolved_strings[sid] = res
+                resolved_scoped[(item_meta[sid][1], item_meta[sid][0])] = res
+                if sid == item_meta[sid][0]:
+                    resolved_layers[sid] = 'service_assembled'
                 assembled_count += 1
     layer_counts['service_assembled'] += assembled_count
 
     track_assembled_count = 0
     for sid, t_parts in list(decomposed_tracks.items()):
-        place_map = {pl: station_resolved[text_sha16(pl)] for pl in t_parts.get('places', ()) if text_sha16(pl) in station_resolved}
+        place_map = {pl: station_resolved[endpoint_key(item_meta[sid][1], pl)] for pl in t_parts.get('places', ()) if endpoint_key(item_meta[sid][1], pl) in station_resolved}
         if len(place_map) == len(t_parts.get('places', ())):
-            res = assemble_location_track(strings[sid]['s'], t_parts, place_map)
-            if res and _tm_accepts(strings[sid]['s'], res, 'general'):
-                resolved_strings[sid] = res
-                resolved_scoped[(item_meta[sid][1], sid)] = res
-                resolved_layers[sid] = 'track_assembled'
+            res = assemble_location_track(strings[item_meta[sid][0]]['s'], t_parts, place_map)
+            if res and _tm_accepts(strings[item_meta[sid][0]]['s'], res, 'general'):
+                if sid == item_meta[sid][0]:
+                    resolved_strings[sid] = res
+                resolved_scoped[(item_meta[sid][1], item_meta[sid][0])] = res
+                if sid == item_meta[sid][0]:
+                    resolved_layers[sid] = 'track_assembled'
                 track_assembled_count += 1
     if track_assembled_count:
         layer_counts['track_assembled'] += track_assembled_count
 
+    isolated_extra_unresolved = [w for w in isolated_extra_unresolved
+                                 if (item_meta[w][1], item_meta[w][0]) not in resolved_scoped]
+
     def add_stage1_station_terms(ep_zh_map: dict[str, str]) -> None:
         added = False
         for ep_id, zh in ep_zh_map.items():
+            _, pak, _ = station_scopes[ep_id]
             ep = station_texts.get(ep_id, '').strip()
-            zh_s = (zh or '').strip()
-            if ep in station_terms or ep.casefold() in ('reading','hull','deal','bath','march','progress','siding'):
+            # Machine-produced endpoints can assemble this route's titles only.
+            if strict and ep not in manual_map and official_for(pak).get(text_sha16(ep)) != zh:
                 continue
-            if len(ep) >= 4 and ep.lower() not in _PROMPT_TERM_STOPWORDS and HAN.search(zh_s) and _stage1_station_terms.get(ep) != zh_s:
-                _stage1_station_terms[ep] = zh_s
+            zh_s = (zh or '').strip()
+            if ep in trusted_stations(pak) or ep.casefold() in ('reading','hull','deal','bath','march','progress','siding'):
+                continue
+            if len(ep) >= 4 and ep.lower() not in _PROMPT_TERM_STOPWORDS and HAN.search(zh_s) and _stage1_station_terms[pak].get(ep) != zh_s:
+                _stage1_station_terms[pak][ep] = zh_s
                 added = True
         if added:
             _scoped_cache.clear()
@@ -1621,6 +1774,8 @@ def compute_work_plan(
                 continue
             plan = make_template(rec['s'], _reference(rec), matched_terms)
             if plan is not None:
+                if strict:
+                    plan['key'] = pak_n + '::' + plan['key']
                 tpl_plans[sid] = plan
                 tpl_groups_all[plan['key']].append(sid)
 
@@ -1657,7 +1812,7 @@ def compute_work_plan(
     individual_queue = [
         sid for sid in remaining_after_svc
         if sid not in resolved_layers and sid not in tpl_queued_sids
-    ] + isolated_extra_unresolved
+    ] + [wid for wid in isolated_extra_unresolved if wid not in decomposed and wid not in decomposed_tracks]
 
     return {
         'selected_sids': selected_sids,
@@ -1695,6 +1850,7 @@ def compute_work_plan(
         'decomposed_tracks': decomposed_tracks,
         'station_texts': station_texts,
         'station_scopes': station_scopes,
+        'official_for': official_for,
         'station_resolved': station_resolved,
         'station_queue': station_queue,
         'tpl_plans': tpl_plans,
@@ -1826,8 +1982,16 @@ def compact_local_rows(items, system_prompt):
             prompt += 'and 两侧的地名都要翻译，用“和”连接。'
     else:
         prompt = ('你负责模拟火车世界的简体中文本地化。逐条完整翻译 src，使用自然的铁路术语。'
-                  '不添加注释，保留全部数字、车型、车次和单位。[Loaded] 译成 [满载]。')
+                  '不添加注释，保留全部数字、车型、车次和单位。客运 [Loaded] 译为 [载客]，货运译为 [满载]，保留数量。')
     prompt += '原样保留 ⟦T数字⟧。只返回 {"rows":[{"id":0,"zh":"译文"}]}，每个 id 恰好一次，不要合并。'
+    parts = items[0].get('ctx','').split(' | ') if items else []
+    profile = globals().get('META', {}).get('routes', {}).get('profiles', {}).get(parts[1], {}) if len(parts)>1 else {}
+    context = [profile[k] for k in ('line','era','operator') if profile.get(k)]
+    if profile.get('era') and len(parts)>3 and profile.get('line') and re.match(r'^(?:19|20)\d{2}', parts[3]):
+        context[1] = parts[3]
+    ctx = ' | '.join(parts[:1] + context)
+    if ctx:
+        prompt += '\n铁路背景（勿译入正文）：' + ctx
     if hints:
         prompt += '\n参考术语：'+json.dumps(hints,ensure_ascii=False,separators=(',',':'))
     return short,prompt
@@ -1888,6 +2052,42 @@ class InferenceMeter:
         print(summary)
 
 
+_request_state = threading.local()
+
+
+def _failure_log(stage, ids, rows, reasons, depth=0):
+    if not reasons or 'OUTPUT_DIR' not in globals():
+        return
+    path = Path(OUTPUT_DIR) / 'failure_events.jsonl'
+    events = []
+    for pos, (item, row) in enumerate(zip(ids, rows)):
+        if item not in reasons:
+            continue
+        events.append(dict(run=globals().get('RUN_TAG'), session=globals().get('SESSION_ID'),
+                           time=datetime.now(timezone.utc).isoformat(), stage=stage, attempt=depth,
+                           key=item, ctx=row.get('ctx',''), source=row.get('src',''),
+                           reason=reasons[item], candidate=getattr(_request_state,'bad',{}).get(item,'')))
+    with _TM_LOCK:
+        path.parent.mkdir(exist_ok=True, parents=True)
+        with path.open('a',encoding='utf8') as out:
+            for record in events:
+                out.write(json.dumps(record,ensure_ascii=False)+'\n')
+
+
+def _response_status(content, finish):
+    if finish == 'length':
+        _request_state.status = 'truncated'
+    elif finish == 'content_filter':
+        _request_state.status = 'content_filter'
+    elif not content:
+        _request_state.status = 'empty_response'
+    else:
+        try:
+            json.loads(_strip_thinking_and_fence(content))
+        except ValueError:
+            _request_state.status = 'malformed_json'
+
+
 def llm_translate_batch(
     items: list[dict],
     system_prompt: str,
@@ -1919,7 +2119,9 @@ def llm_translate_batch(
     }
 
     if globals().get('API_CLIENT') is not None:
-        rows = _parse_json_rows(API_CLIENT.complete(payload, RESPONSE_SCHEMA))
+        content = API_CLIENT.complete(payload, RESPONSE_SCHEMA)
+        _response_status(content, None)
+        rows = _parse_json_rows(content)
         return {r['id']:r['zh'].strip() for r in unique_rows(rows,len(items))
                 if isinstance(r.get('zh'),str) and r['zh'].strip()}
     backoffs = (2, 5, 10)
@@ -1955,6 +2157,7 @@ def llm_translate_batch(
         meter.record(body)
     choice = body['choices'][0]
     content = choice.get('message', {}).get('content', '')
+    _response_status(content, choice.get('finish_reason'))
     rows = _parse_json_rows(content, choice.get('finish_reason'))
     out = {}
     for row in unique_rows(rows, len(items)):
@@ -1966,13 +2169,18 @@ def llm_translate_batch(
 
 
 def make_batches(ids: list[str], build_row_fn, max_rows: int, max_chars: int = 1800):
-    batch, size = [], 0
+    batch, size, previous = [], 0, None
     for item_id in ids:
         row, _ = build_row_fn(item_id, 0)
         cost = len(json.dumps(row, ensure_ascii=False))
-        if batch and (len(batch) >= max_rows or size + cost > max_chars):
+        # A package boundary is mandatory, even when two short batches would fit.
+        parts = row.get('ctx', '').split(' | ')
+        scope = tuple(parts[:2]) + tuple(p for p in parts[2:] if re.match(r'^(?:19|20)\d{2}', p))
+        solo = len(row.get('src', '')) >= (65 if globals().get('COMPACT_LOCAL') else 260) or bool(re.search(r'Sperrfahrt|I read back', row.get('src',''), re.I))
+        if batch and (scope != previous or solo or len(batch) >= max_rows or size + cost > max_chars):
             yield batch
             batch, size = [], 0
+        previous = None if solo else scope
         batch.append(item_id)
         size += cost
     if batch:
@@ -2011,20 +2219,33 @@ def translate_with_bisect(
     effective_prompt = system_prompt + prompt_extra if prompt_extra else system_prompt
     answers = {}
     last_bad: dict[str, str] = {}
+    _request_state.status = 'missing_or_duplicate_id'
+    _request_state.bad = {}
+    reasons = {}
     try:
         raw = llm_translate_batch(payloads, effective_prompt, endpoint_url, model_name, req_headers, temperature=temperature)
         for pos, zh in raw.items():
             item_id = ids[pos]
+            _request_state.reject = 'validation'
             restored = validate_fn(item_id, zh, tokens_list[pos])
             if restored is not None:
                 answers[item_id] = restored
             elif zh:
                 last_bad[item_id] = zh
+                _request_state.bad[item_id] = zh
+                reasons[item_id] = getattr(_request_state,'reject','validation')
     except requests.HTTPError as err:
+        _request_state.status = 'http_' + str(getattr(err.response,'status_code','error'))
         if err.response is not None and err.response.status_code not in (400, 413, 422):
             raise
     except (ValueError, KeyError, TypeError, IndexError):
-        pass
+        _request_state.status = 'invalid_response'
+    except (requests.RequestException, RuntimeError) as error:
+        _request_state.status = getattr(error, 'failure_reason', type(error).__name__)
+        raise
+    finally:
+        _failure_log('translate', ids, payloads, {item:reasons.get(item,_request_state.status)
+                     for item in ids if item not in answers}, depth)
 
     missing = [item_id for item_id in ids if item_id not in answers]
     if not missing or depth >= globals().get('MAX_RETRY_DEPTH', 3):
@@ -2313,9 +2534,13 @@ def execute_translation_plan(
             ep = plan['station_texts'][ep_id]
             unmasked = unmask_protected(zh, saved)
             if not unmasked:
+                _request_state.reject = 'marker_restore'
                 return None
             unmasked = normalize_zh_punctuation(ep, unmasked)
-            return unmasked if _gate(ep, unmasked, 'station') else None
+            if _gate(ep, unmasked, 'station'):
+                return unmasked
+            _request_state.reject = '|'.join(hard_rejection_reasons(ep, unmasked, mode='station')) or 'blocked_pair'
+            return None
 
         def _sta_fb(ep_id, bad_zh):
             return describe_defects(plan['station_texts'][ep_id], bad_zh) or '上次站名未通过规范校验，请输出纯中文规范站名'
@@ -2324,7 +2549,7 @@ def execute_translation_plan(
             ans = translate_with_bisect(batch, _sta_row, _sta_val, sys_prompt, endpoint_url, model_name, req_headers, feedback_fn=_sta_fb)
             now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
             station_writes.append(
-                [{'k': ep_id, 's': plan['station_texts'][ep_id], 'zh': zh, 'run': run_tag, 'sess': session_id, 'model': model_name, 'ts': now_iso}
+                [{'k': ep_id, 'ctx': station_scopes[ep_id][1], 's': plan['station_texts'][ep_id], 'zh': zh, 'run': run_tag, 'sess': session_id, 'model': model_name, 'ts': now_iso}
                  for ep_id, zh in ans.items()],
             )
             with _TM_LOCK:
@@ -2341,7 +2566,7 @@ def execute_translation_plan(
             ):
                 if q_ids:
                     run_parallel_batches(
-                        make_batches(q_ids, _sta_row, station_batch_rows, max_chars=max_batch_chars),
+                        make_batches(sorted(q_ids, key=station_scopes.get), _sta_row, station_batch_rows, max_chars=max_batch_chars),
                         lambda b, _p=prompt_use: _sta_worker(b, _p),
                         len(q_ids),
                         active_slots,
@@ -2352,25 +2577,27 @@ def execute_translation_plan(
             station_writes.finish()
 
     for sid, parts in plan['decomposed'].items():
-        if sid in plan['resolved']:
+        if (item_meta[sid][1], item_meta[sid][0]) in plan['resolved_scoped']:
             continue
-        o_zh = plan['station_resolved'].get(text_sha16(parts['origin']))
-        d_zh = plan['station_resolved'].get(text_sha16(parts['destination']))
+        o_zh = plan['station_resolved'].get(endpoint_key(item_meta[sid][1], parts['origin']))
+        d_zh = plan['station_resolved'].get(endpoint_key(item_meta[sid][1], parts['destination']))
         if o_zh and d_zh:
-            res = assemble_service(strings[sid]['s'], parts, o_zh, d_zh)
-            if res and _gate(strings[sid]['s'], res, 'general'):
-                plan['resolved'][sid] = res
-                plan['resolved_scoped'][(item_meta[sid][1], sid)] = res
+            res = assemble_service(strings[item_meta[sid][0]]['s'], parts, o_zh, d_zh)
+            if res and _gate(strings[item_meta[sid][0]]['s'], res, 'general'):
+                if sid == item_meta[sid][0]:
+                    plan['resolved'][sid] = res
+                plan['resolved_scoped'][(item_meta[sid][1], item_meta[sid][0])] = res
 
     for sid, t_parts in plan['decomposed_tracks'].items():
-        if sid in plan['resolved']:
+        if (item_meta[sid][1], item_meta[sid][0]) in plan['resolved_scoped']:
             continue
-        place_map = {pl: plan['station_resolved'][text_sha16(pl)] for pl in t_parts.get('places', ()) if text_sha16(pl) in plan['station_resolved']}
+        place_map = {pl: plan['station_resolved'][endpoint_key(item_meta[sid][1], pl)] for pl in t_parts.get('places', ()) if endpoint_key(item_meta[sid][1], pl) in plan['station_resolved']}
         if len(place_map) == len(t_parts.get('places', ())):
-            res = assemble_location_track(strings[sid]['s'], t_parts, place_map)
-            if res and _gate(strings[sid]['s'], res, 'general'):
-                plan['resolved'][sid] = res
-                plan['resolved_scoped'][(item_meta[sid][1], sid)] = res
+            res = assemble_location_track(strings[item_meta[sid][0]]['s'], t_parts, place_map)
+            if res and _gate(strings[item_meta[sid][0]]['s'], res, 'general'):
+                if sid == item_meta[sid][0]:
+                    plan['resolved'][sid] = res
+                plan['resolved_scoped'][(item_meta[sid][1], item_meta[sid][0])] = res
 
     # Stage 1 -> Stage 3 feedback: inject translated station names into Stage 3 scoped term matchers
     plan['add_stage1_station_terms'](plan['station_resolved'])
@@ -2382,7 +2609,7 @@ def execute_translation_plan(
         def _tpl_row(tkey, pos):
             rep_sid = plan['tpl_groups'][tkey][0]
             p = plan['tpl_plans'][rep_sid]
-            row = {'id': pos, 'src': p['src']}
+            row = {'id': pos, 'ctx': item_meta[rep_sid][3], 'src': p['src']}
             if p['ref']:
                 row['ref'] = p['ref']
             if p['terms']:
@@ -2429,11 +2656,12 @@ def execute_translation_plan(
         wid for wid in (plan['individual_queue'] + tpl_fallback)
         if wid in item_meta and (item_meta[wid][1], item_meta[wid][0]) not in plan['resolved_scoped']
     ]
+    queued = set(stage3_queue)
     for sid in list(plan['decomposed']) + list(plan['decomposed_tracks']):
         if globals().get('API_CLIENT') is not None:
             # No automatic escalation from failed endpoints to paid translations of whole titles.
             continue
-        if sid in item_meta and (item_meta[sid][1], sid) not in plan['resolved_scoped'] and sid not in stage3_queue:
+        if sid in item_meta and (item_meta[sid][1], item_meta[sid][0]) not in plan['resolved_scoped'] and sid not in queued:
             stage3_queue.append(sid)
 
     if stage3_queue:
@@ -2448,9 +2676,13 @@ def execute_translation_plan(
             src = strings[sid]['s']
             unmasked = unmask_protected(zh, saved)
             if not unmasked:
+                _request_state.reject = 'marker_restore'
                 return None
             unmasked = normalize_zh_punctuation(src, unmasked)
-            return unmasked if _gate(src, unmasked, 'general') else None
+            if _gate(src, unmasked, 'general'):
+                return unmasked
+            _request_state.reject = '|'.join(hard_rejection_reasons(src, unmasked, mode='general')) or 'blocked_pair'
+            return None
 
         def _ind_fb(wid, bad_zh):
             sid = item_meta[wid][0]
@@ -2481,8 +2713,8 @@ def execute_translation_plan(
             src = strings[sid]['s']
             return (region, pak_name, clustering_stem_key(src), src.lower())
 
-        ind_repair = sorted([wid for wid in stage3_queue if ('ai', wid) in rejected_by_key or ('ai', item_meta[wid][0]) in rejected_by_key], key=_stem_sort_key)
-        ind_fresh = sorted([wid for wid in stage3_queue if ('ai', wid) not in rejected_by_key and ('ai', item_meta[wid][0]) not in rejected_by_key], key=_stem_sort_key)
+        ind_repair = sorted([wid for wid in stage3_queue if ('ai', wid) in rejected_by_key], key=_stem_sort_key)
+        ind_fresh = sorted([wid for wid in stage3_queue if ('ai', wid) not in rejected_by_key], key=_stem_sort_key)
         try:
             for q_ids, prompt_use, label in (
                 (ind_repair, SYSTEM_REPAIR, '3/3 返修缺陷译文'),
@@ -2767,6 +2999,7 @@ def llm_review_batch(
         meter.record(body)
     choice = body['choices'][0]
     content = choice.get('message', {}).get('content', '')
+    _response_status(content, choice.get('finish_reason'))
     if compact:
         if choice.get('finish_reason') == 'length':
             return {}
@@ -2819,24 +3052,20 @@ def select_ai_review_candidates(
     review_run=None,
 ) -> tuple[list[str], dict[str, list[str]], dict[str, list[str]]]:
     """Select candidate sids/work_ids for pass-2 AI Critic Review and gather per-item QA/station-drift hints."""
-    canonical_stations = {}
     tiered = plan.get('tiered_dicts', {})
-    for en, zh in (tiered.get('L1') or {}).items():
-        if len(en) >= 5 and HAN.search(zh):
-            canonical_stations[en] = zh
-    for reg_dict in (tiered.get('L2') or {}).values():
-        for en, zh in reg_dict.items():
-            if len(en) >= 5 and HAN.search(zh) and '型' not in zh:
-                canonical_stations[en] = zh
-    for dlc_dict in (tiered.get('L3') or {}).values():
-        for en, zh in dlc_dict.items():
-            if len(en) >= 5 and HAN.search(zh):
-                canonical_stations[en] = zh
-    for ep_id, ep in plan['station_texts'].items():
-        if ep_id in plan['station_resolved']:
-            canonical_stations[ep] = plan['station_resolved'][ep_id]
-
-    drift_map = find_station_consistency_issues(plan['resolved'], strings, canonical_stations)
+    drift_map = {}
+    scoped = defaultdict(dict)
+    for wid, (sid, pak, region, *_) in plan.get('item_meta', {}).items():
+        current = plan.get('resolved_scoped', {}).get((pak,sid))
+        if current:
+            scoped[pak,region][wid] = current
+    for (pak, region), targets in scoped.items():
+        trusted = dict(tiered.get('L1', {}))
+        trusted.update(trusted_stations(pak))
+        trusted.update(tiered.get('L2', {}).get(region, {}))
+        trusted.update(tiered.get('L3', {}).get(pak, {}))
+        records = {wid: strings[plan['item_meta'][wid][0]] for wid in targets}
+        drift_map.update(find_station_consistency_issues(targets, records, trusted))
     done_set = load_review_done(done_path, review_run) if skip_done else set()
 
     item_meta = plan.get('item_meta', {})
@@ -2858,11 +3087,11 @@ def select_ai_review_candidates(
         if wid == sid and plan['resolved_layers'].get(sid) in ('manual_override', 'curated_override', 'track_assembled', 'formation_composed'):
             continue
         src = strings[sid]['s']
-        if skip_done and ((tm_k, text_sha16(cur)) in done_set or (wid == sid and (sid, text_sha16(cur)) in done_set)):
+        if skip_done and ((tm_k, text_sha16(cur)) in done_set or (not _route_mode() and wid == sid and (sid, text_sha16(cur)) in done_set)):
             continue
 
         soft = audit_translation(src, cur)
-        drifts = drift_map.get(sid, [])
+        drifts = drift_map.get(wid, [])
         is_flagged = bool(soft or drifts)
         is_service = decompose_service(src) is not None
 
@@ -2913,6 +3142,9 @@ def _review_with_bisect(
         tokens_list.append(tok)
 
     answers: dict[str, dict] = {}
+    _request_state.status = 'missing_or_duplicate_id'
+    _request_state.bad = {}
+    reasons = {}
     try:
         raw = llm_review_batch(
             payloads, system_prompt, endpoint_url, model_name, req_headers,
@@ -2920,16 +3152,27 @@ def _review_with_bisect(
         )
         for pos, res in raw.items():
             item_id = ids[pos]
+            _request_state.reject = 'review_validation'
             checked = validate_fn(item_id, res, tokens_list[pos])
             if checked is not None:
                 answers[item_id] = checked
+            else:
+                reasons[item_id] = _request_state.reject
+                _request_state.bad[item_id] = res.get('zh','')
     except _GrammarThinkingConflict:
         raise
     except requests.HTTPError as err:
+        _request_state.status = 'http_' + str(getattr(err.response,'status_code','error'))
         if err.response is not None and err.response.status_code not in (400, 413, 422):
             raise
     except (ValueError, KeyError, TypeError, IndexError):
-        pass
+        _request_state.status = 'invalid_response'
+    except (requests.RequestException, RuntimeError) as error:
+        _request_state.status = getattr(error, 'failure_reason', type(error).__name__)
+        raise
+    finally:
+        _failure_log('review', ids, payloads, {item:reasons.get(item,_request_state.status)
+                     for item in ids if item not in answers}, depth)
 
     missing = [item_id for item_id in ids if item_id not in answers]
     if system_prompt == _FAST_CRITIC:
@@ -3053,11 +3296,25 @@ def run_ai_review(
                 return {'ok': True, 'zh': cur_raw, 'note': ''}
             fixed = unmask_protected(res['zh'], src_saved)
             if not fixed:
+                _request_state.reject = 'marker_restore'
                 return None
             fixed = normalize_zh_punctuation(src, fixed)
             if fixed.strip() == cur_raw.strip():
                 return {'ok': True, 'zh': cur_raw, 'note': ''}
-            if _blocked_pair(src, fixed) or not is_acceptable_translation(src, fixed, mode='general'):
+            issues = set(audit_translation(src, fixed))
+            if not re.search(r'[（(]', src) and re.search(r'[（(][^（）()]*[\u3400-\u9fff][^（）()]*[）)]',fixed):
+                issues.add('unsolicited_paren_gloss')
+            for value in re.findall(r'(?<!\d)(\d+)\s*[x×](?=[A-Za-z])|[x×]\s*(\d+)\b', src):
+                number = value[0] or value[1]
+                if not re.search(r'(?<!\d)' + number + r'(?!\d)', fixed):
+                    issues.add('number_mismatch')
+            guards = issues & {'number_mismatch','unsolicited_paren_gloss','token_mismatch','tag_dropped'}
+            for name, canonical in plan.get('tiered_dicts',{}).get('L3',{}).get(item_meta[wid][1],{}).items():
+                if len(name) >= 5 and name in src and canonical in cur_raw and canonical not in fixed:
+                    guards.add('confirmed_term_changed')
+                    break
+            if guards or _blocked_pair(src, fixed) or not is_acceptable_translation(src, fixed, mode='general'):
+                _request_state.reject = '|'.join(sorted(guards or issues)) or 'blocked_pair'
                 return None
             return {'ok': False, 'zh': fixed, 'note': res['note'] or 'AI二审修正'}
 
@@ -3513,7 +3770,7 @@ if sample_ids:
         unmasked = normalize_zh_punctuation(src, unmasked)
         return unmasked if not _blocked_pair(src, unmasked) and is_acceptable_translation(src, unmasked, mode='general') else None
 
-    preview_repair = [wid for wid in sample_ids if ('ai', wid) in plan['rejected_by_key'] or ('ai', _preview_base_sid(wid)) in plan['rejected_by_key']]
+    preview_repair = [wid for wid in sample_ids if ('ai', wid) in plan['rejected_by_key']]
     preview_fresh = [wid for wid in sample_ids if wid not in preview_repair]
     def _preview_fb(wid, bad_zh):
         return describe_defects(STRINGS[_preview_base_sid(wid)]['s'], bad_zh) or '上次试译未通过质检，请针对 defect 完整重译'
@@ -3721,6 +3978,12 @@ def pack_outputs(
             if len(review_rows) < 5000:
                 review_rows.append({'pak': pak_name, 'slot': slot, 'key': key, 'issues': '|'.join(issues), 'source': source, 'zh': zh})
 
+    def write_fallback():
+        with (OUTPUT_DIR / 'fallback.csv').open('w', encoding='utf-8-sig', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(['scope', 'pak', 'slot', 'key', 'hash', 'source', 'zh'])
+            writer.writerows(missing_rows)
+
     def pick_text(slot: str, key: str, literal, sid, pak_name: str, h: int, kind: str):
         nonlocal missing_total
         if sid is None:
@@ -3737,7 +4000,7 @@ def pack_outputs(
             return txt
         layer = resolved_layers.get(sid, '')
         paks_list = strings[sid].get('paks') or ()
-        allow_unscoped = src not in cur_plan['edited_sources'] and not (
+        allow_unscoped = not _route_mode() and src not in cur_plan['edited_sources'] and not (
             needs_context_isolated_tm(src)
             and (len(paks_list) > 1 or (is_polysemous_ctx_term(src) and len(src.split()) <= 2))
         )
@@ -3759,35 +4022,37 @@ def pack_outputs(
             return zh
         missing_total += 1
         missing_rows.append([kind, pak_name, slot, key, h, src, ''])
+        _request_state.bad = {}
+        _failure_log('pack', [sid], [{'ctx':pak_name, 'src':src}], {sid:'no_usable_translation'})
         qa_counts['untranslated'] += 1
         if len(review_rows) < 5000:
             review_rows.append({'pak': pak_name, 'slot': slot, 'key': key, 'issues': 'untranslated', 'source': src, 'zh': ''})
         return src
 
-    def resolve_station_ep(ep: str, forced: bool) -> str | None:
-        ep_id = text_sha16(ep)
+    def resolve_station_ep(ep: str, forced: bool, pak: str) -> str | None:
+        ep_id = endpoint_key(pak, ep)
+        ep_sid = text_sha16(ep)
+        official_mem = cur_plan['official_for'](pak)
+        glossary_exact_map, _, local, curated_keys = cur_plan['scope_bundle_for'](route_context(pak)[0], pak)
         auto_heal = bool(globals().get('AUTO_HEAL_DRIVE_TM', True))
         ok_sta = (lambda s, t: is_acceptable_translation(s, t, mode='station')) if auto_heal else is_valid_translation
-        curated_keys = set(BUILTIN_TERM_OVERRIDES) | {
-            k.strip() for k in (term_overrides if term_overrides is not None else TERM_OVERRIDES) if k.strip()
-        }
         if ep in manual_map and is_valid_translation(ep, manual_map[ep]):
             return manual_map[ep]
-        station_terms = globals().get('ZIP_DICTIONARIES', {}).get('stations', {})
+        station_terms = trusted_stations(pak)
         if ep in station_terms and is_valid_translation(ep, station_terms[ep]) and not _blocked_pair(ep, station_terms[ep]):
             return station_terms[ep]
-        if ep in BUILTIN_TERM_OVERRIDES and is_valid_translation(ep, BUILTIN_TERM_OVERRIDES[ep]):
-            return BUILTIN_TERM_OVERRIDES[ep]
+        if ep in local and is_valid_translation(ep, local[ep]) and not _blocked_pair(ep,local[ep]):
+            return local[ep]
         if ep_id in active_sta and ok_sta(ep, active_sta[ep_id]):
             return active_sta[ep_id]
         if reuse_drive_tm and not forced and ep_id in hist_sta and ok_sta(ep, hist_sta[ep_id]):
             return hist_sta[ep_id]
-        if use_imported_paks and not forced and ep_id in imported_text_mem and is_valid_translation(ep, imported_text_mem[ep_id]):
+        if not _route_mode() and use_imported_paks and not forced and ep_id in imported_text_mem and is_valid_translation(ep, imported_text_mem[ep_id]):
             return imported_text_mem[ep_id]
         if use_glossary_exact and not forced and ep in curated_keys and ep in glossary_exact_map and is_valid_translation(ep, glossary_exact_map[ep]):
             return glossary_exact_map[ep]
-        if reuse_official_tm and not forced and ep_id in official_mem and ok_sta(ep, official_mem[ep_id]) and not _official_is_station_suffixed(ep, official_mem[ep_id], glossary_exact_map):
-            return official_mem[ep_id]
+        if reuse_official_tm and not forced and ep_sid in official_mem and ok_sta(ep, official_mem[ep_sid]) and not _official_is_station_suffixed(ep, official_mem[ep_sid], glossary_exact_map):
+            return official_mem[ep_sid]
         if use_glossary_exact and not forced and ep in glossary_exact_map and is_valid_translation(ep, glossary_exact_map[ep]):
             return glossary_exact_map[ep]
         return None
@@ -3811,7 +4076,7 @@ def pack_outputs(
         mod_tm_k = tm_key_for_item(sid, source, mod_name) if (sid and source) else sid
         if source in cur_plan['edited_sources']:
             mod_tm_k = f'{mod_name}::{sid}'
-        allow_mod_global = source not in cur_plan['edited_sources'] and not (
+        allow_mod_global = not _route_mode() and source not in cur_plan['edited_sources'] and not (
             source and is_polysemous_ctx_term(source) and len(source.split()) <= 2)
         ai_act_hit = active_ai.get(mod_tm_k) or (active_ai.get(sid) if (sid and allow_mod_global) else None)
         ai_hist_hit = hist_ai.get(mod_tm_k) or (hist_ai.get(sid) if (sid and allow_mod_global) else None)
@@ -3838,27 +4103,29 @@ def pack_outputs(
             )
             if hit_h == h and (not source or is_valid_translation(source, hit_zh)):
                 new_zh = hit_zh
-        elif use_imported_paks and not forced and sid and sid in imported_text_mem and (not source or is_valid_translation(source, imported_text_mem[sid])):
+        elif not _route_mode() and use_imported_paks and not forced and sid and sid in imported_text_mem and (not source or is_valid_translation(source, imported_text_mem[sid])):
             new_zh = imported_text_mem[sid]
         elif source:
             svc_parts = decompose_service(source)
             if svc_parts is not None:
-                o_zh = resolve_station_ep(svc_parts['origin'], forced)
-                d_zh = resolve_station_ep(svc_parts['destination'], forced)
+                o_zh = resolve_station_ep(svc_parts['origin'], forced, mod_name)
+                d_zh = resolve_station_ep(svc_parts['destination'], forced, mod_name)
                 if o_zh and d_zh:
                     assembled = assemble_service(source, svc_parts, o_zh, d_zh)
                     if assembled:
                         return [key, h, sid, source, normalize_zh_punctuation(source, assembled)]
             trk_parts = decompose_location_track(source)
             if trk_parts is not None:
-                p_map = {pl: resolve_station_ep(pl, forced) for pl in trk_parts.get('places', ())}
+                p_map = {pl: resolve_station_ep(pl, forced, mod_name) for pl in trk_parts.get('places', ())}
                 if all(p_map.values()):
                     assembled_trk = assemble_location_track(source, trk_parts, p_map)
                     if assembled_trk:
                         return [key, h, sid, source, normalize_zh_punctuation(source, assembled_trk)]
-            matched_terms = match_terms(source)
+            matched_terms = cur_plan['match_terms_for'](source, route_context(mod_name)[0], mod_name)
             tpl_plan = make_template(source, '', matched_terms)
             if tpl_plan is not None:
+                if _route_mode():
+                    tpl_plan['key'] = mod_name + '::' + tpl_plan['key']
                 zh_pat = active_tpl.get(tpl_plan['key'])
                 if zh_pat is None and reuse_drive_tm and not forced:
                     zh_pat = hist_tpl.get(tpl_plan['key'])
@@ -3883,6 +4150,7 @@ def pack_outputs(
                 entries[key] = (h, pick_text(slot, key, literal, sid, pak_name, h, 'dlc'))
             dlc_resources[slot] = entries
         if missing_total and not allow_partial:
+            write_fallback()
             raise RuntimeError(f'DLC 仍有 {missing_total} 条未翻译，且 ALLOW_PARTIAL_PACK=False。请重跑第 5 节。')
         prev_dlc_pak = next((p for p in (OUTPUT_DIR / 'TSW7-ZH-DLC.pak', OUTPUT_DIR / 'TSW7-ZH-DLC_P.pak') if p.is_file()), None)
         if prev_dlc_pak is not None:
@@ -3963,6 +4231,7 @@ def pack_outputs(
         state_mods = {m: d for m, d in state_mods.items() if not pak_is_excluded(m, excl_mod)}
 
         if (missing_total - prev_missing) and not allow_partial:
+            write_fallback()
             raise RuntimeError(f'Mod 仍有 {missing_total - prev_missing} 条未翻译，且 ALLOW_PARTIAL_PACK=False。')
 
         tmp_state = MOD_STATE_PATH.with_suffix('.tmp')
@@ -4013,10 +4282,7 @@ def pack_outputs(
         built.append(build_pak_from_resources('TSW7-ZH-Mods.pak', mod_resources, repak_bin, extra_files=extra_files))
 
     review_path = OUTPUT_DIR / 'review_report.csv'
-    with (OUTPUT_DIR / 'fallback.csv').open('w', encoding='utf-8-sig', newline='') as f:
-        writer = csv.writer(f)
-        writer.writerow(['scope', 'pak', 'slot', 'key', 'hash', 'source', 'zh'])
-        writer.writerows(missing_rows)
+    write_fallback()
     buf = io.StringIO(newline='')
     w = csv.DictWriter(buf, ['pak', 'slot', 'key', 'issues', 'source', 'zh'])
     w.writeheader()

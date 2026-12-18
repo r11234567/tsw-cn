@@ -12,5 +12,9 @@
   "Dynamic Brake": "电阻制动",
   "Independent Brake": "单独制动",
   "Automatic Brake": "自动空气制动",
-  "Alerter": "司机警惕装置"
+  "Alerter": "司机警惕装置",
+  "US Freight Engineer": "美国货运列车司机",
+  "Locomotive Engineer": "机车司机",
+  "Freight Engineer": "货运列车司机",
+  "Engineer": "司机"
 }

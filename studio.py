@@ -31,8 +31,8 @@ def arguments(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('action',nargs='?',choices=('plan','bench','run','pack'),default='plan')
     p.add_argument('--mode',choices=PRESETS,default='4060')
-    p.add_argument('--input',type=Path,default=ROOT/'output/v5/TSW7-V5-Input.zip')
-    p.add_argument('--work',type=Path,default=ROOT/'output/v5/work')
+    p.add_argument('--input',type=Path,default=ROOT/'output/v8/TSW7-V8-Input.zip')
+    p.add_argument('--work',type=Path,default=ROOT/'output/v8/work')
     p.add_argument('--pak',action='append',help='Exact DLC or Mod name, repeatable')
     p.add_argument('--scope',choices=('all','dlc','mods'),default='all')
     p.add_argument('--run-tag')
@@ -60,9 +60,9 @@ def arguments(argv=None):
         args.model = args.gguf.stem
     args.model = args.model or preset['model']
     if not args.run_tag:
-        tag = 'studio-v6-quality' if args.quant=='Q4_K_M' else 'studio-v7-'+args.quant
-        tags = {'qwen3.8-27b':tag, 'qwen3-14b':'studio-v6-balanced'}
-        args.run_tag = tags.get(args.model,'studio-v6-legacy') if args.mode=='l4' else 'studio-v5'
+        tag = args.quant if args.quant != 'Q4_K_M' else 'throughput'
+        profile = tag if args.model == 'qwen3.8-27b' else 'balanced' if args.model == 'qwen3-14b' else args.model
+        args.run_tag = 'studio-v8-' + (profile if args.mode == 'l4' else args.mode + '-' + args.model)
     profile = {}
     winner = args.work/'bench'/'winner.json'
     if args.action=='run' and args.mode=='4060' and winner.is_file() and not args.endpoint:
@@ -102,7 +102,8 @@ def load(args):
         meta = read('meta')
         if not meta.get('reference_v4'):
             raise ValueError('请先重新提取 V4 或更高版本输入')
-        ns.update(META=meta, ZIP_DICTIONARIES=read('dictionaries'),
+        ns.update(META=meta, BASELINE=read('baseline') if 'baseline.json' in z.namelist() else [],
+                  ZIP_DICTIONARIES=read('dictionaries'),
                   ZIP_CURATED_OVERRIDES=read('curated_overrides'),
                   SEPARATE_ASSETS=meta.get('binary_mode')=='separate',
                   DLC_BINARY_PATCHES={p[15:]:z.read(p) for p in z.namelist() if p.startswith('binary_patches/')})

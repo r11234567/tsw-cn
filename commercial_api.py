@@ -9,6 +9,12 @@ from urllib.parse import urlsplit
 import requests
 
 
+class IncompleteResponse(RuntimeError):
+    def __init__(self, reason):
+        self.failure_reason = reason
+        super().__init__(f'API 返回未完成结果 {reason}')
+
+
 class BudgetStop(RuntimeError):
     pass
 
@@ -95,7 +101,18 @@ class CommercialClient:
             response = self.post(url,headers=headers,json=body,timeout=(10,120),allow_redirects=False)
             if not 200<=response.status_code<300:
                 raise RuntimeError(f'API HTTP {response.status_code}，已停止，未自动重试')
-            msg,a,b = self.parse(response.json())
+            data = response.json()
+            if self.provider == 'gemini':
+                finish = (data.get('candidates') or [{}])[0].get('finishReason') or data.get('promptFeedback',{}).get('blockReason')
+            elif self.provider == 'anthropic':
+                finish = data.get('stop_reason')
+            else:
+                finish = (data.get('choices') or [{}])[0].get('finish_reason')
+            if finish in ('SAFETY','BLOCKLIST','PROHIBITED_CONTENT','content_filter','refusal'):
+                raise IncompleteResponse('content_filter')
+            if finish in ('MAX_TOKENS','max_tokens','length'):
+                raise IncompleteResponse('truncated')
+            msg,a,b = self.parse(data)
             if not isinstance(msg,str) or not msg.strip():
                 raise RuntimeError('API 未返回可用文本')
         except (requests.RequestException,ValueError,KeyError,TypeError,IndexError):

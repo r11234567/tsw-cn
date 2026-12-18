@@ -1,5 +1,6 @@
 """Small, reviewed railway vocabulary. Only the approved view can supply evidence."""
 import csv
+import json
 import re
 import sqlite3
 from collections import Counter, defaultdict
@@ -80,6 +81,9 @@ def build_terms(folder, strings, dictionaries, with_db):
         evidence.append([domain,en,zh,state,len({r[3] for r in examples}),*ex,alt])
     dump_csv(folder/'terms.csv','domain en zh state pak_count example original_zh de pak slot key variant'.split(),evidence)
     dictionaries['stations'] = active.pop('station',{})
+    # Explicit assignments only. Newly curated stations need a country before reuse.
+    countries = json.loads((SOURCE.parent/'routes.json').read_text(encoding='utf8'))
+    dictionaries['station_countries'] = countries.get('stations', {})
     for group in active.values():
         for en,zh in group.items():
             dictionaries['L1'].setdefault(en,zh)

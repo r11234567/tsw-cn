@@ -16,7 +16,7 @@
 
 ~~~powershell
 python -m pip install requests tqdm
-python extract_pack.py --out output/v5/TSW7-V5-Input.zip
+python extract_pack.py --out output/v8/TSW7-V8-Input.zip
 python studio.py plan
 python studio.py plan --mode 4060 --pak BRClass805
 ~~~
@@ -30,18 +30,36 @@ python studio.py plan --mode 4060 --pak BRClass805
 - top_endpoints.csv 按班次起讫点频次排序。blind_300.csv 分组抽取待人工盲评的原文，保留空白参考与备注。它不参与术语例句匹配。尚未做独立语义评分。
 - fix_keys.csv 和 key_decisions.csv 记录逐键修复与铭牌保留，recovered.csv 记录漏列键。游戏更新后先查状态再打包。
 
+### V8 增量打包与排错
+
+同一个请求只处理同一包的文本，站名、正文、模板和审校均按包隔离。年代资料见 [线路表](dictionaries/routes.json)，只填有依据的值。一个包包含多套时刻表时，无法判断所属时刻表的条目会带可选年代。预审的 route_research.csv 列出线路、运营方、年代及待查词。自动联网仍只发送公开术语。未审核的模型站名可拼接本包班次，不进入跨包词典或二审标准。官翻精确匹配和例句须有同国家的获准供稿包。
+
+以下示例使用自己的上版输入和本地成品。所有文件留在 output 下。--edits 可省略，指定后会核对每条已定稿译文。--output 生成的新输入 ZIP 需要使用新的文件名。
+
+~~~powershell
+python baseline.py --previous output/v5/TSW7-V5-Input.zip --folder output/v5/rc1 --current output/v8/TSW7-V8-Input.zip --edits output/v5/rc1/scoped_overrides.csv --output output/v8/TSW7-V8-RC1-Input.zip
+python studio.py plan --input output/v8/TSW7-V8-RC1-Input.zip --pak BirminghamShrewsbury
+python studio.py run --input output/v8/TSW7-V8-RC1-Input.zip --pak BirminghamShrewsbury
+python studio.py pack --input output/v8/TSW7-V8-RC1-Input.zip
+python baseline.py --folder output/v8/work/outputs --current output/v8/TSW7-V8-RC1-Input.zip --edits output/v5/rc1/scoped_overrides.csv --output output/v8/verified.csv
+~~~
+
+只有包、逻辑槽位、键、原文和源哈希均与旧输入相符才会继承。Mod 回读使用实际载体。基线会固定未变化的译文，适合增量更新。全新重译使用普通输入，不带 baseline.json。基线包也可直接用于 Colab，避免重跑旧包。机器译文与逐键定稿的审核状态不同，只有指定的定稿键在强制重译时仍受保护。
+
+默认完整打包遇到缺口会停止，并写出 fallback.csv。诊断时可用 --partial。outputs/failure_events.jsonl 按失败尝试记录阶段、会话、上下文、键、原因和被拒译文，重试成功后旧事件仍然保留。最终缺口以本次完整打包报告为准。举例来说，truncated 表示截断，marker_restore 表示保护标记还原失败，no_usable_translation 表示打包未命中。旧版失败不会凭空补出原因。
+
 ## 2. 选择运行模式
 
 ### Colab L4
 
-原有 V5 ZIP 无需重新提取。放入 MyDrive/TSW7-LocStudio/inputs/，打开[新版 Notebook](https://colab.research.google.com/github/r11234567/tsw-cn/blob/main/TSW7-Colab-L4-Studio.ipynb)，从第 1 节按顺序运行到第 4 节检查试译。
+请重新提取 V8 输入。旧版 ZIP 缺少官中供稿包信息，读取时会跳过无法确定路网的官翻。放入 MyDrive/TSW7-LocStudio/inputs/，打开[新版 Notebook](https://colab.research.google.com/github/r11234567/tsw-cn/blob/main/TSW7-Colab-L4-Studio.ipynb)，从第 1 节按顺序运行到第 4 节检查试译。
 
 | L4_PROFILE | 翻译模型 | 最大并发 | 默认续跑名 |
 |---|---|---:|---|
-| quality（默认） | Qwen3.8-27B UD-Q5_K_M，约 19.87 GB | 6 | studio-v7-Q5_K_M |
-| quality，另设 L4_QUANT='Q5_K_XL' | 27B UD-Q5_K_XL | 3 | studio-v7-Q5_K_XL |
-| throughput | 27B UD-Q4_K_M | 8 | studio-v6-quality |
-| balanced | Qwen3-14B Q4_K_M | 3 | studio-v6-balanced |
+| quality（默认） | Qwen3.8-27B UD-Q5_K_M，约 19.87 GB | 6 | studio-v8-Q5_K_M |
+| quality，另设 L4_QUANT='Q5_K_XL' | 27B UD-Q5_K_XL | 3 | studio-v8-Q5_K_XL |
+| throughput | 27B UD-Q4_K_M | 8 | studio-v8-throughput |
+| balanced | Qwen3-14B Q4_K_M | 3 | studio-v8-balanced |
 
 **第 2 节预审**。先按现有记忆与规则排除已完成项，再按地区统计待查铁路词。只读当前输入中的官中对照，按英文和中文摘要、供稿包及拒用策略核对 42 条精选整句。命中后最多提供一条例句作为语序参考，过滤相反动作、术语冲突，将例句中的线路起讫点改成 A 和 B。可通过 USE_OFFICIAL_EXAMPLES=False 关闭。实际可用例句及供稿包见 outputs/official_examples.csv。仓库只存摘要和供稿包，未提交游戏语料库。
 
@@ -123,13 +141,13 @@ plan 粗估仅供选范围。执行时按请求字节数和输出上限预留费
 
 ## 3. 切换、续跑与打包
 
-默认工作目录 output/v5/work。L4 的续跑名见上表。4060 和 API 保持 studio-v5。跨模式续跑要显式使用同一 --run-tag、同一 --work、同一输入，例如在本机接着跑新版 27B 的进度时传入 --run-tag studio-v7-Q5_K_M。打包也要使用对应批次名。在 Colab 和 Windows 之间切换，先停止写入，再同步两个工作目录的 library 子目录。手工词典与定稿在同一目录中共享。需完全隔离时用新 --work。
+默认工作目录 output/v8/work。L4 的续跑名见上表。4060 和 API 默认续跑名由 studio-v8、模式和模型名组成。跨模式续跑要显式使用同一 --run-tag、同一 --work、同一输入，例如在本机接着跑新版 27B 的进度时传入 --run-tag studio-v8-Q5_K_M。打包也要使用对应批次名。在 Colab 和 Windows 之间切换，先停止写入，再同步两个工作目录的 library 子目录。手工词典与定稿在同一目录中共享。需完全隔离时用新 --work。
 
 ~~~powershell
 python studio.py plan
 python studio.py pack
-python studio.py pack --partial --work output/v5/work
-python audit_repair.py --input output/v5/TSW7-V5-Input.zip --dlc-pak output/v5/work/outputs/TSW7-ZH-DLC.pak --mods-pak output/v5/work/outputs/TSW7-ZH-Mods.pak --out output/v5/audit.csv
+python studio.py pack --partial --work output/v8/work
+python audit_repair.py --input output/v8/TSW7-V8-Input.zip --dlc-pak output/v8/work/outputs/TSW7-ZH-DLC.pak --mods-pak output/v8/work/outputs/TSW7-ZH-Mods.pak --out output/v8/audit.csv
 ~~~
 
 默认严格打包，--partial 允许回退原文供检查。fallback.csv 为完整回退清单，review_report.csv 为质检提示。PAK 在 outputs 内逐表回读，DLC 和 Mods 分包，梅德韦资产单独放在可选的 Assets 包内。原版更新后重新提取。勿同时安装覆盖相同表的完整包与官中修复包。挂载和实际显示需要游戏内验证。
@@ -139,8 +157,8 @@ python audit_repair.py --input output/v5/TSW7-V5-Input.zip --dlc-pak output/v5/w
 按包人工翻译与独立打包仍可用以下命令。重复导出会刷新指定目录的 TXT，已填稿请另存。
 
 ~~~powershell
-python export_pending.py export --input output/v5/TSW7-V5-Input.zip --out-dir output/v5/pending --with-de
-python pack_from_txt.py --input output/v5/TSW7-V5-Input.zip --txt-dir output/v5/pending --out-dir output/v5/edited
+python export_pending.py export --input output/v8/TSW7-V8-Input.zip --out-dir output/v8/pending --with-de
+python pack_from_txt.py --input output/v8/TSW7-V8-Input.zip --txt-dir output/v8/pending --out-dir output/v8/edited
 ~~~
 
 ## 4. 验证与维护
@@ -148,7 +166,7 @@ python pack_from_txt.py --input output/v5/TSW7-V5-Input.zip --txt-dir output/v5/
 ~~~powershell
 python build_notebook.py
 python -m unittest discover
-python verify_v4.py --input output/v5/TSW7-V5-Input.zip
+python verify_v4.py --input output/v8/TSW7-V8-Input.zip
 ~~~
 
 最后一条需有本机提取缓存和适用的官中修复。可追溯数据库、原始游戏文件、模型、缓存、密钥、输出包和日志都不应提交到 Git。新增词表最多 180 条，通用专业词和站名分开处理，每行提示最多八条术语。更新前核对 terms.csv 的例句，尤其留意同词多义、地区和车型差异。
