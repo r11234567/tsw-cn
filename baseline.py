@@ -48,6 +48,23 @@ def approvals(path):
                 yield (*[row[k] for k in ('scope','pak','source','slot','key')], int(row['hash'])), row['zh']
 
 
+def add_vehicle_aliases(inputs, retained, aliases):
+    """Transfer unanimous same-table translations to verified runtime menu aliases."""
+    additions = {}
+    for ident in inputs:
+        kind, pak, src, slot, key, h = ident
+        if kind != 'dlc' or ident in retained:
+            continue
+        originals = aliases.get(slot, {}).get(key)
+        if not originals:
+            continue
+        values = {retained.get((kind,pak,src,slot,original,h)) for original in originals}
+        if len(values) == 1 and None not in values:
+            additions[ident] = values.pop()
+    retained.update(additions)
+    return len(additions)
+
+
 def build(previous, folder, current, output, edits=None):
     approved = dict(approvals(edits))
     with ZipFile(previous) as old, ZipFile(current) as new:
@@ -56,6 +73,10 @@ def build(previous, folder, current, output, edits=None):
         for ident, _, _, zh in read_release(read_input(old), folder):
             if ident in inputs and not text_ops.hard_rejection_reasons(ident[2], zh):
                 retained[ident] = zh
+        aliases = json.loads(new.read('meta.json')).get('vehicle_aliases', {})
+        added = add_vehicle_aliases(inputs, retained, aliases)
+        if added:
+            print(f'补齐 {added} 个车辆菜单资源键')
         for ident, zh in approved.items():
             if retained.get(ident) != zh:
                 raise ValueError(f'定稿未命中或原文/译文已变化 {ident}')

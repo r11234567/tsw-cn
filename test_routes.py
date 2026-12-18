@@ -4,6 +4,9 @@ import unittest
 from pathlib import Path
 
 import audit_repair
+import baseline
+import extract_pack
+import locres
 import text_ops
 
 
@@ -103,6 +106,30 @@ class RouteTests(unittest.TestCase):
         self.assertIn('2019 工作日',labels[1])
         batches = list(self.ns['make_batches']([0,1], lambda k,i:({'ctx':labels[k]},[]), 12))
         self.assertEqual(batches,[[0],[1]])
+
+    def test_unlisted_vehicle_menu_needs_same_plugin_source_and_hash(self):
+        slot = 'DLC/Train/Content/Localization/Train/zh/Train.locres'
+        label = 'Class 805 AWC'
+        h = locres.native_hash(label)
+        catalog = {slot:{'en-GB':{'/old':(h,label),'/stale':(h+1,label)}}}
+        for path in ('Data/RVD/Cab','Data/FRM/Unit','Data/Livery/RF_Livery'):
+            asset = 'DLC/Train/Content/' + path + '.uexp'
+            found = extract_pack.menu_donors(asset,[slot],catalog,label)
+            self.assertEqual(found,(slot,['/old']))
+            self.assertIsNone(extract_pack.menu_donors(asset.replace('/Train/','/Other/'),[slot],catalog,label))
+            self.assertIsNone(extract_pack.menu_donors(asset,[slot],catalog,label+' X'))
+
+    def test_menu_alias_does_not_override_or_resolve_ambiguity(self):
+        def key(k):
+            return ('dlc','A','Text','S',k,17)
+        held = {key('a'):'甲',key('b'):'乙',key('edited'):'定稿'}
+        aliases = {'S':{'new':['a'],'edited':['a'],'mixed':['a','b'],'unknown':['a','other']}}
+        items = [key(k) for k in aliases['S']]
+        self.assertEqual(baseline.add_vehicle_aliases(items,held,aliases),1)
+        self.assertEqual(held[key('new')],'甲')
+        self.assertEqual(held[key('edited')],'定稿')
+        self.assertNotIn(key('mixed'),held)
+        self.assertNotIn(key('unknown'),held)
 
     def test_narrow_qa_exceptions(self):
         for src,zh in [('Esc','Esc'),('BP','BP'),('DSD','DSD'),('20 C','20℃')]:

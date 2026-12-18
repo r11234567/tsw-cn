@@ -58,6 +58,26 @@ DLC_UNLISTED_TEXT = re.compile(
     r'|/(?:Scenarios?|Tutorials?|Training)/.*(?:Dialogue|Objective|Definition|Scenario_[A-Z])[^/]*\.uexp$',
     re.I,
 )
+# Cooked rolling stock can use different FText IDs from the shipped English table.
+VEHICLE_MENU = re.compile(r'/(?:RVD|FRM|Livery|LiveryEditor)/|/(?:RVD|FRM)_[^/]+\.uexp$', re.I)
+
+
+def menu_donors(asset, slots, catalog, source):
+    """Only bind a cooked menu label to exact, same-plugin English text and CRC."""
+    plugin, sep, _ = asset.partition('/Content/')
+    if not sep or not VEHICLE_MENU.search(asset):
+        return None
+    candidates = []
+    expected = (native_hash(source), source)
+    for slot in slots:
+        if slot.startswith(plugin + sep):
+            english = select_locales(catalog[slot], ('en-GB', 'en'))
+            keys = sorted(k for k, value in english.items() if value == expected)
+            if keys:
+                candidates.append((slot, keys))
+    return candidates[0] if len(candidates) == 1 else None
+
+
 EXCLUDE_ASSET = re.compile(
     r'/(?:Maps?|Tiles|Materials?|Textures?|Audio|Sound|Characters|Meshes|Animations?|Lighting|Foliage|Props|Decals|VFX)/|_BuiltData\.',
     re.I,
@@ -542,6 +562,7 @@ def main(argv=None):
     dlc_report: list[dict] = []
 
     recovered = []
+    vehicle_aliases = defaultdict(dict)
     if include_dlc:
         no_zh_paks: set[str] = set()
         pak_to_slots: dict[str, list[str]] = defaultdict(list)
@@ -558,22 +579,26 @@ def main(argv=None):
             pak = dlc_pak_by_stem.get(pak_stem)
             if not pak:
                 continue
-            uexps = [
-                p for p in pak_paths_map[pak]
-                if p.endswith('.uexp') and not EXCLUDE_ASSET.search(p)
-                and (DLC_UNLISTED_TEXT.search(p) or (
-                    pak_stem.removeprefix('TS2Prototype-WindowsNoEditor-') in {
-                        'BRClass90Freight','BRClass805','ECWClass171','GWRHSTFarewellRailtour',
-                        'BR145Expert','LiberecStaraPaka','WCMLTrentValleyCreweMiltonKeynes_2'}
-                    and re.search(r'/(Journey|Training|Tutorials?|Scenarios?|Gameplay|ServiceMode)/|/RVM_[^/]+\.uexp$', p, re.I)
+            broad_scan = pak_stem.removeprefix('TS2Prototype-WindowsNoEditor-') in {
+                'BRClass90Freight','BRClass805','ECWClass171','GWRHSTFarewellRailtour',
+                'BR145Expert','LiberecStaraPaka','WCMLTrentValleyCreweMiltonKeynes_2'}
+            uexps, menu_only = [], set()
+            for p in pak_paths_map[pak]:
+                if not p.endswith('.uexp') or EXCLUDE_ASSET.search(p):
+                    continue
+                if DLC_UNLISTED_TEXT.search(p) or (
+                    broad_scan and re.search(r'/(Journey|Training|Tutorials?|Scenarios?|Gameplay|ServiceMode)/|/RVM_[^/]+\.uexp$', p, re.I)
                     and '/Models/' not in p and 'DataTrack' not in p
-                ))
-            ]
+                ):
+                    uexps.append(p)
+                elif VEHICLE_MENU.search(p):
+                    menu_only.add(p)
+                    uexps.append(p)
             if uexps:
-                unlisted_tasks.append((pak, uexps))
+                unlisted_tasks.append((pak, uexps, menu_only))
 
         def scan_dlc_unlisted(task):
-            pak, uexps = task
+            pak, uexps, menu_only = task
             root = unpack_selected(pak, 'DLC', uexps)
             found = []
             for rel_str in uexps:
@@ -581,12 +606,14 @@ def main(argv=None):
                 for key, source in sorted(set(asset_text(data))):
                     if key not in official_keys and is_translatable(source):
                         found.append((rel_str, key, source))
-            return pak.stem, found
+            # Preserve existing recovery if both scans see the same FText.
+            found.sort(key=lambda row: row[0] in menu_only)
+            return pak.stem, found, menu_only
 
         if unlisted_tasks:
-            print(f'Scanning {len(unlisted_tasks)} no-zh DLC PAKs for unlisted Timetable/Reward/Scenario keys...', flush=True)
+            print(f'Scanning {len(unlisted_tasks)} no-zh DLC PAKs for unlisted timetable, scenario and vehicle menu keys...', flush=True)
             with ThreadPoolExecutor(max_workers=6) as pool:
-                for pak_stem, found in pool.map(scan_dlc_unlisted, unlisted_tasks):
+                for pak_stem, found, menu_only in pool.map(scan_dlc_unlisted, unlisted_tasks):
                     slots = pak_to_slots.get(pak_stem, [])
                     if not slots or not found:
                         continue
@@ -608,6 +635,13 @@ def main(argv=None):
                         if len(variants[key]) != 1:
                             recovered.append([pak_stem, rel_str, target_slot, key, native_hash(source), source, 'ambiguous'])
                             continue
+                        if rel_str in menu_only:
+                            match_menu = menu_donors(rel_str, slots, dlc_catalog, source)
+                            if not match_menu or not slot_classification[match_menu[0]][0]:
+                                recovered.append([pak_stem, rel_str, '', key, native_hash(source), source, 'menu_unmatched'])
+                                continue
+                            target_slot, originals = match_menu
+                            vehicle_aliases[target_slot][key] = originals
                         recovered.append([pak_stem, rel_str, target_slot, key, native_hash(source), source, 'recovered'])
                         unlisted_by_slot[target_slot].append((key, native_hash(source), source))
 
@@ -992,6 +1026,7 @@ def main(argv=None):
     routes = json.loads((DICTIONARIES_DIR / 'routes.json').read_text(encoding='utf8'))
     meta = {
         'routes': routes,
+        'vehicle_aliases': vehicle_aliases,
         'official_donors': donors,
         'schema': 2,
         'reference_v4': reference_summary,
