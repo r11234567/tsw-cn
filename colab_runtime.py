@@ -1199,7 +1199,8 @@ def general_row(plan, strings, wid, pos, *, review=False):
     sid, pak, region, ctx, _ = plan['item_meta'][wid]
     rec = strings[sid]
     src = rec['s']
-    masked, saved = mask_protected(src, include_rail_codes=not review)
+    # Keep engine placeholders/tags masked, but do not blind the LLM with ⟦T0⟧ for rail vehicle codes
+    masked, saved = mask_protected(src, include_rail_codes=False)
     if is_passenger_vehicle_card(src):
         ctx += ' | Passenger EMU/DMU'
     if is_prefixed_non_service_title(src):
@@ -1214,7 +1215,8 @@ def general_row(plan, strings, wid, pos, *, review=False):
     ref = _reference(rec)
     if ref:
         row['ref'] = ref
-    terms = plan['match_terms_for'](masked, region, pak)
+    # Match glossary terms against unmasked source so terms containing codes/tags still hit
+    terms = plan['match_terms_for'](src, region, pak)
     if terms:
         row['terms'] = terms
     enrich = globals().get('ENRICH_REFERENCE')
@@ -1741,10 +1743,12 @@ def compute_work_plan(
         for ep_id, zh in ep_zh_map.items():
             _, pak, _ = station_scopes[ep_id]
             ep = station_texts.get(ep_id, '').strip()
-            # Machine-produced endpoints can assemble this route's titles only.
-            if strict and ep not in manual_map and official_for(pak).get(text_sha16(ep)) != zh:
-                continue
             zh_s = (zh or '').strip()
+            # Allow acceptable Stage-1 station translations to flow into Stage 3 within the same pak
+            if not zh_s or not _tm_accepts(ep, zh_s, 'station'):
+                continue
+            if re.search(r'\b(?:FLT|FLINER|F\.L\.T\.?)\b', zh_s):
+                continue
             if ep in trusted_stations(pak) or ep.casefold() in ('reading','hull','deal','bath','march','progress','siding'):
                 continue
             if len(ep) >= 4 and ep.lower() not in _PROMPT_TERM_STOPWORDS and HAN.search(zh_s) and _stage1_station_terms[pak].get(ep) != zh_s:
@@ -2837,18 +2841,18 @@ def run_audit_and_repair(
 
 
 _CRITIC_CHECKS = (
-    'style 仅是其他官中句式示例，rail_ref 为词义提示。均不得引入原文没有的信息。核对接手地点、方向和操作先后。'
+    'style 仅是其他官中句式示例，rail_ref 为词义提示。均不得引入原文没有的信息或编造未提供的术语。核对接手地点、方向和操作先后。'
     '你是《模拟火车世界》系列铁路本地化审校员。对照语境 ctx、术语 terms、原文 src（可选 ref 冲突时以 src 为准）与当前译文 cur：\n'
-    '重点核查：1) 漏译整句/定语/数字；2) 控制与反义陷阱（Unisolate=解除隔离、Deactivate=关闭停用、Up/Down、Left/Right、Left Bumper=左肩键、Low Cool=制冷低档、Shoes=受电靴、AC=交流电/空调按 ctx 区分）；'
-    '3) 软告警提示 hint（如裸留外文词或冗余英文括号）；4) 生硬翻译腔。\n'
+    '重点核查：1) 漏译整句/定语/数字；2) 控制与反义陷阱（Unisolate=解除隔离、Deactivate=关闭停用、Up/Down、Left/Right、Left Bumper=左肩键、Low Cool=制冷低档、AC=交流电/空调按 ctx 区分；Shoes 仅英国第三轨线指受电靴，非电气化/欧陆线路的 Rail Shoe 指铁鞋/止轮器，严禁跨区强改；Headout=探出车窗视角而非出线；Feather=羽状进路表示器而非道岔；Right Away=准许发车）；'
+    '3) 软告警提示 hint（如裸留外文词、冗余英文括号或“站编组站/站港口”重复拼接）；4) 保留既有“—”连接符与 IC/NJ/TEE 等型号代码，不得无故改写。\n'
 )
 SYSTEM_CRITIC = _CRITIC_CHECKS + (
-    '若 cur 已准确自然：ok=true，zh 原样返回 cur，note 留空。仅当确有错误或可明显改善时设 ok=false，zh 输出修正后简体中文（禁半角 "，原样保留 ⟦T数字⟧），note 简述原因。'
+    '若 cur 已基本准确：ok=true，zh 原样返回 cur，note 留空。仅当确有错译、漏译或明显违背术语/语境时设 ok=false，zh 输出修正后简体中文（禁半角 "，原样保留 ⟦T数字⟧），note 简述原因。'
 )
 
 _FAST_CRITIC = _CRITIC_CHECKS + (
     '逐条独立核对每个 id。输出 JSON 对象，键为 id 字符串，不得漏项、合并或调换。'
-    '当前译文准确自然才返回 ["OK"]。有错误或可明显改善则返回 ["完整修正译文","简短原因"]，'
+    '当前译文无实质错误即返回 ["OK"]。仅当确有错译、漏译或明显违背术语/语境时返回 ["完整修正译文","简短原因"]，'
     '禁用半角双引号，原样保留 ⟦T数字⟧。不要重复输出已通过的译文。'
 )
 

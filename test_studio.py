@@ -199,7 +199,7 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(svc_s3['destination'], 'St. Margrethen')
         self.assertEqual(
             text_ops.assemble_service('S3 (5731) Bregenz to St. Margrethen ', svc_s3, '布雷根茨', '圣马格雷滕'),
-            'S3 (5731) 布雷根茨 — 圣马格雷滕 ',
+            'S3 (5731) 布雷根茨—圣马格雷滕 ',
         )
 
         svc_201 = text_ops.decompose_service('201D-01 - Harrow & Wealdstone to Elephant & Castle')
@@ -213,7 +213,7 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(svc_comma['destination'], 'Bedford')
         self.assertEqual(
             text_ops.assemble_service('1W00 Brighton to Bedford, Part 1', svc_comma, '布莱顿', '贝德福德'),
-            '1W00 布莱顿 — 贝德福德，第 1 部分',
+            '1W00 布莱顿—贝德福德，第 1 部分',
         )
 
         # P0-2: template with residual alphanumeric digits (S3, Mk2D, 201D) + natural Chinese reordering
@@ -325,7 +325,7 @@ class StudioTests(unittest.TestCase):
             )
             self.assertNotIn(text_ops.text_sha16(s_a), p1['resolved'])
             self.assertEqual(p1['resolved'][text_ops.text_sha16(s_b)], '新译关门')
-            self.assertEqual(p1['resolved'][text_ops.text_sha16(s_svc1)], '1H15: 伦敦尤斯顿 — 克鲁')
+            self.assertEqual(p1['resolved'][text_ops.text_sha16(s_svc1)], '1H15: 伦敦尤斯顿—克鲁')
             self.assertEqual(p1['resolved'][text_ops.text_sha16(s_sw)], '切换')  # official_mem beats glossary conflict
             self.assertEqual(p1['resolved'][text_ops.text_sha16(s_horn)], '鸣笛')  # non-conflicting glossary reused
 
@@ -489,7 +489,7 @@ class StudioTests(unittest.TestCase):
             core_res = locres.read(unpack_dir / ns['MOD_LOCRES_ZH'])
             self.assertEqual(core_res['MOD/A_IMP'][1], '外部包新译模组甲')  # P1-2A refreshed from imports/*.pak!
             self.assertEqual(core_res['MOD/A_STALE'][1], '旧译过期')  # stale hash rejected!
-            self.assertEqual(core_res['MOD/A_SVC'][1], '1H15: 布莱顿 — 贝德福德新译')  # P1-2B station refresh!
+            self.assertEqual(core_res['MOD/A_SVC'][1], '1H15: 布莱顿—贝德福德新译')  # P1-2B station refresh!
             self.assertNotIn('MOD/B1', core_res)  # P2-2 ModB pruned on uninstall-only delta!
 
     def test_intra_mod_ambiguous_key_preserved_in_extract_pack(self):
@@ -2046,7 +2046,7 @@ class StudioTests(unittest.TestCase):
                 reuse_drive_tm=False, reuse_official_tm=True, use_glossary_exact=True,
             )
             self.assertEqual(plan_don['resolved'][sid_don], '唐卡斯特')
-            self.assertEqual(plan_don['resolved'][sid_svc], '1A00: 唐卡斯特 — 克鲁')
+            self.assertEqual(plan_don['resolved'][sid_svc], '1A00: 唐卡斯特—克鲁')
 
         # 2. audit_translation: decades/currency/single Chinese numerals must NOT false-trigger number_mismatch
         self.assertEqual(text_ops.audit_translation('Introduced in the 1950s.', '20 世纪 50 年代引入。'), [])
@@ -2468,14 +2468,14 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(dec_cz['places'], ['Hodkovice nad Mohelkou', 'Liberec'])
         self.assertEqual(
             text_ops.assemble_location_track(s_cz_trk, dec_cz, {'Hodkovice nad Mohelkou': '莫赫尔卡河畔霍德科维采', 'Liberec': '利贝雷茨'}),
-            '莫赫尔卡河畔霍德科维采 2 道 — 利贝雷茨 10 道',
+            '莫赫尔卡河畔霍德科维采 2 道—利贝雷茨 10 道',
         )
         s_plat = 'London Euston Platform 7'
         dec_plat = text_ops.decompose_location_track(s_plat)
         self.assertEqual(text_ops.assemble_location_track(s_plat, dec_plat, {'London Euston': '伦敦尤斯顿'}), '伦敦尤斯顿 7 号站台')
         s_portal = 'Portal - From Chatterley'
         dec_portal = text_ops.decompose_location_track(s_portal)
-        self.assertEqual(text_ops.assemble_location_track(s_portal, dec_portal, {'Chatterley': '查特利'}), '传送门 - 来自查特利')
+        self.assertEqual(text_ops.assemble_location_track(s_portal, dec_portal, {'Chatterley': '查特利'}), '地图边界 - 来自查特利')
 
         static_dicts = glossary_workbench.load_static_dictionaries()
         cz_lookup = {
@@ -2974,15 +2974,16 @@ class StudioTests(unittest.TestCase):
                 })
                 exec(preview_src, p_ns)  # Would raise KeyError('CL-Gas::...') before P0-1 fix!
 
-                # Stage 3 _ind_row must not inject masked 'TEA' into terms
+                # Stage 3 general_row keeps rail codes unmasked so the LLM sees 'TEA' and terms still match
                 recorded['translate_rows'].clear()
                 ns['execute_translation_plan'](
                     strings, dlc_tables, mod_tables, {}, {'TEA': 'TEA油罐车'},
                     endpoint_url=url, model_name='qwen3.8-27b', req_headers={}, active_slots=1,
                     scope='dlc', reuse_drive_tm=False, run_tag='run-2',
                 )
-                tea_req = [r for r in recorded['translate_rows'] if '⟦T0⟧' in r['src']][0]
-                self.assertNotIn('TEA', tea_req.get('terms', {}))
+                tea_req = [r for r in recorded['translate_rows'] if 'TEA' in r['src']][0]
+                self.assertNotIn('⟦T0⟧', tea_req['src'])
+                self.assertIn('TEA wagons', tea_req.get('terms', {}))
 
                 # Pass-2 Critic _rev_row receives UNMASKED real 'TEA' in src/cur
                 ns['run_ai_review'](

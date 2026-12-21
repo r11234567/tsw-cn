@@ -209,7 +209,7 @@ def decompose_service(source: str):
 def assemble_service(source: str, parts: dict, origin_zh: str, dest_zh: str):
     if not origin_zh or not dest_zh:
         return None
-    result = f"{parts.get('lead_ws', '')}{parts['prefix']}{origin_zh.strip()} — {dest_zh.strip()}{parts['suffix_zh']}{parts.get('trail_ws', '')}"
+    result = f"{parts.get('lead_ws', '')}{parts['prefix']}{origin_zh.strip()}—{dest_zh.strip()}{parts['suffix_zh']}{parts.get('trail_ws', '')}"
     if not is_valid_translation(source, result):
         return None
     return result
@@ -342,7 +342,9 @@ def _normalize_decimal(num_str: str) -> str:
 
 
 def _normalize_number_text(text: str) -> str:
-    s = _THOUSANDS_RE.sub(lambda m: m.group(0).replace(',', ''), text)
+    # Preserve European railway chainage decimal commas (e.g. km 128,250 -> km 128.250) before thousands stripping
+    s = re.sub(r'(\bkm\s+\d+),(\d{1,3}\b)', r'\1.\2', text, flags=re.I)
+    s = _THOUSANDS_RE.sub(lambda m: m.group(0).replace(',', ''), s)
     return _DECIMAL_TOKEN_RE.sub(lambda m: _normalize_decimal(m.group(0)), s)
 
 
@@ -488,7 +490,7 @@ _PAREN_GLOSS_RE = re.compile(r'[（(][^()（）]{1,64}[）)]|\[[^\[\]]{1,48}\]|�
 _DIACRITIC_WORD_RE = re.compile(
     r'[A-Za-z]*[ÁÉÍÓÚÝáéíóúýČčĎďĚěŇňŘřŠšŤťŮůŽžÄÖÜäöüß][A-Za-zÁÉÍÓÚÝáéíóúýČčĎďĚěŇňŘřŠšŤťŮůŽžÄÖÜäöüß]*'
 )
-_DIACRITIC_ALLOWLIST = {'ÖBB', 'NBÜ', 'Köf', 'Üg'}
+_DIACRITIC_ALLOWLIST = {'ÖBB', 'NBÜ', 'Köf', 'Üg', 'ČD', 'ČKD', 'Škoda'}
 _RAIL_DIACRITIC_IDENTIFIERS = {'MüNeX', 'ÚTD'}
 _BARE_FOREIGN_PLACE_RE = re.compile(
     r'\b(?:Stara\s+Paka|Kostalov|Liberec|Turnov|Semily|Lomnice|Jermanice|Vlecka|kolej)\b',
@@ -644,6 +646,11 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'\bLeft\s+Bumper\b', re.I), re.compile(r'左(?:缓冲|保险杠|后杠|扳机)'), '手柄键位 Left Bumper 请统一译作“左肩键”'),
     (re.compile(r'\bRight\s+Bumper\b', re.I), re.compile(r'右(?:缓冲|保险杠|后杠|扳机)'), '手柄键位 Right Bumper 请统一译作“右肩键”'),
     (re.compile(r'\bShoes\s+(?:Down|Up)\b', re.I), re.compile(r'鞋跟|鞋子'), '第三轨铁路 Shoes 指“受电靴/集电靴”，非“鞋跟”'),
+    (re.compile(r'\bRail\s+Shoes?\b', re.I), re.compile(r'受电靴'), '非电气化/欧陆线路中的 Rail Shoe(s) 为“铁鞋/止轮器”，严禁误译为“受电靴”'),
+    (re.compile(r'\bRight\s+Away\b', re.I), re.compile(r'右侧\s*Away|向右离开'), '英国铁路发车信号 Right Away 应译作“准许发车/发车信号”，禁止拆译为“右侧 Away”'),
+    (re.compile(r'\bHeadout\b', re.I), re.compile(r'出线|出库'), 'Headout 为探出驾驶室车窗视角（探头视角），严禁误译为“出线/出库”'),
+    (re.compile(r'\bFeather\b', re.I), re.compile(r'羽状道岔'), '英国信号机 Feather 为“羽状进路表示器”，非“羽状道岔”'),
+    (re.compile(r'.+'), re.compile(r'站(?:编组站|港口|车辆段|机务段|存车线|货场)'), '地名已带“站”后缀时禁止直接拼接“编组站/港口/车辆段/机务段”等设施名（如“纽伦堡站编组站”应为“纽伦堡编组站”）'),
     (re.compile(r'\bLow\s+Cool\b', re.I), re.compile(r'冷却液'), '空调档位 Low Cool 应译作“制冷低档”，非“冷却液”'),
     (re.compile(r'\bBFK\b'), re.compile(r'牛肉'), 'Mk2D BFK 为英铁一等带守车室客车代码，请原样保留 BFK，勿译作“牛肉”'),
 ]
@@ -802,11 +809,8 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
     ):
         reasons.append('truncated_no_term')
 
-    bilingual_sight_label = (
-        ss == 'Jízda dle rozhledových poměrů / Driving according to visibility conditions'
-        and zs == '按瞭望条件行车'
-    )
-    if len(ss) >= 50 and ratio < 0.13 and not bilingual_sight_label:
+    is_bilingual_slash = (' / ' in ss and bool(_DIACRITIC_WORD_RE.search(ss.split(' / ', 1)[0]))) and len(zs) >= 4
+    if len(ss) >= 50 and ratio < 0.13 and not is_bilingual_slash:
         reasons.append('truncated_short')
 
     if (' + ' in ss and len(ss) >= 25 and ratio < 0.25) or (zs.startswith('+') and not ss.startswith('+')):
@@ -1044,13 +1048,13 @@ def assemble_location_track(source: str, parts: dict, place_map: dict[str, str])
         if not pl:
             return None
         verb = '来自' if parts['dir'] == 'from' else '前往'
-        res = f'{lead_ws}传送门 - {verb}{pl.strip()}{trail_ws}'
+        res = f'{lead_ws}地图边界 - {verb}{pl.strip()}{trail_ws}'
     elif kind == 'track_pair':
         p1 = place_map.get(parts['places'][0])
         p2 = place_map.get(parts['places'][1])
         if not p1 or not p2:
             return None
-        res = f"{lead_ws}{p1.strip()} {parts['n1']} 道 — {p2.strip()} {parts['n2']} 道{trail_ws}"
+        res = f"{lead_ws}{p1.strip()} {parts['n1']} 道—{p2.strip()} {parts['n2']} 道{trail_ws}"
     elif kind == 'track_bare':
         res = f"{lead_ws}{parts['num']} {_TRACK_TYPE_ZH[parts['unit']]}{trail_ws}"
     elif kind == 'track_place':
