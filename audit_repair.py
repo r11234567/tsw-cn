@@ -282,6 +282,8 @@ def _load_colab_namespace(
         'is_high_risk_review_item': text_ops.is_high_risk_review_item,
         'is_vehicle_card': text_ops.is_vehicle_card,
         'is_passenger_vehicle_card': text_ops.is_passenger_vehicle_card,
+        'TEXT_ROLE_LABELS': text_ops.TEXT_ROLE_LABELS,
+        'infer_text_role': text_ops.infer_text_role,
         'IN_COLAB': False,
         'ZIP_CURATED_OVERRIDES': {},
         'ZIP_DICTIONARIES': {},

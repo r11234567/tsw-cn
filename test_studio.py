@@ -88,6 +88,8 @@ def load_colab_engine(work_root: Path):
         'is_high_risk_review_item': text_ops.is_high_risk_review_item,
         'is_vehicle_card': text_ops.is_vehicle_card,
         'is_passenger_vehicle_card': text_ops.is_passenger_vehicle_card,
+        'TEXT_ROLE_LABELS': text_ops.TEXT_ROLE_LABELS,
+        'infer_text_role': text_ops.infer_text_role,
         'IN_COLAB': False,
         'ZIP_CURATED_OVERRIDES': json.loads((ROOT / 'curated_overrides.json').read_text(encoding='utf-8')),
         'ZIP_DICTIONARIES': {},
@@ -3216,3 +3218,34 @@ class StudioTests(unittest.TestCase):
             res_t = pack_from_txt.pack_from_txt(in_zip, txt_dir, out_touched, only_touched=True, repak_bin=REPAK)
             listed_dlc = subprocess.check_output([str(REPAK), 'list', str(out_touched / 'TSW7-ZH-DLC.pak')], text=True, encoding='utf-8').splitlines()
             self.assertEqual(listed_dlc, ['Gas.locres'])
+
+    def test_iteration_a_role_bucketing_and_prompts(self):
+        # 1) Functional role classification across genres
+        self.assertEqual(text_ops.infer_text_role('AWS Breaker', 'AABS_Class805'), 'cab_ui')
+        self.assertEqual(text_ops.infer_text_role('Headout Left', 'AABS_Class805'), 'cab_ui')
+        self.assertEqual(text_ops.infer_text_role('1W00 Brighton to Bedford', 'AABS_Gameplay'), 'timetable')
+        self.assertEqual(text_ops.infer_text_role('Driver: Copy that, proceeding to platform 3.', 'AABS_Gameplay'), 'dialogue')
+        self.assertEqual(text_ops.infer_text_role('Insert the Master Key and turn it to On.', 'AABS_Gameplay'), 'objective')
+        self.assertEqual(
+            text_ops.infer_text_role(
+                'Connecting Birmingham New Street and Shrewsbury, this route showcases the varied landscapes of the Midlands. '
+                'Trains leave the dense suburban network and enter rolling countryside.',
+                'BirminghamShrewsbury',
+            ),
+            'lore',
+        )
+
+        # 2) make_batches strictly separates different roles within the same pak & prompt_for_role routes cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = load_colab_engine(Path(tmp))
+            fake_rows = {
+                'a': {'id': 0, 'role': 'cab_ui', 'ctx': 'UK | DemoPak | 驾驶室控件/UI标签', 'src': 'AWS Breaker'},
+                'b': {'id': 0, 'role': 'cab_ui', 'ctx': 'UK | DemoPak | 驾驶室控件/UI标签', 'src': 'Left Demist Switch'},
+                'c': {'id': 0, 'role': 'dialogue', 'ctx': 'UK | DemoPak | 无线电/角色对话', 'src': 'Driver: Ready to depart.'},
+                'd': {'id': 0, 'role': 'objective', 'ctx': 'UK | DemoPak | 任务目标/教程指令', 'src': 'Press the TDEU Right Away button.'},
+            }
+            batches = list(ns['make_batches'](['a', 'b', 'c', 'd'], lambda wid, pos: (fake_rows[wid], []), max_rows=10))
+            self.assertEqual(batches, [['a', 'b'], ['c'], ['d']])
+            self.assertIn('驾驶室控件/UI标签', ns['prompt_for_role']('cab_ui'))
+            self.assertIn('无线电/角色对话', ns['prompt_for_role']('dialogue'))
+            self.assertIn('prev_bad', ns['prompt_for_role']('objective', is_repair=True))

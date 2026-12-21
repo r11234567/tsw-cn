@@ -1294,3 +1294,77 @@ def is_high_risk_review_item(source: str) -> bool:
             if tok not in _KNOWN_SAFE_ACRONYMS:
                 return True
     return False
+
+
+TEXT_ROLE_LABELS: dict[str, str] = {
+    'cab_ui': '驾驶室控件/UI标签',
+    'timetable': '时刻表/车次/编组',
+    'objective': '任务目标/教程指令',
+    'dialogue': '无线电/角色对话',
+    'lore': '线路/车型简介',
+    'general': '通用文本',
+}
+
+_DIALOGUE_ROLE_RE = re.compile(
+    r'^(?:Driver|Guard|Signaller|Signalman|Dispatcher|Conductor|Controller|PICOP|Control|Station\s+Master|Instructor|Passenger)\s*[:：]|'
+    r'\b(?:I\s+read\s+back|Sperrfahrt|Over\.|Copy\s+that|Roger\b)\b',
+    re.I,
+)
+_OBJECTIVE_VERB_RE = re.compile(
+    r'^(?:Press|Set|Move|Open|Close|Turn|Insert|Apply|Release|Switch|Hold|Drive|Operate|Wait|Stop|'
+    r'Couple|Uncouple|Walk|Sit|Climb|Enter|Exit|Check|Enable|Disable|Activate|Deactivate|Isolate|'
+    r'Unisolate|Acknowledge|Reset|Start|Continue|Proceed|Follow|Change|Pull|Push|Raise|Lower|'
+    r'Select|Use|Take|Bring|Keep|Maintain|Ensure|Confirm|Contact|Board|Alight|Head|Go|Proceed|Leave|Load|Unload)\b',
+    re.I,
+)
+_CAB_UI_HINT_RE = re.compile(
+    r'\b(?:Switch|Breaker|MCB|Button|Lever|Handle|Valve|Key|Lamp|Light|Lights|Gauge|Indicator|'
+    r'Display|Screen|Panel|Door|Doors|Brake|Throttle|Reverser|Pantograph|Horn|Whistle|Sander|'
+    r'Wiper|Heater|Demist|Fan|Buzzer|Bell|Isolat|Cutout|Camera|Headout|View|Mode|Notch|Step|Test|Reset|Off|On)\b',
+    re.I,
+)
+
+
+def infer_text_role(source: str, slot: str = '', ns: str = '') -> str:
+    """Classify a TSW localization string into a functional genre role for bucketing and prompting."""
+    if not isinstance(source, str):
+        return 'general'
+    s = source.strip()
+    if not s:
+        return 'general'
+    slot_l = (slot or '').lower()
+    ns_l = (ns or '').lower()
+    is_gameplay = '_gameplay' in slot_l or 'gameplay' in ns_l or 'scenario' in ns_l or 'tutorial' in ns_l
+
+    if (
+        is_vehicle_card(s)
+        or decompose_service(s) is not None
+        or decompose_location_track(s) is not None
+        or is_prefixed_non_service_title(s)
+        or re.match(r'^Static[A-Z0-9]', s)
+    ):
+        return 'timetable'
+
+    if _DIALOGUE_ROLE_RE.search(s) or (s.startswith(('"', '“')) and s.endswith(('"', '”'))):
+        return 'dialogue'
+
+    words = re.findall(r"[A-Za-z0-9']+", s)
+    n_words = len(words)
+    sent_ends = len(re.findall(r'[.!?](?:\s|$)', s))
+
+    if _OBJECTIVE_VERB_RE.search(s) and n_words <= 36:
+        return 'objective'
+    if is_gameplay and n_words <= 24 and (s.endswith(('.', '!')) or '{' in s or '[button]' in s.lower()):
+        return 'objective'
+
+    if sent_ends >= 2 or n_words >= 20 or len(s) >= 120:
+        return 'lore'
+
+    if n_words <= 8 and not s.endswith(('.', '!', '?')):
+        if not is_gameplay or _CAB_UI_HINT_RE.search(s):
+            return 'cab_ui'
+
+    if not is_gameplay and n_words <= 10 and _CAB_UI_HINT_RE.search(s):
+        return 'cab_ui'
+
+    return 'general'

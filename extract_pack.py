@@ -18,7 +18,7 @@ from locres import asset_text, native_hash, patch_culture_invariant_ftext, read
 from official_sources import build_reference, resolve_fixes
 from rail_terms import build_terms
 from filter_official import dump_csv
-from text_ops import HAN, TOKEN, is_translatable, text_sha16
+from text_ops import HAN, TOKEN, infer_text_role, is_translatable, text_sha16
 
 ROOT = Path(__file__).resolve().parent
 REPAK = ROOT / 'tools' / 'repak.exe'
@@ -537,20 +537,32 @@ def main(argv=None):
             return ''
         return ns
 
-    def register_string(source: str, scope: str, pak_name: str, german: str = '', key_str: str = '') -> str:
+    def register_string(source: str, scope: str, pak_name: str, german: str = '', key_str: str = '', slot: str = '', seq: int | None = None) -> str:
         sid = text_sha16(source)
         ns = _extract_ns(key_str, pak_name)
+        slot_tag = Path(slot).stem if slot else ''
+        role = infer_text_role(source, slot_tag, ns)
         rec = strings_map.get(sid)
         if rec is None:
-            rec = {'s': source, 'de': german if german and german != source else '', 'scopes': [scope], 'paks': [pak_name]}
+            rec = {'s': source, 'de': german if german and german != source else '', 'scopes': [scope], 'paks': [pak_name], 'role': role}
             if ns:
                 rec['ns'] = ns
+            if slot_tag:
+                rec['slot'] = slot_tag
+            if seq is not None:
+                rec['seq'] = seq
             strings_map[sid] = rec
         else:
             if not rec['de'] and german and german != source:
                 rec['de'] = german
             if ns and not rec.get('ns'):
                 rec['ns'] = ns
+            if slot_tag and not rec.get('slot'):
+                rec['slot'] = slot_tag
+            if rec.get('role', 'general') == 'general' and role != 'general':
+                rec['role'] = role
+            if seq is not None and 'seq' not in rec:
+                rec['seq'] = seq
             if scope not in rec['scopes']:
                 rec['scopes'].append(scope)
             if pak_name not in rec['paks']:
@@ -654,14 +666,14 @@ def main(argv=None):
             counts = Counter()
             entries_out = []
 
-            for key, (h, source) in en.items():
+            for seq_idx, (key, (h, source)) in enumerate(en.items()):
                 oz = zh.get(key)
                 if (slot, key) in exact_fixes:
                     entries_out.append([key, h, exact_fixes[slot,key], None])
                     counts['stock_corrected'] += 1
                 elif key in fix_keys:
                     german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
-                    sid = register_string(source, 'dlc', pak_name, german, key)
+                    sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx)
                     entries_out.append([key, h, None, sid])
                     counts['fix_keys'] += 1
                     counts['pending'] += 1
@@ -673,7 +685,7 @@ def main(argv=None):
                     counts['literal'] += 1
                 elif is_unlocalized or args.dlc_scope == 'all-gaps' or (oz is not None and oz[0] != h):
                     german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
-                    sid = register_string(source, 'dlc', pak_name, german, key)
+                    sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx)
                     entries_out.append([key, h, None, sid])
                     counts['pending'] += 1
                 else:
@@ -686,11 +698,12 @@ def main(argv=None):
                     counts['official_extra'] += 1
 
             existing_slot_keys = set(en.keys()) | set(zh.keys())
-            for key, h, source in unlisted_by_slot.get(slot, ()):
+            base_seq = len(en)
+            for u_idx, (key, h, source) in enumerate(unlisted_by_slot.get(slot, ())):
                 if key in existing_slot_keys:
                     continue
                 existing_slot_keys.add(key)
-                sid = register_string(source, 'dlc', pak_name, '', key)
+                sid = register_string(source, 'dlc', pak_name, '', key, slot=slot, seq=base_seq + u_idx)
                 entries_out.append([key, h, None, sid])
                 counts['unlisted_recovered'] += 1
                 counts['pending'] += 1
