@@ -178,3 +178,45 @@ class ReferencePass(unittest.TestCase):
         self.assertEqual(seen[1],seen[0][2:])
         self.assertEqual(review()['reviewed'],0)
         self.assertEqual(len(seen),2)
+
+    def test_iteration_c_passthrough_and_dynamic_route_unknowns(self):
+        import text_ops
+        # 1) Pure engine models, static layer IDs, and signal berth plates skip translation cleanly
+        for code in ('Static111Dostos', 'Static294', 'MTU 16V4000 R41R', 'GEC G412CY', 'GM 12N-710G3B-EC', '10A\nBM6210', '26MM', 'MeS-L3', 'UIC-NBÜ'):
+            self.assertTrue(text_ops.is_passthrough_code(code), code)
+            self.assertFalse(text_ops.is_translatable(code), code)
+        for keep in ('AWS Breaker', 'FKA', 'Open Door', 'Drive this 323 Northern ECS service.'):
+            self.assertFalse(text_ops.is_passthrough_code(keep), keep)
+            self.assertTrue(text_ops.is_translatable(keep), keep)
+
+        # 2) Dynamic per-route unknown extraction + Wikipedia zh langlink draft generation
+        s1 = 'Drive empty stock to Eastcroft Down Siding under QXYZ control.'
+        s2 = 'Check Vlečka track ahead.'
+        sid1, sid2 = text_sha16(s1), text_sha16(s2)
+        plan = {
+            'individual_queue': [sid1, sid2],
+            'item_meta': {
+                sid1: (sid1, 'FreightlinerBRClass70', 'uk', 'UK | FreightlinerBRClass70', sid1),
+                sid2: (sid2, 'LiberecStaraPaka', 'cz', 'CZ | LiberecStaraPaka', sid2),
+            },
+            'match_terms_for': lambda *a, **kw: {},
+        }
+        strings = {sid1: {'s': s1}, sid2: {'s': s2}}
+        unknowns = refs.extract_unknown_route_terms(plan, strings)
+        uk_terms = {x['term'] for x in unknowns.get('FreightlinerBRClass70', [])}
+        self.assertIn('QXYZ', uk_terms)
+        self.assertIn('Eastcroft Down Siding', uk_terms)
+
+        def fake_get(url, params=None, **kw):
+            r = Mock(status_code=200)
+            if params.get('list') == 'search':
+                r.json.return_value = {'query': {'search': [{'pageid': 99, 'snippet': 'UK railway depot siding'}]}}
+            else:
+                r.json.return_value = {'query': {'pages': {'99': {'langlinks': [{'*': '伊斯特克罗夫特侧线'}]}}}}
+            return r
+
+        drafts = refs.research_route_unknowns(unknowns, self.root/'u_cache.json', self.root, online=True, limit=5, get=fake_get)
+        self.assertIn('FreightlinerBRClass70', drafts)
+        payload = json.loads(drafts['FreightlinerBRClass70'].read_text(encoding='utf8'))
+        self.assertEqual(payload['Eastcroft Down Siding']['zh_suggested'], '伊斯特克罗夫特侧线')
+        self.assertTrue((self.root / 'unknown_terms_draft.csv').is_file())

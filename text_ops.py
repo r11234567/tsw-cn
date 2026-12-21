@@ -99,12 +99,40 @@ def text_sha16(source: str) -> str:
     return hashlib.sha256(source.encode('utf-8')).hexdigest()[:16]
 
 
+_PASSTHROUGH_STATIC_RE = re.compile(r'^Static\d+[A-Za-z0-9_]*$')
+_PASSTHROUGH_BERTH_RE = re.compile(r'^\d{1,3}[A-Z]?\r?\n[A-Z]{2,4}\d{3,5}$')
+_PASSTHROUGH_MM_RE = re.compile(r'^\d{1,4}\s*MM$')
+_PASSTHROUGH_ENGINE_RE = re.compile(
+    r'^(?:MTU|GEC|GM|LIAZ|MAN|CAT|Voith|Perkins|Cummins|Deutz|Sulzer|Paxman)\s+[A-Z0-9][A-Z0-9./ -]{3,}$'
+)
+_PASSTHROUGH_TECH_CODE_RE = re.compile(r'^(?:MeS-[A-Z]\d+|DPTF-[A-Za-z0-9]+|UIC[- ]?NB[ÜU](?:-ep)?|DB-NBU-ep|UIC-ep|el/pn)$')
+
+
+def is_passthrough_code(source: str) -> bool:
+    """Return True for pure internal layer IDs, signal berth plates, or engine/tech model codes that must stay verbatim."""
+    s = (source or '').strip()
+    if not s or len(s) > 48:
+        return False
+    if (
+        _PASSTHROUGH_STATIC_RE.fullmatch(s)
+        or _PASSTHROUGH_BERTH_RE.fullmatch(s)
+        or _PASSTHROUGH_MM_RE.fullmatch(s)
+        or _PASSTHROUGH_TECH_CODE_RE.fullmatch(s)
+    ):
+        return True
+    if _PASSTHROUGH_ENGINE_RE.fullmatch(s) and any(ch.isdigit() for ch in s):
+        return True
+    return False
+
+
 def is_translatable(source: str, is_mod: bool = False) -> bool:
     if not source:
         return False
     if len(source) > 3000:
         return False
     if is_mod and MOD_ID.search(source):
+        return False
+    if is_passthrough_code(source):
         return False
     bare = TOKEN.sub('', source).strip()
     if not bare or len(bare) <= 1:
