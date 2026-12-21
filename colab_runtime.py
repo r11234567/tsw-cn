@@ -70,7 +70,8 @@ if L4_PROFILE in ('quality', 'throughput', 'balanced'):
         L4_QUANT = 'Q4_K_M'
     PARALLEL_SLOTS = {'Q5_K_M':6,'Q5_K_XL':3,'Q4_K_M':8}[L4_QUANT] if MODEL != 'qwen3-14b' else 3
     STATION_BATCH_ROWS, BATCH_ROWS, MAX_BATCH_CHARS = 24, 12, 1800
-    AI_REVIEW_REASONING_EFFORT = 'off'  # 常规预设以低温和结构化输出审校
+    if L4_PROFILE != 'quality':
+        AI_REVIEW_REASONING_EFFORT = 'off'  # throughput/balanced 关闭二审思考提速；quality 保留 low 思考
 elif L4_PROFILE != 'legacy':
     raise ValueError('请选择 quality、throughput、balanced 或 legacy')
 print(f'{L4_PROFILE} | {MODEL} | 最多 {PARALLEL_SLOTS} 路 | 进度 {RUN_TAG} | 二审 {AI_REVIEW_MODEL if AI_REVIEW_ENABLED else "关闭"}')
@@ -1454,9 +1455,10 @@ def compute_work_plan(
         for en, zh in _PAK_HINTS.get(pak, {}).items():
             if re.search(r'(?<!\w)' + re.escape(en) + r'(?!\w)', src_text, re.I) and not _blocked_pair(en, zh):
                 found.setdefault(en, zh)
-        if len(found)<=8:
+        limit = 16 if len(src_text) >= 120 else 12
+        if len(found) <= limit:
             return found
-        return dict(sorted(found.items(),key=lambda pair:-len(pair[0]))[:8])
+        return dict(sorted(found.items(), key=lambda pair: -len(pair[0]))[:limit])
 
     hist_ai, run_ai, sess_ai = load_jsonl_tm(AI_TM_PATH, run_tag, session_id)
     hist_sta, run_sta, sess_sta = load_jsonl_tm(STATION_TM_PATH, run_tag, session_id)
@@ -1888,6 +1890,7 @@ def compute_work_plan(
         'scope_bundle_for': scope_bundle_for,
         'match_terms_for': match_terms_for,
         'add_stage1_station_terms': add_stage1_station_terms,
+        'stage1_station_terms': _stage1_station_terms,
         'item_meta': item_meta,
         'hist_ai': hist_ai,
         'active_ai': active_ai,
@@ -2499,6 +2502,10 @@ def audit_current_state(
         csv_out.parent.mkdir(parents=True, exist_ok=True)
         csv_out.write_bytes(buf.getvalue().encode('utf-8-sig'))
 
+    route_conflicts = audit_intra_route_consistency(plan['resolved_scoped'], strings)
+    if route_conflicts:
+        print(f'[线路内一致性告警] 检出 {len(route_conflicts)} 处同线术语/连接符分裂（示例: {route_conflicts[:3]}）')
+
     return {
         'plan': plan,
         'hard_defects': plan['rejected_cache'],
@@ -2506,6 +2513,7 @@ def audit_current_state(
         'qa_warnings': qa_warnings,
         'warning_counts': dict(warn_counts),
         'unresolved_count': len(unresolved_sids) + len(extra_unresolved),
+        'route_conflicts': route_conflicts,
     }
 
 
@@ -3123,6 +3131,7 @@ def select_ai_review_candidates(
     for (pak, region), targets in scoped.items():
         trusted = dict(tiered.get('L1', {}))
         trusted.update(trusted_stations(pak))
+        trusted.update(plan.get('stage1_station_terms', {}).get(pak, {}))
         trusted.update(tiered.get('L2', {}).get(region, {}))
         trusted.update(tiered.get('L3', {}).get(pak, {}))
         records = {wid: strings[plan['item_meta'][wid][0]] for wid in targets}
@@ -3370,7 +3379,11 @@ def run_ai_review(
                 if not re.search(r'(?<!\d)' + number + r'(?!\d)', fixed):
                     issues.add('number_mismatch')
             guards = issues & {'number_mismatch','unsolicited_paren_gloss','token_mismatch','tag_dropped'}
-            for name, canonical in plan.get('tiered_dicts',{}).get('L3',{}).get(item_meta[wid][1],{}).items():
+            _, pak_n, reg_n, *_ = item_meta[wid]
+            row_terms = plan['match_terms_for'](src, reg_n, pak_n)
+            for reg_tag in review_regression_reasons(src, cur_raw, fixed, row_terms):
+                guards.add(reg_tag)
+            for name, canonical in plan.get('tiered_dicts',{}).get('L3',{}).get(pak_n,{}).items():
                 if len(name) >= 5 and name in src and canonical in cur_raw and canonical not in fixed:
                     guards.add('confirmed_term_changed')
                     break

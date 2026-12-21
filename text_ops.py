@@ -1368,3 +1368,124 @@ def infer_text_role(source: str, slot: str = '', ns: str = '') -> str:
         return 'cab_ui'
 
     return 'general'
+
+
+def find_glossary_violations(source: str, target: str, terms: dict[str, str] | None) -> list[str]:
+    """Return locked canonical terms matched in source whose Chinese translation is missing in target."""
+    if not source or not target or not terms or not HAN.search(target):
+        return []
+    violations: list[str] = []
+    for en, zh in terms.items():
+        en_s = (en or '').strip()
+        zh_s = (zh or '').strip()
+        if len(en_s) < 3 or len(zh_s) < 2 or not HAN.search(zh_s):
+            continue
+        if any(sep in zh_s for sep in ('/', '或', '、', '，', '（')):
+            continue
+        if not re.search(r'(?<!\w)' + re.escape(en_s) + r'(?!\w)', source, re.I):
+            continue
+        zh_core = zh_s[:-1] if zh_s.endswith('站') and len(zh_s) >= 3 else zh_s
+        if zh_core not in target:
+            violations.append(f'{en_s}->{zh_s}')
+    return violations
+
+
+_PROTECTED_TRAIN_CODES = ('IC', 'NJ', 'TEE', 'ECS', 'FKA', 'FCA', 'FNA', 'HOA', 'JNA', 'HKA')
+
+
+def review_regression_reasons(
+    source: str,
+    old_zh: str,
+    new_zh: str,
+    terms: dict[str, str] | None = None,
+) -> list[str]:
+    """Reject pass-2 review edits that regress locked terminology, compact em-dash, or verified railway phrasing."""
+    if not source or not old_zh or not new_zh:
+        return []
+    reasons: list[str] = []
+    if '—' in old_zh and '—' not in new_zh and (
+        len(source) <= 90 or decompose_service(source) is not None or decompose_location_track(source) is not None
+    ):
+        reasons.append('connector_regressed')
+    if terms:
+        old_viol = set(find_glossary_violations(source, old_zh, terms))
+        new_viol = set(find_glossary_violations(source, new_zh, terms))
+        if new_viol - old_viol:
+            reasons.append('glossary_regressed')
+    if re.search(r'\brelease\b', source, re.I) and '缓解' in old_zh and '缓解' not in new_zh and re.search(r'松开|释放', new_zh):
+        reasons.append('release_regressed')
+    if re.search(r'\bcamera\b', source, re.I) and '视角' in old_zh and '摄像机' in new_zh:
+        reasons.append('camera_regressed')
+    for code in _PROTECTED_TRAIN_CODES:
+        pat = re.compile(r'(?<![A-Za-z0-9])' + code + r'(?![A-Za-z0-9])')
+        if pat.search(source) and pat.search(old_zh) and not pat.search(new_zh):
+            reasons.append(f'code_dropped:{code}')
+            break
+    return reasons
+
+
+_INTRA_ROUTE_TERM_FAMILIES: list[tuple[str, re.Pattern, tuple[str, ...]]] = [
+    ('Reverser', re.compile(r'\breverser\b', re.I), ('换向手柄', '换向器', '反向器', '方向手柄')),
+    ('Siding', re.compile(r'\bsidings?\b', re.I), ('侧线', '存车线', '岔线', '调车线')),
+    ('Depot', re.compile(r'\bdepot\b', re.I), ('机务段', '车辆段', '车库', '动车所', '车厂')),
+    ('Release', re.compile(r'\brelease\b', re.I), ('缓解', '释放', '松开', '解除')),
+    ('Cab', re.compile(r'\bcab\b', re.I), ('司机室', '驾驶室')),
+    ('Portal', re.compile(r'\bportal\b', re.I), ('地图边界', '传送门', '传送点')),
+]
+
+
+def audit_intra_route_consistency(
+    resolved_scoped: dict[tuple[str, str], str],
+    strings: dict,
+) -> list[dict]:
+    """Detect terminology and service-connector drift within each individual pak/route."""
+    by_pak: dict[str, list[tuple[str, str, str]]] = {}
+    for (pak, sid), zh in resolved_scoped.items():
+        rec = strings.get(sid)
+        if not rec or not zh or not HAN.search(zh):
+            continue
+        by_pak.setdefault(pak, []).append((sid, rec['s'], zh))
+
+    conflicts: list[dict] = []
+    for pak, items in sorted(by_pak.items()):
+        for term_name, pat, variants in _INTRA_ROUTE_TERM_FAMILIES:
+            counts: dict[str, int] = {}
+            samples: dict[str, str] = {}
+            for sid, src, zh in items:
+                if not pat.search(src):
+                    continue
+                for v in variants:
+                    if v in zh:
+                        counts[v] = counts.get(v, 0) + 1
+                        samples.setdefault(v, sid)
+                        break
+            if len(counts) >= 2:
+                conflicts.append({
+                    'pak': pak,
+                    'topic': term_name,
+                    'variants': counts,
+                    'samples': samples,
+                })
+        conn_counts: dict[str, int] = {}
+        conn_samples: dict[str, str] = {}
+        for sid, src, zh in items:
+            if len(src) > 90 or (' - ' not in src and ' to ' not in src.lower()):
+                continue
+            if ' — ' in zh:
+                style = 'spaced_emdash'
+            elif '—' in zh:
+                style = 'compact_emdash'
+            elif ' - ' in zh:
+                style = 'spaced_hyphen'
+            else:
+                continue
+            conn_counts[style] = conn_counts.get(style, 0) + 1
+            conn_samples.setdefault(style, sid)
+        if len(conn_counts) >= 2:
+            conflicts.append({
+                'pak': pak,
+                'topic': 'service_connector',
+                'variants': conn_counts,
+                'samples': conn_samples,
+            })
+    return conflicts

@@ -90,6 +90,9 @@ def load_colab_engine(work_root: Path):
         'is_passenger_vehicle_card': text_ops.is_passenger_vehicle_card,
         'TEXT_ROLE_LABELS': text_ops.TEXT_ROLE_LABELS,
         'infer_text_role': text_ops.infer_text_role,
+        'find_glossary_violations': text_ops.find_glossary_violations,
+        'review_regression_reasons': text_ops.review_regression_reasons,
+        'audit_intra_route_consistency': text_ops.audit_intra_route_consistency,
         'IN_COLAB': False,
         'ZIP_CURATED_OVERRIDES': json.loads((ROOT / 'curated_overrides.json').read_text(encoding='utf-8')),
         'ZIP_DICTIONARIES': {},
@@ -3249,3 +3252,54 @@ class StudioTests(unittest.TestCase):
             self.assertIn('驾驶室控件/UI标签', ns['prompt_for_role']('cab_ui'))
             self.assertIn('无线电/角色对话', ns['prompt_for_role']('dialogue'))
             self.assertIn('prev_bad', ns['prompt_for_role']('objective', is_repair=True))
+
+    def test_iteration_b_glossary_guard_and_intra_route_audit(self):
+        # 1) Glossary violation detection (supports bare-place matching without trailing 站)
+        terms = {'Nürnberg': '纽伦堡站', 'Right Away': '准许发车', 'AC': '交流电/空调'}
+        self.assertEqual(text_ops.find_glossary_violations('Depart Nürnberg Rbf now.', '立即驶离纽伦堡编组站。', terms), [])
+        self.assertEqual(
+            text_ops.find_glossary_violations('Press the TDEU Right Away button.', '按下TDEU右侧按钮。', terms),
+            ['Right Away->准许发车'],
+        )
+
+        # 2) Pass-2 review regression guard blocks connector/term/release/camera/code regressions
+        self.assertIn(
+            'connector_regressed',
+            text_ops.review_regression_reasons('DGS (42796) Oldenzaal - Priestewitz', 'DGS（42796）奥尔登扎尔—普里斯特维茨', 'DGS (42796) 奥尔登扎尔至普里斯特维茨'),
+        )
+        self.assertIn(
+            'release_regressed',
+            text_ops.review_regression_reasons('TRY TO RELEASE', '尝试缓解', '尝试松开制动'),
+        )
+        self.assertIn(
+            'camera_regressed',
+            text_ops.review_regression_reasons('SWITCH CAMERA', '切换视角', '切换摄像机'),
+        )
+        self.assertIn(
+            'code_dropped:IC',
+            text_ops.review_regression_reasons('BR101 IC', 'BR101 IC', 'BR101 城际快车'),
+        )
+        self.assertIn(
+            'glossary_regressed',
+            text_ops.review_regression_reasons('Press the Right Away button.', '按下准许发车按钮。', '按下出发按钮。', {'Right Away': '准许发车'}),
+        )
+
+        # 3) Intra-route consistency audit catches term & connector drift within the same pak
+        s1, s2 = text_ops.text_sha16('Move Reverser forward'), text_ops.text_sha16('Set Reverser to Neutral')
+        s3, s4 = text_ops.text_sha16('1A00 - London to Crewe'), text_ops.text_sha16('1A01 - Crewe to London')
+        fake_strings = {
+            s1: {'s': 'Move Reverser forward'},
+            s2: {'s': 'Set Reverser to Neutral'},
+            s3: {'s': '1A00 - London to Crewe'},
+            s4: {'s': '1A01 - Crewe to London'},
+        }
+        resolved_scoped = {
+            ('DemoPak', s1): '将换向手柄推至前进位',
+            ('DemoPak', s2): '将反向器置于中立位',
+            ('DemoPak', s3): '1A00—伦敦—克鲁',
+            ('DemoPak', s4): '1A01 - 克鲁 - 伦敦',
+        }
+        conflicts = text_ops.audit_intra_route_consistency(resolved_scoped, fake_strings)
+        topics = {c['topic'] for c in conflicts}
+        self.assertIn('Reverser', topics)
+        self.assertIn('service_connector', topics)
