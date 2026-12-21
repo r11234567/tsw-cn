@@ -212,7 +212,7 @@ def prepare_references(runtime,data,*,online=False,limit=8):
         for (pak,term),n in per_route.most_common():
             p = profiles.get(pak,{})
             w.writerow((pak,runtime['route_country'](pak),*(p.get(k,'') for k in ('line','era','operator','source')),term,n))
-    queries = list(dict.fromkeys(t for (_,t),n in counts.most_common() if t in RESEARCH))
+    queries = list(dict.fromkeys(t for (reg,t),n in counts.most_common() if t in RESEARCH and (reg != 'uk' or t not in VERIFIED)))
     links = lookup_terms(queries,root/'search_cache.json',limit if online else 0)
     reviewed = {('uk',k):v for k,v in VERIFIED.items()}
     # Only explicit, region-specific approvals. Missing or conflicting records have no effect.

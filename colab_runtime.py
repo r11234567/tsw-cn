@@ -3451,8 +3451,10 @@ def run_ai_review(
 
         def _rev_sort_key(wid: str):
             sid, pak_name, region, _lbl, _tm_k = item_meta[wid]
-            src = strings[sid]['s']
-            return (region, pak_name, clustering_stem_key(src), src.lower())
+            rec = strings[sid]
+            src = rec['s']
+            role = rec.get('role') or infer_text_role(src, rec.get('slot', ''), rec.get('ns', ''))
+            return (region, pak_name, role, clustering_stem_key(src), src.lower())
 
         batches = list(make_batches(sorted(candidates, key=_rev_sort_key), _rev_row, r_batch,
                                     max_chars=1800 if compact else 1400))
@@ -3852,8 +3854,14 @@ if sample_ids:
     ans = {}
     slots = max(1, min(globals().get('active_slots', 1), len(sample_ids)))
     batch_rows = min(globals().get('BATCH_ROWS', 10), (len(sample_ids)+slots-1)//slots)
-    jobs = [(batch, prompt) for ids,prompt in ((preview_repair,SYSTEM_REPAIR),(preview_fresh,SYSTEM_GENERAL))
-            for batch in make_batches(ids, _preview_row, batch_rows, globals().get('MAX_BATCH_CHARS',1200))]
+    jobs = [
+        (
+            batch,
+            prompt_for_role(_preview_row(batch[0], 0)[0].get('role', 'general'), is_repair=is_rep),
+        )
+        for ids, is_rep in ((preview_repair, True), (preview_fresh, False))
+        for batch in make_batches(ids, _preview_row, batch_rows, globals().get('MAX_BATCH_CHARS', 1200))
+    ]
     def _preview_worker(job):
         batch, prompt = job
         return translate_with_bisect(batch, _preview_row, _preview_val, prompt, base_url,
