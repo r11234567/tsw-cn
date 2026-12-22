@@ -3387,8 +3387,11 @@ class StudioTests(unittest.TestCase):
             ('Operate this Freightliner light locomotive move from Rugby.', '驾驶这台福莱特莱纳轻型机车，从拉格比出发。'),
             ('Insert the Reverser Handle.', '插入换向器手柄。'),
             ('Release the brakes before moving off.', '起步前请松开制动。'),
+            ('Brakes were released too early.', '制动释放过早。'),
+            ('Before moving off, release the wagon handbrake.', '起步前，请松开车辆手制动。'),
             ('23 cabless GP60B units', '23台无司机室的GP60B型机车'),
             ('BrandedFCAx24', '品牌FCAx24'),
+            ('GBRF66_BrandedFCAx28', 'GBRF66_品牌FCAx28'),
         ]:
             self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons(src, bad_zh), f'missed: {src}')
         # Door release is NOT rejected by brake release rule
