@@ -54,7 +54,12 @@ RAIL_CODE_RE = re.compile(
     r'Roos|Eas|Fals|Rils|Hbis|Hbillns|FKA|FCA|FNA|HKA|HOA|IZA|MLA|HYA|JNA|KWA|HAA|HEA|TTA|TEA|FEA|'
     r'FSA|VGA|PCA|JHA|IOA|MBA|MFA|BBA|PGA|BFK|BSO|TSO|DVT|DMSL|DMCL)\b'
 )
-MASK_TOKEN_RE = re.compile(f'(?:{TOKEN.pattern})|(?:{RAIL_CODE_RE.pattern})')
+_KEY_SYMBOL_RE = re.compile(
+    r'(?<=\b[Hh]old )[\[\]\\;\'`=](?=\s|$)|'
+    r'(?<=\b[Pp]ress )[\[\]\\;\'`=](?=\s|$)|'
+    r'(?<=\b[Tt]ap )[\[\]\\;\'`=](?=\s|$)'
+)
+MASK_TOKEN_RE = re.compile(f'(?:{TOKEN.pattern})|(?:{RAIL_CODE_RE.pattern})|(?:{_KEY_SYMBOL_RE.pattern})')
 
 _PREFIX_RE = re.compile(
     r'^(?:'
@@ -717,7 +722,11 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'.+'), re.compile(r'站(?:编组站|港口|车辆段|机务段|存车线|货场)'), '地名已带“站”后缀时禁止直接拼接“编组站/港口/车辆段/机务段”等设施名（如“纽伦堡站编组站”应为“纽伦堡编组站”）'),
     (re.compile(r'\bLow\s+Cool\b', re.I), re.compile(r'冷却液'), '空调档位 Low Cool 应译作“制冷低档”，非“冷却液”'),
     (re.compile(r'\bBFK\b'), re.compile(r'牛肉'), 'Mk2D BFK 为英铁一等带守车室客车代码，请原样保留 BFK，勿译作“牛肉”'),
-    (re.compile(r'\bLight\s+Loco\b', re.I), re.compile(r'轻载'), 'Light Loco 应统一译作“单机”，勿译作“轻载机车”'),
+    (re.compile(r'\bLight\s+Loco(?:motive)?s?\b', re.I), re.compile(r'轻载|轻型'), 'Light Loco / Light Locomotive 应统一译作“单机”，勿译作“轻载/轻型机车”'),
+    (re.compile(r'\bReverser\b', re.I), re.compile(r'换向器'), 'Reverser 请与官方一致统一译作“反向器”，勿译作“换向器”'),
+    (re.compile(r'^(?!.*\bdoors?\b).*(?:\brelease\b[^\n]{0,30}\bbrakes?\b|\bbrakes?\b[^\n]{0,30}\brelease\b)', re.I), re.compile(r'(?:解除|释放|松开)[^\n]{0,6}制动|制动[^\n]{0,4}(?:解除|释放|松开)'), '制动语境的 release brake 应与官方一致译作“缓解制动”，勿译作“解除/释放/松开制动”'),
+    (re.compile(r'\bcabless\b', re.I), re.compile(r'司机室'), 'cabless 请与官方一致译作“无驾驶室”，勿译作“无司机室”'),
+    (re.compile(r'\bBranded\s*FCA', re.I), re.compile(r'品牌\s*FCA'), 'Branded FCA 为“涂装 FCA”，勿直译为“品牌 FCA”'),
     (re.compile(r'\bEur(?:p|o)\s+Tml\b', re.I), re.compile(r'隧道'), 'Eurp/Euro Tml 为欧洲货运站（European Terminal），非“欧洲隧道”'),
     (re.compile(r'\bintermodal\b', re.I), re.compile(r'空陆联运'), 'intermodal 为铁路“多式联运”，勿译作“空陆联运”'),
     (re.compile(r'\bStatics?\b'), re.compile(r'统计'), '铁路编组中的 Statics 指“静态编组”，非“统计”'),
@@ -1525,11 +1534,11 @@ _DOOR_RELEASE_EXEMPT_RE = re.compile(r'\bdoors?\s+release\b|\brelease\b[^\n]{0,2
 
 
 def normalize_service_emdash(source: str, target: str) -> str:
-    """Tighten spaced em-dash ' — ' to compact '—' on short service/track labels."""
-    if not source or not target or ' — ' not in target:
+    """Tighten spaced em-dash ' — ' to compact '—' on service/track/route labels."""
+    if not source or not target or '—' not in target:
         return target
-    if len(source) <= 90 or decompose_service(source) is not None or decompose_location_track(source) is not None:
-        return target.replace(' — ', '—')
+    if len(source) <= 120 or decompose_service(source) is not None or decompose_location_track(source) is not None:
+        return re.sub(r'[ \t\u00a0]+—[ \t\u00a0]+', '—', target)
     return target
 
 

@@ -3375,3 +3375,30 @@ class StudioTests(unittest.TestCase):
         self.assertEqual([c for c in c_doors if c['topic'] == 'Release'], [])
         self.assertEqual(text_ops.strip_operator_suffix("Ditton O'connor Gbrf"), ("Ditton O'connor", 'GBRf'))
         self.assertEqual(text_ops.normalize_service_emdash('1A00 - A to B', '1A00 - 甲 — 乙'), '1A00 - 甲—乙')
+
+    def test_v9_post_audit_fixes(self):
+        # 1) Standalone keyboard bracket in hold/press prompts is masked and restored cleanly
+        masked, saved = text_ops.mask_protected('You can also hold [ to release the brakes')
+        self.assertEqual(masked, 'You can also hold ⟦T0⟧ to release the brakes')
+        self.assertEqual(text_ops.unmask_protected('您也可以按住 ⟦T0⟧ 键来缓解制动', saved), '您也可以按住 [ 键来缓解制动')
+
+        # 2) Pass-1 hard rejection now catches full Light Locomotive, Reverser->换向器, release brake->松开/释放, cabless->司机室, BrandedFCA->品牌FCA
+        for src, bad_zh in [
+            ('Operate this Freightliner light locomotive move from Rugby.', '驾驶这台福莱特莱纳轻型机车，从拉格比出发。'),
+            ('Insert the Reverser Handle.', '插入换向器手柄。'),
+            ('Release the brakes before moving off.', '起步前请松开制动。'),
+            ('23 cabless GP60B units', '23台无司机室的GP60B型机车'),
+            ('BrandedFCAx24', '品牌FCAx24'),
+        ]:
+            self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons(src, bad_zh), f'missed: {src}')
+        # Door release is NOT rejected by brake release rule
+        self.assertNotIn('domain_mistranslation', text_ops.hard_rejection_reasons('Cab Door Release Left', '左侧驾驶室门解锁'))
+
+        # 3) NBSP-padded em-dash and longer route descriptions are tightened
+        self.assertEqual(
+            text_ops.normalize_service_emdash(
+                'Take a brief ride along Liberec - Stará Paka route and learn what is available for you to discover.',
+                '沿利贝雷茨\u00a0—\u00a0斯塔拉帕卡线路短途行驶，探索可发现的内容',
+            ),
+            '沿利贝雷茨—斯塔拉帕卡线路短途行驶，探索可发现的内容',
+        )

@@ -2746,7 +2746,10 @@ def execute_translation_plan(
 
         def _ind_fb(wid, bad_zh):
             sid = item_meta[wid][0]
-            return describe_defects(strings[sid]['s'], bad_zh) or '上次译文未通过占位符、数字或完整度校验，请完整准确重译'
+            src = strings[sid]['s']
+            if isinstance(bad_zh, str) and re.search(r'⟦T\d+⟧', bad_zh) and not mask_protected(src)[1]:
+                return '原文不含任何 ⟦T...⟧ 占位符，严禁编造 ⟦T0⟧/⟦T1⟧，请直接原样保留原文中的符号或按键字符后重译'
+            return describe_defects(src, bad_zh) or '上次译文未通过占位符、数字或完整度校验，请完整准确重译'
 
         def _ind_worker(batch, sys_prompt):
             ans = translate_with_bisect(batch, _ind_row, _ind_val, sys_prompt, endpoint_url, model_name, req_headers, feedback_fn=_ind_fb)
@@ -3348,6 +3351,8 @@ def run_ai_review(
         item_meta = plan['item_meta']
         resolved_scoped = plan['resolved_scoped']
 
+        _reg_guard_hits: dict[str, int] = {}
+
         @memoize_row_builder
         def _rev_row(wid, pos):
             sid, pak_name, *_ = item_meta[wid]
@@ -3389,6 +3394,12 @@ def run_ai_review(
                     break
             if guards or _blocked_pair(src, fixed) or not is_acceptable_translation(src, fixed, mode='general'):
                 _request_state.reject = '|'.join(sorted(guards or issues)) or 'blocked_pair'
+                if guards and is_acceptable_translation(src, cur_raw, mode='general'):
+                    with _TM_LOCK:
+                        _reg_guard_hits[wid] = _reg_guard_hits.get(wid, 0) + 1
+                        hit_n = _reg_guard_hits[wid]
+                    if hit_n >= 2:
+                        return {'ok': True, 'zh': cur_raw, 'note': ''}
                 return None
             return {'ok': False, 'zh': fixed, 'note': res['note'] or 'AI二审修正'}
 
