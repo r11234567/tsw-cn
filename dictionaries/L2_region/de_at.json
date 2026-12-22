@@ -43,5 +43,10 @@
   "Uacns": "Uacns",
   "Zans": "Zans",
   "Rils": "Rils",
-  "Hbis": "Hbis"
+  "Hbis": "Hbis",
+  "O-Abstellgruppe": "东侧停放组",
+  "W-Abstellgruppe": "西侧停放组",
+  "Abstellgruppe": "停放组",
+  "Cityjet": "Cityjet",
+  "CityShuttle": "CityShuttle"
 }

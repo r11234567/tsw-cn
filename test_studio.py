@@ -93,6 +93,9 @@ def load_colab_engine(work_root: Path):
         'find_glossary_violations': text_ops.find_glossary_violations,
         'review_regression_reasons': text_ops.review_regression_reasons,
         'audit_intra_route_consistency': text_ops.audit_intra_route_consistency,
+        'normalize_service_emdash': text_ops.normalize_service_emdash,
+        'restore_line_endings': text_ops.restore_line_endings,
+        'strip_operator_suffix': text_ops.strip_operator_suffix,
         'IN_COLAB': False,
         'ZIP_CURATED_OVERRIDES': json.loads((ROOT / 'curated_overrides.json').read_text(encoding='utf-8')),
         'ZIP_DICTIONARIES': {},
@@ -1281,7 +1284,7 @@ class StudioTests(unittest.TestCase):
             self.assertIn(text_ops.text_sha16(s_num1), plan['individual_queue'])
             self.assertIn(text_ops.text_sha16(s_num2), plan['individual_queue'])
             # 2) BUILTIN_TERM_OVERRIDES beats bad official_mem
-            self.assertEqual(plan['resolved'][text_ops.text_sha16(s_cab)], '司机室照明开启')
+            self.assertEqual(plan['resolved'][text_ops.text_sha16(s_cab)], '驾驶室照明开启')
             # 3) Bad official_mem (left side -> 右侧) is rejected by quality gate and queued for fresh translation
             self.assertIn(text_ops.text_sha16(s_bad_off), plan['individual_queue'])
             # 4) Switches/Switch=道岔 must NOT poison prompt_terms when resolving old glossary
@@ -1758,7 +1761,7 @@ class StudioTests(unittest.TestCase):
             '驾驶 东南铁路（Southeastern）客运列车',
         )
         # Preserve ASCII headcode colon, time colon, tokens, and trailing spaces
-        self.assertEqual(text_ops.normalize_zh_punctuation('1H15: London to Crewe ', '1H15: 伦敦 — 克鲁 '), '1H15: 伦敦 — 克鲁 ')
+        self.assertEqual(text_ops.normalize_zh_punctuation('1H15: London to Crewe ', '1H15: 伦敦 — 克鲁 '), '1H15: 伦敦—克鲁 ')
         self.assertEqual(text_ops.normalize_zh_punctuation('Open {0} doors at 08:30.', '08:30 打开 {0} 扇门。'), '08:30 打开 {0} 扇门。')
 
     def test_partial_json_salvage_memoize_terms_and_curated_file(self):
@@ -1951,7 +1954,7 @@ class StudioTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             ns = load_colab_engine(root)
-            self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['Cab'], '司机室')
+            self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['Cab'], '驾驶室')
             self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['Medway Valley Line'], '梅德韦河谷线')
             self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['Trafford Park F.L.T.'], '特拉福德公园货运集装箱站')
             self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['Tilbury'], '蒂尔伯里')
@@ -2033,7 +2036,7 @@ class StudioTests(unittest.TestCase):
             matcher = ns['build_term_matcher'](compiled)
             self.assertEqual(
                 matcher('Before we can move anywhere, the cab needs to be set up on Kilburn High Road near the Door.'),
-                {'Cab': '司机室', 'Door': '车门'},
+                {'Cab': '驾驶室', 'Door': '车门'},
             )
 
             # 1b. Standalone Doncaster exact-match resolves to '唐卡斯特' even when official_mem has '唐卡斯特站'
@@ -3303,3 +3306,72 @@ class StudioTests(unittest.TestCase):
         topics = {c['topic'] for c in conflicts}
         self.assertIn('Reverser', topics)
         self.assertIn('service_connector', topics)
+
+    def test_v8_post_audit_fixes(self):
+        # 1) Named {placeholders} allow Chinese reordering & CRLF unmasking
+        s_ph = 'Trace found {platform} with tag {tag}'
+        masked_ph, saved_ph = text_ops.mask_protected(s_ph, include_rail_codes=False)
+        self.assertTrue(text_ops.is_valid_translation(s_ph, '检测到带有标签 {tag} 的站台 {platform}'))
+        self.assertEqual(
+            text_ops.unmask_protected('检测到带有标签 ⟦T1⟧ 的站台 ⟦T0⟧', saved_ph),
+            '检测到带有标签 {tag} 的站台 {platform}',
+        )
+        s_crlf = '-  Isolating only changes the behaviour\r\n-  The system still has power'
+        _, saved_crlf = text_ops.mask_protected(s_crlf, include_rail_codes=False)
+        self.assertEqual(
+            text_ops.unmask_protected('- 隔离仅改变逻辑状态\n- 系统仍处于通电状态', saved_crlf),
+            '- 隔离仅改变逻辑状态\r\n- 系统仍处于通电状态',
+        )
+        self.assertEqual(
+            text_ops.normalize_zh_punctuation(s_crlf, '- 隔离仅改变逻辑状态\n- 系统仍处于通电状态'),
+            '- 隔离仅改变逻辑状态\r\n- 系统仍处于通电状态',
+        )
+
+        # 2) OÖVV allowlisted, StaticText & weathered signs passthrough
+        self.assertEqual(
+            text_ops.hard_rejection_reasons('ÖBB 4024 Cityjet/OÖVV [Loaded]', '奥铁 4024 型 Cityjet/OÖVV [满载]'),
+            [],
+        )
+        self.assertTrue(text_ops.is_passthrough_code('StaticText'))
+        self.assertTrue(text_ops.is_passthrough_code('Conceal  d Wo  ks <br>Entrances Ah    d'))
+
+        # 3) New domain mistranslation triggers for Pass-1/Pass-2
+        for src, bad_zh in [
+            ('Drive this Light Loco to Fulda.', '驾驶这台轻载机车前往富尔达。'),
+            ('4E39: Trafford Park Eurp Tml to Tees Dock', '4E39: 特拉福德公园欧洲隧道—蒂斯码头'),
+            ('Take this intermodal train to Crewe.', '驾驶这列空陆联运列车前往克鲁。'),
+            ('Metro Link AI Passenger Statics', 'Metro Link AI 旅客统计'),
+            ('Put Power/Brake Controller to step 3.', '将功率/制动控制器置于 3 级。'),
+            ('PORTAL - Ashburys Out', '传送门 - 阿什伯里出站'),
+            ("4M61 Felixstowe North Gbrf to Ditton O'connor Gbrf", '4M61 费利克斯托北—迪顿奥康纳英铁'),
+            ('NBÜ/ep-brake', '紧急制动超驰（NBÜ）/电空制动—制动'),
+        ]:
+            self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons(src, bad_zh), f'missed: {src}')
+
+        # 4) Pass-2 regression guard blocks 解除制动 / 换向器 / 司机室 / Cityjet over-translation
+        self.assertIn(
+            'release_regressed',
+            text_ops.review_regression_reasons('Use Left Bumper to release the brakes', '使用左肩键缓解制动', '使用左肩键解除制动'),
+        )
+        self.assertIn(
+            'reverser_regressed',
+            text_ops.review_regression_reasons('Insert the Reverser Handle.', '插入反向器手柄。', '插入换向器手柄。'),
+        )
+        self.assertIn(
+            'cab_regressed',
+            text_ops.review_regression_reasons('Activate the cab.', '激活驾驶室。', '激活司机室。'),
+        )
+        self.assertIn(
+            'brand_dropped:Cityjet',
+            text_ops.review_regression_reasons('SRM ÖBB 4024 Cityjet', 'SRM 奥铁 4024 型动车组 Cityjet', 'SRM 奥铁 4024 型动车组 城市快线'),
+        )
+
+        # 5) Doors Release excluded from brake Release consistency check & operator suffix stripping
+        sd1, sd2 = text_ops.text_sha16('Doors Release'), text_ops.text_sha16('Release the brakes')
+        c_doors = text_ops.audit_intra_route_consistency(
+            {('DemoPak', sd1): '车门解锁', ('DemoPak', sd2): '缓解制动'},
+            {sd1: {'s': 'Doors Release'}, sd2: {'s': 'Release the brakes'}},
+        )
+        self.assertEqual([c for c in c_doors if c['topic'] == 'Release'], [])
+        self.assertEqual(text_ops.strip_operator_suffix("Ditton O'connor Gbrf"), ("Ditton O'connor", 'GBRf'))
+        self.assertEqual(text_ops.normalize_service_emdash('1A00 - A to B', '1A00 - 甲 — 乙'), '1A00 - 甲—乙')

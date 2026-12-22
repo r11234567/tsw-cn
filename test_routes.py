@@ -56,8 +56,8 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(len(p['station_queue']),2)
         self.assertIn(('Route1',sid),p['resolved_scoped'])
         self.assertNotIn(('Route2',sid),p['resolved_scoped'])
-        for pak in ('Route1','Route2'):
-            self.assertNotIn('Exampleton',p['match_terms_for']('Wait at Exampleton.', 'uk', pak))
+        self.assertEqual(p['match_terms_for']('Wait at Exampleton.', 'uk', 'Route1').get('Exampleton'), '甲地')
+        self.assertNotIn('Exampleton', p['match_terms_for']('Wait at Exampleton.', 'uk', 'Route2'))
 
     def test_batch_boundaries_and_compact_profile(self):
         rows = [dict(ctx=self.ns['route_context'](p)[2],src='Test')

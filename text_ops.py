@@ -99,19 +99,20 @@ def text_sha16(source: str) -> str:
     return hashlib.sha256(source.encode('utf-8')).hexdigest()[:16]
 
 
-_PASSTHROUGH_STATIC_RE = re.compile(r'^Static\d+[A-Za-z0-9_]*$')
+_PASSTHROUGH_STATIC_RE = re.compile(r'^Static(?:Text|\d+)[A-Za-z0-9_]*$')
 _PASSTHROUGH_BERTH_RE = re.compile(r'^\d{1,3}[A-Z]?\r?\n[A-Z]{2,4}\d{3,5}$')
 _PASSTHROUGH_MM_RE = re.compile(r'^\d{1,4}\s*MM$')
 _PASSTHROUGH_ENGINE_RE = re.compile(
     r'^(?:MTU|GEC|GM|LIAZ|MAN|CAT|Voith|Perkins|Cummins|Deutz|Sulzer|Paxman)\s+[A-Z0-9][A-Z0-9./ -]{3,}$'
 )
 _PASSTHROUGH_TECH_CODE_RE = re.compile(r'^(?:MeS-[A-Z]\d+|DPTF-[A-Za-z0-9]+|UIC[- ]?NB[ÜU](?:-ep)?|DB-NBU-ep|UIC-ep|el/pn)$')
+_PASSTHROUGH_WEATHERED_GAP_RE = re.compile(r'[A-Za-z]\s{2,}[a-z]{1,2}(?:\b|\s|$)')
 
 
 def is_passthrough_code(source: str) -> bool:
-    """Return True for pure internal layer IDs, signal berth plates, or engine/tech model codes that must stay verbatim."""
+    """Return True for pure internal layer IDs, signal berth plates, weathered signs, or engine/tech codes."""
     s = (source or '').strip()
-    if not s or len(s) > 48:
+    if not s or len(s) > 64:
         return False
     if (
         _PASSTHROUGH_STATIC_RE.fullmatch(s)
@@ -120,7 +121,9 @@ def is_passthrough_code(source: str) -> bool:
         or _PASSTHROUGH_TECH_CODE_RE.fullmatch(s)
     ):
         return True
-    if _PASSTHROUGH_ENGINE_RE.fullmatch(s) and any(ch.isdigit() for ch in s):
+    if len(s) <= 48 and _PASSTHROUGH_ENGINE_RE.fullmatch(s) and any(ch.isdigit() for ch in s):
+        return True
+    if len(_PASSTHROUGH_WEATHERED_GAP_RE.findall(s)) >= 2:
         return True
     return False
 
@@ -146,13 +149,38 @@ def is_translatable(source: str, is_mod: bool = False) -> bool:
     return True
 
 
+_NAMED_PH_RE = re.compile(r'^\{[A-Za-z_][A-Za-z0-9_]*\}$')
+
+
+def _normalize_token_seq(text: str) -> tuple[list[str], list[str]]:
+    """Split TOKEN matches into order-sensitive tokens (with CRLF normalized) and order-free named {placeholders}."""
+    ordered: list[str] = []
+    named: list[str] = []
+    for tok in TOKEN.findall(text):
+        if _NAMED_PH_RE.fullmatch(tok):
+            named.append(tok)
+        elif tok in ('\r\n', '\r'):
+            ordered.append('\n')
+        else:
+            ordered.append(tok)
+    named.sort()
+    return ordered, named
+
+
+def restore_line_endings(source: str, target: str) -> str:
+    """Restore CRLF line endings when source uses CRLF and target uses LF."""
+    if '\r\n' in source and '\r\n' not in target and '\n' in target:
+        return target.replace('\n', '\r\n')
+    return target
+
+
 def is_valid_translation(source: str, target: str) -> bool:
     if not isinstance(target, str):
         return False
     stripped = target.strip()
     if not stripped or stripped == 'TBT':
         return False
-    return TOKEN.findall(source) == TOKEN.findall(target)
+    return _normalize_token_seq(source) == _normalize_token_seq(target)
 
 
 def decompose_service(source: str):
@@ -268,13 +296,19 @@ def unmask_protected(target: str, saved: list[tuple[str, str]]):
     if not isinstance(target, str):
         return None
     cleaned = target.strip()
+    nl_tags = [(tag, orig) for tag, orig in saved if orig in ('\r\n', '\n', '\r')]
+    if nl_tags and not any(tag in cleaned for tag, _ in nl_tags):
+        lit_nls = re.findall(r'\r\n|\r|\n', cleaned)
+        if len(lit_nls) == len(nl_tags):
+            nl_iter = iter(nl_tags)
+            cleaned = re.sub(r'\r\n|\r|\n', lambda _m: next(nl_iter)[0], cleaned)
     found = MARKER.findall(cleaned)
     if len(found) != len(saved) or sorted(found) != sorted(tag for tag, _ in saved):
         return None
-    token_tags = [tag for tag, orig in saved if TOKEN.fullmatch(orig)]
-    if token_tags:
-        token_tag_set = set(token_tags)
-        if [tag for tag in found if tag in token_tag_set] != token_tags:
+    ordered_tags = [tag for tag, orig in saved if TOKEN.fullmatch(orig) and not _NAMED_PH_RE.fullmatch(orig)]
+    if ordered_tags:
+        ordered_set = set(ordered_tags)
+        if [tag for tag in found if tag in ordered_set] != ordered_tags:
             return None
     lookup = dict(saved)
     return MARKER.sub(lambda m: lookup[m.group()], cleaned)
@@ -503,10 +537,12 @@ def normalize_zh_punctuation(source: str, target: str) -> str:
                 lambda m: f'[{(m.group(1) or m.group(2) or m.group(3)).strip()}]',
                 s,
             )
+    if isinstance(source, str):
+        s = normalize_service_emdash(source, s)
     restored = unmask_protected(s, saved)
     if not restored:
         return target
-    result = f'{lead_ws}{restored}{trail_ws}'
+    result = restore_line_endings(source, f'{lead_ws}{restored}{trail_ws}') if isinstance(source, str) else f'{lead_ws}{restored}{trail_ws}'
     if isinstance(source, str) and source and not is_valid_translation(source, result):
         return target
     return result
@@ -518,7 +554,7 @@ _PAREN_GLOSS_RE = re.compile(r'[（(][^()（）]{1,64}[）)]|\[[^\[\]]{1,48}\]|�
 _DIACRITIC_WORD_RE = re.compile(
     r'[A-Za-z]*[ÁÉÍÓÚÝáéíóúýČčĎďĚěŇňŘřŠšŤťŮůŽžÄÖÜäöüß][A-Za-zÁÉÍÓÚÝáéíóúýČčĎďĚěŇňŘřŠšŤťŮůŽžÄÖÜäöüß]*'
 )
-_DIACRITIC_ALLOWLIST = {'ÖBB', 'NBÜ', 'Köf', 'Üg', 'ČD', 'ČKD', 'Škoda'}
+_DIACRITIC_ALLOWLIST = {'ÖBB', 'OÖVV', 'NBÜ', 'Köf', 'Üg', 'ČD', 'ČKD', 'Škoda'}
 _RAIL_DIACRITIC_IDENTIFIERS = {'MüNeX', 'ÚTD'}
 _BARE_FOREIGN_PLACE_RE = re.compile(
     r'\b(?:Stara\s+Paka|Kostalov|Liberec|Turnov|Semily|Lomnice|Jermanice|Vlecka|kolej)\b',
@@ -632,7 +668,7 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'\bunstick\b', re.I), re.compile(r'解锁|开锁|上锁'), 'unstick it 指排除卡滞/恢复活动，非“解锁”；按上下文译为“解除卡滞”'),
     (re.compile(r'\b(?:Isle\s+of\s+Grain|Grain\s+Oil|Grain\b[^\n]*\bTerminal)\b', re.I), re.compile(r'谷物'), 'Grain Oil Terminal 为格雷恩油库/格雷恩石油码头，Grain 是地名非“谷物”'),
     (re.compile(r'\bCarlisle\s+N\.Y\.', re.I), re.compile(r'纽约'), 'Carlisle N.Y. 为“卡莱尔新编组场（New Yard）”，非“纽约”'),
-    (re.compile(r'\bDrs\b', re.I), re.compile(r'司机室'), 'DRS 为 Direct Rail Services 货运公司缩写，非“司机室”'),
+    (re.compile(r'\bDrs\b', re.I), re.compile(r'司机室|驾驶室'), 'DRS 为 Direct Rail Services 货运公司缩写，非“驾驶室/司机室”'),
     (re.compile(r'\bF\.L\.T\.', re.I), re.compile(r'滚装码头'), 'F.L.T. 为 Freightliner Terminal（货运集装箱站），非“滚装码头”'),
     (re.compile(r'\b(?:Dungeness|Heysham\s+Harbour|Drax|Ratcliffe|Ferrybridge|Eggborough|Cottam|West\s+Burton|Didcot)\s+P\.S\.', re.I), re.compile(r'乘降所|存车线|专用线'), '核电站/电厂类 P.S. 为发电厂（Power Station），非“乘降所/存车线”'),
     (re.compile(r'(?:Preston\s+P\.?S\.?|Plasmor\s+P\.?\s*S\.?)', re.I), re.compile(r'发电厂|电站|乘降所'), 'Preston P.S. 为“包裹存车线（Parcel Sidings）”，Plasmor P S 为“混凝土厂专用线（Private Sidings）”，严禁译作发电厂'),
@@ -647,7 +683,7 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'\bleft\s+side\b', re.I), re.compile(r'^(?!.*左).*右'), '原文为左侧（left side），译文误作“右”'),
     (re.compile(r'\bright\s+side\b', re.I), re.compile(r'^(?!.*右).*左'), '原文为右侧（right side），译文误作“左”'),
     (re.compile(r'^Class\s+\d+', re.I), re.compile(r'^车型\s*\d+'), '英国铁路 Class XX 应译为“XX 型”，禁止译为“车型 XX”'),
-    (re.compile(r'\bCabin\s+Lights\s+(?:On|Off)\b', re.I), re.compile(r'车厢灯'), 'Cabin Lights 应译为“司机室照明”以保持与 Cabin Lights 一致'),
+    (re.compile(r'\bCabin\s+Lights\s+(?:On|Off)\b', re.I), re.compile(r'车厢灯'), 'Cabin Lights 应译为“驾驶室照明”以保持与官方一致'),
     (re.compile(r'\bCross[\s-]+City\b', re.I), re.compile(r'交叉城市'), 'Cross City 为“伯明翰跨城线/跨城线”，禁止直译为“交叉城市”'),
     (re.compile(r'\bWCML\b'), re.compile(r'\bWCML\b'), 'WCML 应译为“西海岸干线”，请勿在译文中保留英文缩写 WCML'),
     (re.compile(r'^Manchester\s+Airport\s+Commuter$', re.I), re.compile(r'通勤列车'), 'Manchester Airport Commuter 为线路名，应译为“曼彻斯特机场通勤线”，非“通勤列车”'),
@@ -681,6 +717,16 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'.+'), re.compile(r'站(?:编组站|港口|车辆段|机务段|存车线|货场)'), '地名已带“站”后缀时禁止直接拼接“编组站/港口/车辆段/机务段”等设施名（如“纽伦堡站编组站”应为“纽伦堡编组站”）'),
     (re.compile(r'\bLow\s+Cool\b', re.I), re.compile(r'冷却液'), '空调档位 Low Cool 应译作“制冷低档”，非“冷却液”'),
     (re.compile(r'\bBFK\b'), re.compile(r'牛肉'), 'Mk2D BFK 为英铁一等带守车室客车代码，请原样保留 BFK，勿译作“牛肉”'),
+    (re.compile(r'\bLight\s+Loco\b', re.I), re.compile(r'轻载'), 'Light Loco 应统一译作“单机”，勿译作“轻载机车”'),
+    (re.compile(r'\bEur(?:p|o)\s+Tml\b', re.I), re.compile(r'隧道'), 'Eurp/Euro Tml 为欧洲货运站（European Terminal），非“欧洲隧道”'),
+    (re.compile(r'\bintermodal\b', re.I), re.compile(r'空陆联运'), 'intermodal 为铁路“多式联运”，勿译作“空陆联运”'),
+    (re.compile(r'\bStatics?\b'), re.compile(r'统计'), '铁路编组中的 Statics 指“静态编组”，非“统计”'),
+    (re.compile(r'\bPower/Brake\b', re.I), re.compile(r'功率/制动'), 'Power/Brake 应译作“牵引/制动”，勿直译为“功率/制动”'),
+    (re.compile(r'\bPORTAL\b'), re.compile(r'传送门|门户'), '铁路地图中的 PORTAL 指区外“入口/地图边界”，勿译作“传送门/门户”'),
+    (re.compile(r'\bGBRf\b', re.I), re.compile(r'英铁'), 'GBRf 为英国私营货运公司简称，请原样保留 GBRf，勿译作“英铁”'),
+    (re.compile(r'\bbrakes?\b', re.I), re.compile(r'刹车'), '铁路制动统一译为“制动”，勿口语化译为“刹车”'),
+    (re.compile(r'\b(?:throttle|gas)\b', re.I), re.compile(r'油门'), '铁路牵引统一译为“牵引/节流阀”，勿译作“油门”'),
+    (re.compile(r'.+'), re.compile(r'制动[—\-/]?制动|站台站台'), '译文出现相邻重复词根（如“制动—制动”），请清理冗余词'),
 ]
 
 _REASON_HINTS = {
@@ -1418,7 +1464,11 @@ def find_glossary_violations(source: str, target: str, terms: dict[str, str] | N
     return violations
 
 
-_PROTECTED_TRAIN_CODES = ('IC', 'NJ', 'TEE', 'ECS', 'FKA', 'FCA', 'FNA', 'HOA', 'JNA', 'HKA')
+_PROTECTED_TRAIN_CODES = ('IC', 'NJ', 'TEE', 'ECS', 'FKA', 'FCA', 'FNA', 'HOA', 'JNA', 'HKA', 'GBRf')
+_PROTECTED_BRAND_NAMES = (
+    'Cityjet', 'CityShuttle', 'Evero', 'Voyager', 'Pendolino', 'Vectron',
+    'Taurus', 'Flirt', 'Desiro', 'Talent', 'Cargoline', 'Speedlink',
+)
 
 
 def review_regression_reasons(
@@ -1440,14 +1490,25 @@ def review_regression_reasons(
         new_viol = set(find_glossary_violations(source, new_zh, terms))
         if new_viol - old_viol:
             reasons.append('glossary_regressed')
-    if re.search(r'\brelease\b', source, re.I) and '缓解' in old_zh and '缓解' not in new_zh and re.search(r'松开|释放', new_zh):
+    if re.search(r'\brelease\b', source, re.I) and '缓解' in old_zh and '缓解' not in new_zh and re.search(r'松开|释放|解除', new_zh):
         reasons.append('release_regressed')
+    if re.search(r'\breverser\b', source, re.I) and '反向器' in old_zh and '换向器' in new_zh:
+        reasons.append('reverser_regressed')
+    if re.search(r'\bcab\b', source, re.I) and '驾驶室' in old_zh and '司机室' in new_zh:
+        reasons.append('cab_regressed')
     if re.search(r'\bcamera\b', source, re.I) and '视角' in old_zh and '摄像机' in new_zh:
         reasons.append('camera_regressed')
+    if re.search(r'制动[—\-/]?制动|站台站台', new_zh) and not re.search(r'制动[—\-/]?制动|站台站台', old_zh):
+        reasons.append('duplicate_token_regressed')
     for code in _PROTECTED_TRAIN_CODES:
         pat = re.compile(r'(?<![A-Za-z0-9])' + code + r'(?![A-Za-z0-9])')
         if pat.search(source) and pat.search(old_zh) and not pat.search(new_zh):
             reasons.append(f'code_dropped:{code}')
+            break
+    for brand in _PROTECTED_BRAND_NAMES:
+        pat = re.compile(r'(?<![A-Za-z0-9])' + re.escape(brand) + r'(?![A-Za-z0-9])', re.I)
+        if pat.search(source) and pat.search(old_zh) and not pat.search(new_zh):
+            reasons.append(f'brand_dropped:{brand}')
             break
     return reasons
 
@@ -1457,9 +1518,32 @@ _INTRA_ROUTE_TERM_FAMILIES: list[tuple[str, re.Pattern, tuple[str, ...]]] = [
     ('Siding', re.compile(r'\bsidings?\b', re.I), ('侧线', '存车线', '岔线', '调车线')),
     ('Depot', re.compile(r'\bdepot\b', re.I), ('机务段', '车辆段', '车库', '动车所', '车厂')),
     ('Release', re.compile(r'\brelease\b', re.I), ('缓解', '释放', '松开', '解除')),
-    ('Cab', re.compile(r'\bcab\b', re.I), ('司机室', '驾驶室')),
-    ('Portal', re.compile(r'\bportal\b', re.I), ('地图边界', '传送门', '传送点')),
+    ('Cab', re.compile(r'\bcab\b', re.I), ('驾驶室', '司机室')),
+    ('Portal', re.compile(r'\bportal\b', re.I), ('入口', '地图边界', '传送门', '传送点', '门户')),
 ]
+_DOOR_RELEASE_EXEMPT_RE = re.compile(r'\bdoors?\s+release\b|\brelease\b[^\n]{0,20}\bdoors?\b', re.I)
+
+
+def normalize_service_emdash(source: str, target: str) -> str:
+    """Tighten spaced em-dash ' — ' to compact '—' on short service/track labels."""
+    if not source or not target or ' — ' not in target:
+        return target
+    if len(source) <= 90 or decompose_service(source) is not None or decompose_location_track(source) is not None:
+        return target.replace(' — ', '—')
+    return target
+
+
+_OP_SUFFIX_RE = re.compile(r'^(?P<base>.+?)\s+(?P<op>GBRf|Gbrf|DRS|Drs|EWS|Ews)$')
+_OP_CANON = {'gbrf': 'GBRf', 'drs': 'DRS', 'ews': 'EWS'}
+
+
+def strip_operator_suffix(place: str) -> tuple[str, str]:
+    """Strip trailing UK freight operator tags (GBRf/DRS/EWS) so base place names stay consistent."""
+    s = (place or '').strip()
+    m = _OP_SUFFIX_RE.match(s)
+    if not m or len(m.group('base').strip()) < 3:
+        return s, ''
+    return m.group('base').strip(), _OP_CANON[m.group('op').lower()]
 
 
 def audit_intra_route_consistency(
@@ -1481,6 +1565,8 @@ def audit_intra_route_consistency(
             samples: dict[str, str] = {}
             for sid, src, zh in items:
                 if not pat.search(src):
+                    continue
+                if term_name == 'Release' and _DOOR_RELEASE_EXEMPT_RE.search(src):
                     continue
                 for v in variants:
                     if v in zh:

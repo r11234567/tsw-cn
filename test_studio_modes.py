@@ -157,7 +157,7 @@ class Modes(unittest.TestCase):
         self.assertEqual(ns['PARALLEL_SLOTS'],6)
         self.assertIn('qwen3-14b',rt['backend'])
         self.assertEqual(ns['MODEL'],'qwen3.8-27b')
-        self.assertEqual(ns['AI_REVIEW_REASONING_EFFORT'],'off')
+        self.assertEqual(ns['AI_REVIEW_REASONING_EFFORT'],'low')
         self.assertEqual(ns['RUN_TAG'],studio.arguments(['--mode','l4']).run_tag)
         fast = {}
         exec(rt['config'].replace("L4_PROFILE = 'quality'", "L4_PROFILE = 'balanced'"),fast)
@@ -208,7 +208,7 @@ class Modes(unittest.TestCase):
         self.assertEqual([(cmd[cmd.index('-np')+1],cmd[cmd.index('-c')+1]) for cmd in commands],
                          [('6','24576'), ('5','20480'), ('4','16384')])
         for cmd in commands:
-            self.assertEqual(cmd[cmd.index('--reasoning')+1],'off')
+            self.assertEqual(cmd[cmd.index('--reasoning')+1],'auto')
             self.assertEqual(cmd[cmd.index('-ngl')+1],'999')
             self.assertIn('--no-mmproj',cmd)
         commands.clear()
@@ -268,7 +268,7 @@ class Modes(unittest.TestCase):
         for src,body in list(cases.items())[:3]:
             self.assertEqual(p['resolved'][src],src[:7]+body)
             self.assertEqual(p['resolved'][src.upper()],p['resolved'][src])
-        self.assertEqual(p['resolved'][depot],'5G06 - 温布利城际车辆段 — 伦敦尤斯顿。')
+        self.assertEqual(p['resolved'][depot],'5G06 - 温布利城际车辆段—伦敦尤斯顿。')
         self.assertEqual(p['resolved']['Cargoline HOA'],'Cargoline HOA')
         self.assertNotIn('Cargoline',p['match_terms_for']('Cargoline HOA','uk','BRClass805'))
         self.assertIsNone(text_ops.decompose_service('5G06 - Move the train to London Euston.'))

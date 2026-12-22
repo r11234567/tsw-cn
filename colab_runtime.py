@@ -234,8 +234,8 @@ ROLE_SYSTEM_PROMPTS = {
     ),
     'objective': (
         _ROLE_PROMPT_CORE
-        + '\n【任务目标/教程指令】用干脆利落的中文祈使句，统一用“你”或省略主语，准确使用铁路操纵动词（连挂、解钩、换端、折返、回零、缓解、惩罚制动、换向手柄）。保留先后顺序与起讫点。'
-        + '\n范例：Insert the Master Key and turn it to On, then move the Reverser out of Off to activate this cab. -> 插入主控钥匙并转至开启位，再将换向手柄移出关闭位，激活本端司机室。'
+        + '\n【任务目标/教程指令】用干脆利落的中文祈使句，统一用“你”或省略主语，准确使用铁路操纵动词（连挂、解钩、换端、折返、回零、缓解、惩罚制动、反向器）。保留先后顺序与起讫点。'
+        + '\n范例：Insert the Master Key and turn it to On, then move the Reverser out of Off to activate this cab. -> 插入主控钥匙并转至开启位，再将反向器移出关闭位，激活本端驾驶室。'
     ),
     'dialogue': (
         _ROLE_PROMPT_CORE
@@ -1189,7 +1189,7 @@ _PAK_HINTS = {
     },
     'SantaFeOnCajonPass': {'Static Freight Cars': '静态货车', 'Yards/Sidings': '站场和侧线'},
     'FreightlinerBRClass70': {'Before we can move anywhere': '列车起步前',
-                             'the cab needs to be set up correctly': '请先正确设置司机室'},
+                             'the cab needs to be set up correctly': '请先正确设置驾驶室'},
 }
 _HEADCODE_TITLE = re.compile(r'^(\d[A-Z]\d{2})\s+[-–—]\s+(.+)')
 _SCENARIO_REF = re.compile(r'the (.+) scenario', re.I)
@@ -1256,7 +1256,7 @@ def general_row(plan, strings, wid, pos, *, review=False):
         if wid in plan.get('scene_notes', {}):
             ctx += ' | ' + plan['scene_notes'][wid]
     elif re.search(r'\bcab\b.*\bset up\b|\bset up\b.*\bcab\b', src, re.I):
-        ctx += ' | 驾驶教程，起步前设置司机室'
+        ctx += ' | 驾驶教程，起步前设置驾驶室'
     elif re.search(r'\bStatic\b', src) and re.search(r'\([A-Z0-9]+\)', src):
         ctx += ' | 静态编组，保留车型代码'
     row = {'id': pos, 'role': role, 'ctx': ctx, 'src': masked}
@@ -4137,6 +4137,11 @@ def pack_outputs(
             return official_mem[ep_sid]
         if use_glossary_exact and not forced and ep in glossary_exact_map and is_valid_translation(ep, glossary_exact_map[ep]):
             return glossary_exact_map[ep]
+        base_ep, op_tag = strip_operator_suffix(ep)
+        if op_tag and base_ep != ep:
+            base_zh = resolve_station_ep(base_ep, forced, pak)
+            if base_zh:
+                return f'{base_zh.strip()} {op_tag}'
         return None
 
     host_slot_ref = (mod_tables.get('host_dlc') or {}).get('slot', '')
