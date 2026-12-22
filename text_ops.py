@@ -1,6 +1,7 @@
 import hashlib
 import json
 import re
+import unicodedata
 
 HAN = re.compile(r'[\u3400-\u9fff]')
 
@@ -584,16 +585,39 @@ _VEH_CODE_AFTER_TYPE = {
     'TTA', 'TEA', 'FEA', 'FSA', 'VGA', 'PCA', 'JHA', 'IOA', 'MBA', 'MFA', 'PZB', 'LZB', 'ETCS',
 }
 _VEHICLE_STATUS_TAG_RE = re.compile(r'\[\s*(Empty|Loaded|Unloaded|AI|Light)\s*\]', re.I)
+_TUTORIAL_OR_SCENARIO_TITLE_RE = re.compile(
+    r'\b(?:introduction|walkaround|walk-around|training|tutorial|cold\s+start|scenario|module|overview)\b',
+    re.I,
+)
 _PASSENGER_UNIT_RE = re.compile(
     r'\b(?:4024|4124|5022|150|158|165|166|170|171|313|314|323|345|350|375|377|378|385|387|390|395|465|700|710|801|802|805|807|Coach(?:es)?|EMU|DMU|Cityjet|CityShuttle)\b',
     re.I,
 )
 
 
+def fold_diacritics(text: str) -> str:
+    """Strip Latin combining diacritical marks for accent-insensitive station matching."""
+    if not text:
+        return ''
+    return ''.join(ch for ch in unicodedata.normalize('NFD', text) if unicodedata.category(ch) != 'Mn')
+
+
+def is_tutorial_or_scenario_title(source: str) -> bool:
+    """Return True for short tutorial/training/walkaround titles that need gameplay context instead of timetable/card routing."""
+    s = (source or '').strip()
+    if not s or '\n' in s or '\r' in s or len(s) > 80 or s.endswith(('.', '!', '?')):
+        return False
+    if ' + ' in s or _VEHICLE_STATUS_TAG_RE.search(s):
+        return False
+    return bool(_TUTORIAL_OR_SCENARIO_TITLE_RE.search(s))
+
+
 def is_vehicle_card(source: str) -> bool:
     """Return True for consist/vehicle livery card strings prone to batch row-shift."""
     s = (source or '').strip()
     if not s or '\n' in s or '\r' in s or len(s) > 140:
+        return False
+    if is_tutorial_or_scenario_title(s):
         return False
     return bool(_VEH_OR_FORM_RE.search(s) or _VEHICLE_STATUS_TAG_RE.search(s))
 
@@ -735,7 +759,11 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'\bGBRf\b', re.I), re.compile(r'英铁'), 'GBRf 为英国私营货运公司简称，请原样保留 GBRf，勿译作“英铁”'),
     (re.compile(r'\bbrakes?\b', re.I), re.compile(r'刹车'), '铁路制动统一译为“制动”，勿口语化译为“刹车”'),
     (re.compile(r'\b(?:throttle|gas)\b', re.I), re.compile(r'油门'), '铁路牵引统一译为“牵引/节流阀”，勿译作“油门”'),
-    (re.compile(r'.+'), re.compile(r'制动[—\-/]?制动|站台站台'), '译文出现相邻重复词根（如“制动—制动”），请清理冗余词'),
+    (re.compile(r'\bTraining\s+Center\b', re.I), re.compile(r'培训中心'), 'Training Center 请与游戏官方简中统一译作“训练中心”，勿译作“培训中心”'),
+    (re.compile(r'\bPower\s+Handle\b', re.I), re.compile(r'功率手柄'), 'Power Handle 应译作“牵引手柄”或“主控手柄”，勿直译为“功率手柄”'),
+    (re.compile(r'\bDeadman\x27?s\s+Pedal\b', re.I), re.compile(r'死人踏板'), 'Deadman\x27s Pedal 应译作“无人警惕踏板/警惕踏板”，严禁直译为“死人踏板”'),
+    (re.compile(r'^\s*Morning\s*,?\s*driver\b', re.I), re.compile(r'早班司机'), 'Morning driver 是问候语“早上好，司机！”，非“早班司机”'),
+    (re.compile(r'.+'), re.compile(r'制动[—\-/]?制动|站台站台|站车站|执行操纵操作|进行操纵操作|发现[^，。；！？\n]{0,12}知识'), '译文出现重复词根或明显中文病句（如“站车站/执行操纵操作/发现……知识”），请改写为自然通顺的简体中文'),
 ]
 
 _REASON_HINTS = {
@@ -794,16 +822,18 @@ def find_station_consistency_issues(
     canonical_stations: dict[str, str],
 ) -> dict[str, list[str]]:
     """Find prose translations that mention a canonical English station/place without using its standard Chinese name."""
-    compiled: list[tuple[re.Pattern, str, str, str]] = []
+    compiled: list[tuple[re.Pattern, re.Pattern | None, str, str, str]] = []
     for en, zh in canonical_stations.items():
         en_s = en.strip()
         zh_s = zh.strip()
-        if len(en_s) < 5 or len(zh_s) < 2 or not _CANON_STATION_NAME_RE.fullmatch(en_s):
+        en_fold = fold_diacritics(en_s)
+        if len(en_s) < 5 or len(zh_s) < 2 or not _CANON_STATION_NAME_RE.fullmatch(en_fold):
             continue
         if not HAN.search(zh_s):
             continue
         zh_core = zh_s[:-1] if zh_s.endswith('站') and len(zh_s) >= 3 else zh_s
-        compiled.append((re.compile(r'(?<!\w)' + re.escape(en_s) + r'(?!\w)'), en_s, zh_s, zh_core))
+        fold_pat = re.compile(r'(?<!\w)' + re.escape(en_fold) + r'(?!\w)') if en_fold != en_s else None
+        compiled.append((re.compile(r'(?<!\w)' + re.escape(en_s) + r'(?!\w)'), fold_pat, en_s, zh_s, zh_core))
 
     if not compiled:
         return {}
@@ -816,9 +846,11 @@ def find_station_consistency_issues(
         src = rec['s']
         if len(src) < 35 or decompose_service(src) is not None:
             continue
+        src_fold = fold_diacritics(src)
         hints: list[str] = []
-        for pat, en_s, zh_s, zh_core in compiled:
-            if pat.search(src) and zh_core not in zh and en_s not in zh:
+        for pat, fold_pat, en_s, zh_s, zh_core in compiled:
+            matched = bool(pat.search(src) or (fold_pat is not None and fold_pat.search(src_fold)))
+            if matched and zh_core not in zh and en_s not in zh:
                 hints.append(f'{en_s} 建议统一为“{zh_s}”')
         if hints:
             issues[sid] = hints[:5]
@@ -1351,7 +1383,7 @@ _KNOWN_SAFE_ACRONYMS = {
 
 
 def is_high_risk_review_item(source: str) -> bool:
-    """Identify short trap instructions, unknown acronym/code-bearing strings, and creative non-route titles for Pass-2 Critic."""
+    """Identify short trap instructions, unknown acronym/code-bearing strings, and creative/tutorial titles for Pass-2 Critic."""
     s = (source or '').strip()
     if (
         not s
@@ -1361,7 +1393,7 @@ def is_high_risk_review_item(source: str) -> bool:
         or is_vehicle_card(s)
     ):
         return False
-    if is_prefixed_non_service_title(s):
+    if is_prefixed_non_service_title(s) or is_tutorial_or_scenario_title(s):
         return True
     # These operational phrases are easy to render fluently while reversing or
     # weakening the instruction. Include them even in longer tutorial prose.

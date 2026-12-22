@@ -86,6 +86,8 @@ def load_colab_engine(work_root: Path):
         'is_polysemous_ctx_term': text_ops.is_polysemous_ctx_term,
         'clustering_stem_key': text_ops.clustering_stem_key,
         'is_high_risk_review_item': text_ops.is_high_risk_review_item,
+        'is_tutorial_or_scenario_title': text_ops.is_tutorial_or_scenario_title,
+        'fold_diacritics': text_ops.fold_diacritics,
         'is_vehicle_card': text_ops.is_vehicle_card,
         'is_passenger_vehicle_card': text_ops.is_passenger_vehicle_card,
         'TEXT_ROLE_LABELS': text_ops.TEXT_ROLE_LABELS,
@@ -3405,3 +3407,81 @@ class StudioTests(unittest.TestCase):
             ),
             '沿利贝雷茨—斯塔拉帕卡线路短途行驶，探索可发现的内容',
         )
+
+    def test_v12_editorial_context_diacritic_and_review_upgrades(self):
+        # 1) Tutorial/scenario titles are NOT misclassified as vehicle cards or timetable
+        for title in ('Class 750 Walkaround', 'CLASS 350/4 INTRODUCTION', 'Class 70 - Cold Start'):
+            self.assertFalse(text_ops.is_vehicle_card(title), title)
+            self.assertTrue(text_ops.is_tutorial_or_scenario_title(title), title)
+            self.assertTrue(text_ops.is_high_risk_review_item(title), title)
+            self.assertNotEqual(text_ops.infer_text_role(title, 'Route_Gameplay'), 'timetable', title)
+        # Real vehicle cards stay vehicle cards
+        self.assertTrue(text_ops.is_vehicle_card('Class 750 Najbrt'))
+        self.assertTrue(text_ops.is_vehicle_card('Class 350/4 TPE 4 Car [Loaded]'))
+
+        # 2) Diacritic-folded station consistency detection
+        self.assertEqual(text_ops.fold_diacritics('Železný Brod'), 'Zelezny Brod')
+        drift = text_ops.find_station_consistency_issues(
+            {'s1': '从利贝雷茨开往铁布罗德的客运列车。'},
+            {'s1': {'s': 'Drive this passenger service from Liberec to Zelezny Brod today.'}},
+            {'Železný Brod': '热莱兹尼布罗德站'},
+        )
+        self.assertIn('s1', drift)
+        self.assertIn('热莱兹尼布罗德站', drift['s1'][0])
+
+        # 3) High-confidence domain & calque rejection rules
+        for src, bad_zh in [
+            ('Welcome to the Training Center.', '欢迎来到培训中心。'),
+            ('Set the power handle to MAX BRAKE.', '将功率手柄置于最大制动位。'),
+            ("Press the Deadman's Pedal.", '踩下死人踏板。'),
+            ('Morning driver.', '早班司机。'),
+            ('From dolní nádraží depart toward Liberec.', '从下站车站出发开往利贝雷茨。'),
+            ('You will perform manipulations at the yard.', '你将在站场执行操纵操作。'),
+            ('You will get to know some new and interesting things.', '您会发现一些新颖且有趣的知识。'),
+        ]:
+            self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons(src, bad_zh), f'missed: {src}')
+
+        # 4) slot_notes context injection + risky scope covering lore/dialogue/tutorial titles/您
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            ns = load_colab_engine(work)
+            s_title = 'Class 750 Walkaround'
+            s_lore = 'Today we will inspect the exterior of the Class 750 locomotive before entering the cab.'
+            s_dlg = 'Driver: Copy that, proceeding to the slow line now.'
+            s_obj_nin = 'Press the AWS button to acknowledge.'
+            sid_t, sid_l, sid_d, sid_o = [text_ops.text_sha16(x) for x in (s_title, s_lore, s_dlg, s_obj_nin)]
+            strings = {
+                sid_t: {'s': s_title, 'scopes': ['dlc'], 'paks': ['LiberecStaraPaka'], 'role': 'general', 'slot': 'Tut750', 'seq': 1},
+                sid_l: {'s': s_lore, 'scopes': ['dlc'], 'paks': ['LiberecStaraPaka'], 'role': 'lore', 'slot': 'Tut750', 'seq': 2},
+                sid_d: {'s': s_dlg, 'scopes': ['dlc'], 'paks': ['PrestonCrewe'], 'role': 'dialogue', 'slot': 'Scen1', 'seq': 1},
+                sid_o: {'s': s_obj_nin, 'scopes': ['dlc'], 'paks': ['PrestonCrewe'], 'role': 'objective', 'slot': 'Scen1', 'seq': 2},
+            }
+            dlc_tables = {
+                'Tut750': {'pak': 'LiberecStaraPaka', 'entries': [('k1', 1, 's', sid_t), ('k2', 2, 's', sid_l)]},
+                'Scen1': {'pak': 'PrestonCrewe', 'entries': [('k3', 3, 's', sid_d), ('k4', 4, 's', sid_o)]},
+            }
+            ns['append_jsonl_tm'](ns['AI_TM_PATH'], [
+                {'k': sid_t, 's': s_title, 'zh': '750型机车巡检', 'run': 'run-1'},
+                {'k': sid_l, 's': s_lore, 'zh': '今天我们将检查750型机车外部。', 'run': 'run-1'},
+                {'k': sid_d, 's': s_dlg, 'zh': '司机：收到，正在切入慢线。', 'run': 'run-1'},
+                {'k': sid_o, 's': s_obj_nin, 'zh': '请您按下AWS按钮确认。', 'run': 'run-1'},
+            ], force_sync=True)
+            plan = ns['compute_work_plan'](strings, dlc_tables, {'mods': {}}, {}, {}, scope='dlc', reuse_drive_tm=True)
+            self.assertIn(('LiberecStaraPaka', 'Tut750'), plan['slot_notes'])
+            row_t, _ = ns['general_row'](plan, strings, sid_t, 0)
+            self.assertIn('教学/场景标题', row_t['ctx'])
+            self.assertIn('同模块语境:', row_t['ctx'])
+            cands, _, _ = ns['select_ai_review_candidates'](plan, strings, scope='risky', skip_done=False)
+            for expected_sid in (sid_t, sid_l, sid_d, sid_o):
+                self.assertIn(expected_sid, cands)
+
+            # 5) USE_GERMAN_REF='auto' passes DE ref for tutorial titles, editorial prose, and CZ/DE-AT non-timetable
+            ns['USE_GERMAN_REF'] = 'auto'
+            self.assertEqual(
+                ns['_reference']({'s': 'Class 750 Walkaround', 'de': 'Class-750-Rundgang', 'paks': ['LiberecStaraPaka'], 'role': 'timetable'}),
+                'Class-750-Rundgang',
+            )
+            self.assertEqual(
+                ns['_reference']({'s': 'Drive this freight service and perform manipulations all the way to Liberec.', 'de': 'Fahren Sie diesen Güterzug und führen Sie unterwegs Rangierarbeiten bis nach Liberec durch.', 'paks': ['LiberecStaraPaka'], 'role': 'objective'}),
+                'Fahren Sie diesen Güterzug und führen Sie unterwegs Rangierarbeiten bis nach Liberec durch.',
+            )

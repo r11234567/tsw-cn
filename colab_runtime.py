@@ -239,12 +239,12 @@ ROLE_SYSTEM_PROMPTS = {
     ),
     'dialogue': (
         _ROLE_PROMPT_CORE
-        + '\n【无线电/角色对话】译为自然流畅的中文口语或专业行车调度口吻，保留说话人前缀，杜绝生硬翻译腔。'
+        + '\n【无线电/角色对话】译为自然流畅的中文口语或专业行车调度口吻，保留说话人前缀，第二人称统一用“你”（勿用“您”），杜绝生硬翻译腔。'
         + '\n范例：Driver: Copy that, I will contact the signaller to arrange police at Wolverhampton. -> 司机：好的，我会联系信号员，安排警方在伍尔弗汉普顿到场。'
     ),
     'lore': (
         _ROLE_PROMPT_CORE
-        + '\n【线路/车型简介】译为通顺自然的中文书面语，专名直接汉化不附英文括号，避免欧化长定语。'
+        + '\n【线路/车型简介】译为通顺自然的中文书面语，专名直接汉化不附英文括号，第二人称统一用“你”（勿用“您”），避免欧化长定语与病句。'
         + '\n范例：Connecting Birmingham New Street and Shrewsbury, this route showcases the varied landscapes of the Midlands. -> 这条线路连接伯明翰新街与什鲁斯伯里，沿途可见英格兰中部多变的风貌。'
     ),
     'general': SYSTEM_GENERAL,
@@ -1213,7 +1213,18 @@ def _reference(rec):
     if not mode or not de or de.casefold() == src.strip().casefold():
         return ''
     if mode == 'auto':
-        if len(src)>120 or len(de)>180 or not (is_prefixed_non_service_title(src) or _RAIL_AMBIGUOUS.search(src)):
+        role = rec.get('role') or infer_text_role(src, rec.get('slot', ''), rec.get('ns', ''))
+        paks = rec.get('paks') or ()
+        region = infer_pak_region_context(list(paks), rec.get('ns', ''))[0] if paks else 'global'
+        is_editorial = role in ('lore', 'dialogue') or is_tutorial_or_scenario_title(src)
+        is_eu_nontt = region in ('cz', 'de_at') and role != 'timetable' and not is_boilerplate_drive_service_desc(src)
+        if is_editorial:
+            if len(src) > 650 or len(de) > 900:
+                return ''
+        elif is_eu_nontt:
+            if len(src) > 320 or len(de) > 480:
+                return ''
+        elif len(src) > 120 or len(de) > 180 or not (is_prefixed_non_service_title(src) or _RAIL_AMBIGUOUS.search(src)):
             return ''
         if re.findall(r'\d[A-Z]\d{2}|\d+', src) != re.findall(r'\d[A-Z]\d{2}|\d+', de):
             return ''
@@ -1244,6 +1255,8 @@ def general_row(plan, strings, wid, pos, *, review=False):
     rec = strings[sid]
     src = rec['s']
     role = rec.get('role') or infer_text_role(src, rec.get('slot', ''), rec.get('ns', ''))
+    if role == 'timetable' and is_tutorial_or_scenario_title(src):
+        role = 'general'
     role_lbl = TEXT_ROLE_LABELS.get(role, '')
     if role_lbl and role_lbl not in ctx:
         ctx += ' | ' + role_lbl
@@ -1255,6 +1268,11 @@ def general_row(plan, strings, wid, pos, *, review=False):
         ctx += ' | 情景标题'
         if wid in plan.get('scene_notes', {}):
             ctx += ' | ' + plan['scene_notes'][wid]
+    elif is_tutorial_or_scenario_title(src):
+        ctx += ' | 教学/场景标题'
+        slot_note = plan.get('slot_notes', {}).get((pak, rec.get('slot', '')))
+        if slot_note:
+            ctx += ' | 同模块语境: ' + slot_note
     elif re.search(r'\bcab\b.*\bset up\b|\bset up\b.*\bcab\b', src, re.I):
         ctx += ' | 驾驶教程，起步前设置驾驶室'
     elif re.search(r'\bStatic\b', src) and re.search(r'\([A-Z0-9]+\)', src):
@@ -1644,6 +1662,28 @@ def compute_work_plan(
             if len(codes.get((pak, code), ())) == 1:
                 notes[pak, code].add(' '.join(src.split())[:180])
 
+    slot_note_best: dict[tuple[str, str], tuple[int, int, str]] = {}
+    for sid in selected_sids:
+        rec = strings[sid]
+        slot = (rec.get('slot') or '').strip()
+        if not slot:
+            continue
+        src = rec['s']
+        if not (45 <= len(src) <= 280 and ' ' in src and re.search(r'[.!?]', src)):
+            continue
+        if is_boilerplate_drive_service_desc(src):
+            continue
+        r_kind = rec.get('role') or infer_text_role(src, slot, rec.get('ns', ''))
+        if r_kind not in ('lore', 'objective', 'dialogue'):
+            continue
+        rank = (0 if r_kind == 'lore' else (1 if r_kind == 'dialogue' else 2), int(rec.get('seq', 10**9)))
+        snippet = ' '.join(src.split())[:140]
+        for pak in rec['paks']:
+            prev = slot_note_best.get((pak, slot))
+            if prev is None or rank < (prev[0], prev[1]):
+                slot_note_best[(pak, slot)] = (rank[0], rank[1], snippet)
+    slot_notes = {k: v[2] for k, v in slot_note_best.items()}
+
     aliases, scene_notes = {}, {}
     for (pak, title), members in groups.items():
         code = titles[item_meta[members[0]][0]][0]
@@ -1754,6 +1794,30 @@ def compute_work_plan(
         else:
             station_queue.append(ep_id)
 
+    # Accent-folded station unification: reuse diacritic-bearing canonical names within the same pak
+    if station_queue:
+        folded_known: dict[tuple[str, str], str] = {}
+        for ep_id, zh_val in station_resolved.items():
+            _, st_pak, _ = station_scopes[ep_id]
+            ep_raw = station_texts[ep_id]
+            fk = (st_pak, fold_diacritics(ep_raw).casefold())
+            if fk not in folded_known or fold_diacritics(ep_raw) != ep_raw:
+                folded_known[fk] = zh_val
+        for st_pak in {station_scopes[eid][1] for eid in station_queue}:
+            for k_en, v_zh in trusted_stations(st_pak).items():
+                if is_valid_translation(k_en, v_zh) and not _blocked_pair(k_en, v_zh):
+                    folded_known.setdefault((st_pak, fold_diacritics(k_en).casefold()), v_zh)
+        rem_station_queue: list[str] = []
+        for ep_id in station_queue:
+            ep = station_texts[ep_id]
+            _, st_pak, _ = station_scopes[ep_id]
+            cand_zh = folded_known.get((st_pak, fold_diacritics(ep).casefold()))
+            if cand_zh and _tm_accepts(ep, cand_zh, 'station'):
+                station_resolved[ep_id] = cand_zh
+            else:
+                rem_station_queue.append(ep_id)
+        station_queue = rem_station_queue
+
     assembled_count = 0
     for sid, parts in list(decomposed.items()):
         o_zh = station_resolved.get(endpoint_key(item_meta[sid][1], parts['origin']))
@@ -1800,9 +1864,14 @@ def compute_work_plan(
                 continue
             if ep in trusted_stations(pak) or ep.casefold() in ('reading','hull','deal','bath','march','progress','siding'):
                 continue
-            if len(ep) >= 4 and ep.lower() not in _PROMPT_TERM_STOPWORDS and HAN.search(zh_s) and _stage1_station_terms[pak].get(ep) != zh_s:
-                _stage1_station_terms[pak][ep] = zh_s
-                added = True
+            if len(ep) >= 4 and ep.lower() not in _PROMPT_TERM_STOPWORDS and HAN.search(zh_s):
+                if _stage1_station_terms[pak].get(ep) != zh_s:
+                    _stage1_station_terms[pak][ep] = zh_s
+                    added = True
+                ep_fold = fold_diacritics(ep)
+                if ep_fold != ep and ep_fold.lower() not in _PROMPT_TERM_STOPWORDS and ep_fold not in _stage1_station_terms[pak]:
+                    _stage1_station_terms[pak][ep_fold] = zh_s
+                    added = True
         if added:
             _scoped_cache.clear()
 
@@ -1885,6 +1954,7 @@ def compute_work_plan(
         'locked': locked,
         'title_aliases': aliases,
         'scene_notes': scene_notes,
+        'slot_notes': slot_notes,
         'glossary_exact_map': glossary_exact_map,
         'tiered_dicts': tiered_dicts,
         'scope_bundle_for': scope_bundle_for,
@@ -2773,7 +2843,8 @@ def execute_translation_plan(
 
         def _role_of(wid: str) -> str:
             rec = strings[item_meta[wid][0]]
-            return rec.get('role') or infer_text_role(rec['s'], rec.get('slot', ''), rec.get('ns', ''))
+            r = rec.get('role') or infer_text_role(rec['s'], rec.get('slot', ''), rec.get('ns', ''))
+            return 'general' if (r == 'timetable' and is_tutorial_or_scenario_title(rec['s'])) else r
 
         def _stem_sort_key(wid: str):
             sid, pak_name, region, _lbl, _tm_k = item_meta[wid]
@@ -2912,15 +2983,17 @@ _CRITIC_CHECKS = (
     'style 仅是其他官中句式示例，rail_ref 为词义提示。均不得引入原文没有的信息或编造未提供的术语。核对接手地点、方向和操作先后。'
     '你是《模拟火车世界》系列铁路本地化审校员。对照语境 ctx、术语 terms、原文 src（可选 ref 冲突时以 src 为准）与当前译文 cur：\n'
     '重点核查：1) 漏译整句/定语/数字；2) 控制与反义陷阱（Unisolate=解除隔离、Deactivate=关闭停用、Up/Down、Left/Right、Left Bumper=左肩键、Low Cool=制冷低档、AC=交流电/空调按 ctx 区分；Shoes 仅英国第三轨线指受电靴，非电气化/欧陆线路的 Rail Shoe 指铁鞋/止轮器，严禁跨区强改；Headout=探出车窗视角而非出线；Feather=羽状进路表示器而非道岔；Right Away=准许发车）；'
-    '3) 软告警提示 hint（如裸留外文词、冗余英文括号或“站编组站/站港口”重复拼接）；4) 保留既有“—”连接符与 IC/NJ/TEE 等型号代码，不得无故改写。\n'
+    '3) 软告警提示 hint（如裸留外文词、冗余英文括号或“站编组站/站港口”重复拼接）；4) 保留既有“—”连接符与 IC/NJ/TEE 等型号代码，不得无故改写；'
+    '5) 各国铁路行话与口语（英国 go on the slows=改走慢线而非限速、Morning driver=早上好司机而非早班司机；美铁 Wye=三角线、yard the train=带机车入场停放而非编组；德铁 form 1 of 2=命令表第1份；捷克 vlečka=专用线、manipulace=调车作业；Walkaround=绕车巡检、Introduction=介绍而非投入运营、Power Handle=牵引/主控手柄）；'
+    '6) 中文语病、叠词与称谓统一（修正“发现……知识”“执行操纵操作”“站车站”等明显病句和生硬翻译腔；教学、目标与对话中的第二人称统一用“你”，不要混用“您”）。\n'
 )
 SYSTEM_CRITIC = _CRITIC_CHECKS + (
-    '若 cur 已基本准确：ok=true，zh 原样返回 cur，note 留空。仅当确有错译、漏译或明显违背术语/语境时设 ok=false，zh 输出修正后简体中文（禁半角 "，原样保留 ⟦T数字⟧），note 简述原因。'
+    '若 cur 准确且通顺自然：ok=true，zh 原样返回 cur，note 留空。当存在错译、漏译、行话/口语直译、明显中文病句/叠词、人称“您”混用或违背术语/语境时设 ok=false，zh 输出修正后简体中文（禁半角 "，原样保留 ⟦T数字⟧），note 简述原因。'
 )
 
 _FAST_CRITIC = _CRITIC_CHECKS + (
     '逐条独立核对每个 id。输出 JSON 对象，键为 id 字符串，不得漏项、合并或调换。'
-    '当前译文无实质错误即返回 ["OK"]。仅当确有错译、漏译或明显违背术语/语境时返回 ["完整修正译文","简短原因"]，'
+    '当前译文准确通顺即返回 ["OK"]。当存在错译、漏译、行话/口语直译、明显病句/叠词、人称“您”混用或违背术语/语境时返回 ["完整修正译文","简短原因"]，'
     '禁用半角双引号，原样保留 ⟦T数字⟧。不要重复输出已通过的译文。'
 )
 
@@ -3167,11 +3240,17 @@ def select_ai_review_candidates(
         drifts = drift_map.get(wid, [])
         is_flagged = bool(soft or drifts)
         is_service = decompose_service(src) is not None
+        rec_role = strings[sid].get('role') or infer_text_role(src, strings[sid].get('slot', ''), strings[sid].get('ns', ''))
 
         if scope == 'flagged':
             include = is_flagged
         elif scope == 'risky':
-            include = is_flagged or is_high_risk_review_item(src) or (
+            is_editorial = (
+                (rec_role in ('lore', 'dialogue') and not is_boilerplate_drive_service_desc(src))
+                or is_tutorial_or_scenario_title(src)
+                or ('您' in cur and rec_role in ('lore', 'dialogue', 'objective'))
+            )
+            include = is_flagged or is_editorial or is_high_risk_review_item(src) or (
                 len(src)>65 and bool(re.search(r'\b(?:from|before|after|until)\b.*\b(?:before|after|until|stabling|then)\b',src,re.I)))
         elif scope == 'prose':
             is_prefixed_title = is_prefixed_non_service_title(src)
