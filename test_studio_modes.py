@@ -249,7 +249,7 @@ class Modes(unittest.TestCase):
         ns['append_jsonl_tm'](ns['AI_TM_PATH'],[dict(k=key,sid=title,s=title,zh=zh,run='v5')])
         p = plan()
         self.assertEqual(p['resolved'][title.upper()],zh)
-        self.assertEqual(p['resolved'][ref],f'“{zh}”情景')
+        self.assertEqual(p['resolved'][ref],f'“{zh}”场景')
         self.assertNotIn(('B',title),p['resolved_scoped'])
         manual = '2Z36 - 午夜缓行'
         self.assertEqual(plan(term_overrides={title.upper():manual})['resolved'][title],manual)

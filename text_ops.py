@@ -763,7 +763,12 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'\bPower\s+Handle\b', re.I), re.compile(r'功率手柄'), 'Power Handle 应译作“牵引手柄”或“主控手柄”，勿直译为“功率手柄”'),
     (re.compile(r'\bDeadman\x27?s\s+Pedal\b', re.I), re.compile(r'死人踏板'), 'Deadman\x27s Pedal 应译作“无人警惕踏板/警惕踏板”，严禁直译为“死人踏板”'),
     (re.compile(r'^\s*Morning\s*,?\s*driver\b', re.I), re.compile(r'早班司机'), 'Morning driver 是问候语“早上好，司机！”，非“早班司机”'),
-    (re.compile(r'.+'), re.compile(r'制动[—\-/]?制动|站台站台|站车站|执行操纵操作|进行操纵操作|发现[^，。；！？\n]{0,12}知识'), '译文出现重复词根或明显中文病句（如“站车站/执行操纵操作/发现……知识”），请改写为自然通顺的简体中文'),
+    (re.compile(r'Zelezny\s+Brod', re.I), re.compile(r'铁布罗德'), 'Zelezny Brod 应与 Železný Brod 统一音译为“热莱兹尼布罗德”，严禁意译为“铁布罗德”'),
+    (re.compile(r'Vlecka\s+c\s*:', re.I), re.compile(r'次列车'), '捷克语 Vlecka c:（vlečka）指专用线/厂矿支线，非“次列车”'),
+    (re.compile(r'\bscenarios?\b', re.I), re.compile(r'情景'), 'Scenario 请与游戏官方简中统一译作“场景”，勿译作“情景”'),
+    (re.compile(r'\bgo\s+on\s+the\s+slows\b', re.I), re.compile(r'限速'), '英国铁路行话 go on the slows 指“改走慢线”，非“限速运行”'),
+    (re.compile(r'\bform\s+\d+\s+of\s+\d+\b', re.I), re.compile(r'第[一二三\d]+组'), '德铁行车命令中的 form X of Y 指“命令表第X份（共Y份）”，非“第X组”'),
+    (re.compile(r'.+'), re.compile(r'制动[—\-/]?制动|站台站台|站车站|执行操纵操作|进行操纵操作|尽量尽可能|发现[^，。；！？\n]{0,12}知识'), '译文出现重复词根或明显中文病句（如“站车站/执行操纵操作/尽量尽可能/发现……知识”），请改写为自然通顺的简体中文'),
 ]
 
 _REASON_HINTS = {

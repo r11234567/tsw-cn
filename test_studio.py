@@ -3438,6 +3438,12 @@ class StudioTests(unittest.TestCase):
             ('From dolní nádraží depart toward Liberec.', '从下站车站出发开往利贝雷茨。'),
             ('You will perform manipulations at the yard.', '你将在站场执行操纵操作。'),
             ('You will get to know some new and interesting things.', '您会发现一些新颖且有趣的知识。'),
+            ('Zelezny Brod', '铁布罗德'),
+            ('Vlecka c: V4324 kolej 3', 'V4324次列车 3 道'),
+            ('Drive the included scenarios on this route.', '在该线路包含的情景中驾驶。'),
+            ("You'll likely go on the slows to avoid delays.", '你可能需要限速运行以避免延误。'),
+            ('Then... form 1 of 2, Sperrfahrt 99983.', '然后……第一组，共两组，封锁列车99983。'),
+            ('Move as close as possible to the other ICE.', '尽量尽可能靠近另一列ICE。'),
         ]:
             self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons(src, bad_zh), f'missed: {src}')
 
