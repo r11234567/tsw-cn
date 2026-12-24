@@ -3597,3 +3597,51 @@ class StudioTests(unittest.TestCase):
                 ns['_reference']({'s': 'Drive this freight service and perform manipulations all the way to Liberec.', 'de': 'Fahren Sie diesen Güterzug und führen Sie unterwegs Rangierarbeiten bis nach Liberec durch.', 'paks': ['LiberecStaraPaka'], 'role': 'objective'}),
                 'Fahren Sie diesen Güterzug und führen Sie unterwegs Rangierarbeiten bis nach Liberec durch.',
             )
+
+    def test_v16_stutter_fix_p0_p1_and_timetable_connectors(self):
+        # 1) v15 regression fix: no 牵引手柄手柄 stutter
+        self.assertEqual(text_ops.sanitize_legacy_zh('将节流阀手柄推至档位 1', 'TSW2PaddingtonReading'), '将牵引手柄推至档位 1')
+        self.assertEqual(text_ops.sanitize_legacy_zh('牵引手柄手柄', 'TSW2PaddingtonReading'), '牵引手柄')
+        self.assertEqual(text_ops.sanitize_legacy_zh('节流阀', 'TSW2PaddingtonReading'), '牵引手柄')
+
+        # 2) Confirmed P0/P1 deterministic fixes + safe boundary preservation
+        self.assertEqual(text_ops.sanitize_legacy_zh('接线盒', 'Liberec_StaraPaka'), '道岔')
+        self.assertEqual(text_ops.sanitize_legacy_zh('服务 {%}', 'AABS_Class70'), '常用制动 {%}')
+        self.assertEqual(text_ops.sanitize_legacy_zh('服务 {Service}', 'JT_BR_Class47'), '常用制动 {Service}')
+        self.assertEqual(text_ops.sanitize_legacy_zh('威尔士登机车维修车库', 'TSW2PaddingtonReading'), '威尔斯登机务检修段')
+        self.assertEqual(text_ops.sanitize_legacy_zh('10.节点 2', 'GWRHST'), '10.档位 2')
+        self.assertEqual(text_ops.sanitize_legacy_zh('23.节点 5', 'GWRHST'), '23.档位 5')
+        self.assertEqual(text_ops.sanitize_legacy_zh('动力阀', 'TSW2PaddingtonReading'), '牵引手柄')
+        self.assertEqual(text_ops.sanitize_legacy_zh('已使用动力阀', 'TSW2PaddingtonReading'), '已施加牵引')
+        self.assertEqual(text_ops.sanitize_legacy_zh('将动力阀调至 3 档。', 'TSW2PaddingtonReading'), '将牵引手柄调至 3 档。')
+        self.assertEqual(text_ops.sanitize_legacy_zh('DB BR 204 工程师', 'MSBBR204'), 'DB BR 204 司机')
+        self.assertEqual(text_ops.sanitize_legacy_zh('坐在后方车厢的工程师座位上', 'TSW2PaddingtonReading'), '坐在后方车厢的司机座椅上')
+        self.assertEqual(text_ops.sanitize_legacy_zh('纽纳顿土木工程师', 'CreweManchester'), '纽纳顿土木工程师')
+        self.assertEqual(text_ops.sanitize_legacy_zh('TPWS 断流', 'GWRHST'), 'TPWS 隔离')
+        self.assertEqual(text_ops.sanitize_legacy_zh('接地继电器断流开关', 'GWRHST'), '接地继电器切除开关')
+        self.assertEqual(text_ops.sanitize_legacy_zh('ATP 转轨', 'GWRHST'), 'ATP 调车')
+        self.assertEqual(text_ops.sanitize_legacy_zh('转轨', 'GWRHST'), '调车')
+        self.assertEqual(text_ops.sanitize_legacy_zh('UIC 耦合器配置变更', 'GWRHST'), 'UIC 车钩配置变更')
+        self.assertEqual(text_ops.sanitize_legacy_zh('切杆', 'CJP_BNSF_Autorack'), '提钩杆')
+        self.assertEqual(text_ops.sanitize_legacy_zh('威利顿机车站迂回', 'TSW2WestSomersetRailway'), '威利顿机车换挂')
+        self.assertEqual(text_ops.sanitize_legacy_zh('设定为“运输服务 30%”', 'TSW2WestSomersetRailway'), '设定为“常用制动 30%”')
+        self.assertEqual(text_ops.sanitize_legacy_zh('设定为”运输服务 30%"', 'TSW2WestSomersetRailway'), '设定为“常用制动 30%”')
+        self.assertEqual(text_ops.sanitize_legacy_zh('返程前需要加注燃料,', 'TSW2PaddingtonReading'), '返程前需要加注燃料，')
+        self.assertEqual(text_ops.sanitize_legacy_zh('入口 - 北行', 'TSW2PaddingtonReading'), '地图边界 - 北行')
+
+        # 3) P4 timetable connector normalization + trailing tab/multi-space cleanup + false-positive guards
+        self.assertEqual(text_ops.sanitize_legacy_zh('1P23 伦敦帕丁顿 — 雷丁', 'TSW2PaddingtonReading'), '1P23 伦敦帕丁顿—雷丁')
+        self.assertEqual(text_ops.sanitize_legacy_zh('1P23 从伦敦帕丁顿至雷丁\t', 'TSW2PaddingtonReading'), '1P23 伦敦帕丁顿—雷丁')
+        self.assertEqual(text_ops.sanitize_legacy_zh('2C44 曼彻斯特皮卡迪利到克鲁   ', 'CreweManchester'), '2C44 曼彻斯特皮卡迪利—克鲁')
+        self.assertEqual(text_ops.sanitize_legacy_zh('S1 慕尼黑东站 - 奥格斯堡主站', 'MunichAugsburg'), 'S1 慕尼黑东站—奥格斯堡主站')
+        # Preserve trailing single space (for existing padding conventions), date ranges, brake modes, and prose
+        self.assertEqual(text_ops.sanitize_legacy_zh('1P23 帕丁顿—雷丁 ', 'TSW2PaddingtonReading'), '1P23 帕丁顿—雷丁 ')
+        self.assertEqual(text_ops.sanitize_legacy_zh('3S01 RHTT 十月至十二月', 'CreweManchester'), '3S01 RHTT 十月至十二月')
+        self.assertEqual(text_ops.sanitize_legacy_zh('BSE O - 缓解', 'Liberec_StaraPaka'), 'BSE O - 缓解')
+        self.assertEqual(text_ops.sanitize_legacy_zh('1P23 列车到达雷丁后换端。', 'TSW2PaddingtonReading'), '1P23 列车到达雷丁后换端。')
+
+        # 4) Domain bad rules guard regressions
+        self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons('Junction', '接线盒'))
+        self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons('Service {%}', '服务 {%}'))
+        self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons('Willesden TMD', '威尔斯登机车维修车库'))
+        self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons('Throttle Handle', '牵引手柄手柄'))

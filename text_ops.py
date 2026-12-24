@@ -803,7 +803,10 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'\bDay\s+Head(?:lamp|light)s?\b', re.I), re.compile(r'日用前照灯'), 'Day Headlamp/Headlight 应译作“日间前照灯”，勿译作“日用前照灯”'),
     (re.compile(r'\bRbf\b'), re.compile(r'\bRbf\b'), '德铁站名缩写 Rbf（Rangierbahnhof）应译作“编组站”，请勿在译文中保留 Rbf'),
     (re.compile(r'\bSDGS\b', re.I), re.compile(r'\bSDGS\b', re.I), '英国铁路股道缩写 SDGS（Sidings）应译作“存车线”，请勿在译文中保留 SDGS'),
-    (re.compile(r'.+'), re.compile(r'制动[—\-/]?制动|站台站台|站车站|执行操纵操作|进行操纵操作|尽量尽可能|发现[^，。；！？\n]{0,12}知识|厕所盥洗室|列车列车长|总风管风管|调车车辆|尽在在'), '译文出现重复词根或明显中文病句（如“站车站/厕所盥洗室/总风管风管/尽在在”），请改写为自然通顺的简体中文'),
+    (re.compile(r'^Junction$', re.I), re.compile(r'接线盒'), '铁路线路术语 Junction 应译作“道岔”，严禁译作电工“接线盒”'),
+    (re.compile(r'^Service\s+\{(?:%|Service)\}$', re.I), re.compile(r'服务'), '制动档位 Service {%}/{Service} 应译作“常用制动”，严禁译作“服务”'),
+    (re.compile(r'\bTMD\b', re.I), re.compile(r'机车维修车库'), '英国铁路 TMD（Traction Maintenance Depot）请统一译作“机务检修段”，勿译作“机车维修车库”'),
+    (re.compile(r'.+'), re.compile(r'制动[—\-/]?制动|站台站台|站车站|手柄手柄|执行操纵操作|进行操纵操作|尽量尽可能|发现[^，。；！？\n]{0,12}知识|厕所盥洗室|列车列车长|总风管风管|调车车辆|尽在在'), '译文出现重复词根或明显中文病句（如“站车站/手柄手柄/厕所盥洗室/总风管风管/尽在在”），请改写为自然通顺的简体中文'),
 ]
 
 _REASON_HINTS = {
@@ -1691,12 +1694,28 @@ _LEGACY_ZH_GLOBAL_EXACT = {
     '从右方驶离': '右侧探出车窗视角',
     '向左驶离': '左侧探出车窗视角',
     '中转杆': '道岔手柄',
+    '接线盒': '道岔',
+    '服务 {%}': '常用制动 {%}',
+    '服务 {Service}': '常用制动 {Service}',
+    '动力阀': '牵引手柄',
+    '已使用动力阀': '已施加牵引',
+    'DB BR 204 工程师': 'DB BR 204 司机',
+    'TPWS 断流': 'TPWS 隔离',
+    '接地继电器断流开关': '接地继电器切除开关',
+    'ATP 转轨': 'ATP 调车',
+    '转轨': '调车',
+    'UIC 耦合器配置变更': 'UIC 车钩配置变更',
+    '切杆': '提钩杆',
 }
 
 _LEGACY_ZH_GLOBAL_SUBS: tuple[tuple[str, str], ...] = (
+    ('牵引手柄手柄', '牵引手柄'),
+    ('节流阀手柄', '牵引手柄'),
     ('老橡树公地车站', '老橡树公地车辆段'),
     ('火车维护站', '机务检修段'),
+    ('机车维修车库', '机务检修段'),
     ('西萨默赛特', '西萨默塞特'),
+    ('威尔士登', '威尔斯登'),
     ('警卫蜂鸣器', '列车长蜂鸣器'),
     ('警卫灯', '列车长信号灯'),
     ('使用乘客沙龙灯', '使用客室照明'),
@@ -1704,9 +1723,12 @@ _LEGACY_ZH_GLOBAL_SUBS: tuple[tuple[str, str], ...] = (
     ('列车火险警报器', '列车火灾报警器'),
     ('日用前照灯', '日间前照灯'),
     ('节流阀', '牵引手柄'),
+    ('将动力阀调至', '将牵引手柄调至'),
+    ('坐在后方车厢的工程师座位上', '坐在后方车厢的司机座椅上'),
     ('超驰', '超控'),
     ('尽在在', '尽在'),
     ('停在火车上，手动连接耦合器', '停在列车旁，手动连挂车钩'),
+    ('威利顿机车站迂回', '威利顿机车换挂'),
     ('将机车迂回到', '将机车绕行换挂到'),
     ('机车迂回', '机车换挂'),
     ('进示范调车', '进行示范调车'),
@@ -1714,7 +1736,20 @@ _LEGACY_ZH_GLOBAL_SUBS: tuple[tuple[str, str], ...] = (
     ('减小加速', '减小牵引'),
     ('运输服务{Service}', '常用制动 {Service}'),
     ('“Service 30%”', '“常用制动 30%”'),
+    ('“运输服务 30%”', '“常用制动 30%”'),
+    ('”运输服务 30%"', '“常用制动 30%”'),
+    ('返程前需要加注燃料,', '返程前需要加注燃料，'),
 )
+
+_GWRHST_NOTCH_RE = re.compile(r'^(\d+\.)节点\s*(\d+)$')
+_TIMETABLE_HEADCODE_RE = re.compile(
+    r'^((?:\[[^\]]+\]\s*)?(?:[A-Z]{1,5}\s*\d[A-Z0-9/\-]{0,10}|\d[A-Z0-9/\-]{1,10})(?:\s*[:：]|\s+))(.+)$'
+)
+_TIMETABLE_NON_ROUTE_SUFFIX_RE = re.compile(
+    r'^(?:第|(?:一|二|三|四|五|六|七|八|九|十|十一|十二|\d+)月|仅|缓解|紧急|快速|制动|过充|虚拟)'
+)
+_TIMETABLE_VERB_DAO_RE = re.compile(r'(?:到达|开到|驶到|做到|回到|直到|到站|到此)')
+_TIMETABLE_TRAILING_JUNK_RE = re.compile(r'(?:\t+|\s{2,})$')
 
 _LEGACY_ZH_BR204_EXACT = {
     '全面服务': '常用全制动',
@@ -1736,6 +1771,50 @@ _LEGACY_ZH_BR204_SUBS: tuple[tuple[str, str], ...] = (
 )
 
 
+def _normalize_timetable_connectors(s: str) -> str:
+    """Normalize short timetable title connectors to '—' and trim trailing tab/multi-space junk."""
+    if len(s) > 80 or any(ch in s for ch in '。！？\n'):
+        return s
+    if ' — ' in s:
+        s = s.replace(' — ', '—')
+    m = _TIMETABLE_HEADCODE_RE.match(s)
+    if not m:
+        return s
+    s = _TIMETABLE_TRAILING_JUNK_RE.sub('', s)
+    m = _TIMETABLE_HEADCODE_RE.match(s)
+    if not m:
+        return s
+    prefix, rest = m.group(1), m.group(2)
+    if '—' in rest:
+        return s
+    if rest.count(' - ') == 1:
+        left, right = rest.split(' - ', 1)
+        if (
+            left.strip() and right.strip()
+            and HAN.search(left) and HAN.search(right)
+            and not _TIMETABLE_NON_ROUTE_SUFFIX_RE.match(right.strip())
+        ):
+            return f'{prefix}{left.strip()}—{right.strip()}'
+        return s
+    if '月至' in rest or _TIMETABLE_VERB_DAO_RE.search(rest):
+        return s
+    for sep in ('至', '到'):
+        if rest.count(sep) == 1:
+            left, right = rest.split(sep, 1)
+            left_clean = left.strip()
+            if left_clean.startswith('从') and len(left_clean) >= 3:
+                left_clean = left_clean[1:].strip()
+            right_clean = right.strip()
+            if (
+                left_clean and right_clean
+                and len(left_clean) <= 30 and len(right_clean) <= 30
+                and HAN.search(left_clean) and HAN.search(right_clean)
+                and not _TIMETABLE_NON_ROUTE_SUFFIX_RE.match(right_clean)
+            ):
+                return f'{prefix}{left_clean}—{right_clean}'
+    return s
+
+
 def sanitize_legacy_zh(text: str, pak_name: str = '') -> str:
     """Deterministically clean verified Dovetail legacy official ZH defects and NBSP artifacts."""
     if not isinstance(text, str) or not text or not HAN.search(text):
@@ -1744,6 +1823,9 @@ def sanitize_legacy_zh(text: str, pak_name: str = '') -> str:
     stripped = s.strip()
     lead = s[:len(s) - len(s.lstrip())]
     trail = s[len(s.rstrip()):] if len(s) != len(s.rstrip()) else ''
+    m_notch = _GWRHST_NOTCH_RE.match(stripped)
+    if m_notch:
+        return f'{lead}{m_notch.group(1)}档位 {m_notch.group(2)}{trail}'
     pak_low = (pak_name or '').lower()
     if 'br204' in pak_low:
         if stripped in _LEGACY_ZH_BR204_EXACT:
@@ -1754,7 +1836,9 @@ def sanitize_legacy_zh(text: str, pak_name: str = '') -> str:
         stripped = s.strip()
     if stripped in _LEGACY_ZH_GLOBAL_EXACT:
         return f'{lead}{_LEGACY_ZH_GLOBAL_EXACT[stripped]}{trail}'
+    if stripped.startswith('入口 - '):
+        s = f'{lead}地图边界 - {stripped[5:]}{trail}'
     for old, new in _LEGACY_ZH_GLOBAL_SUBS:
         if old in s:
             s = s.replace(old, new)
-    return s
+    return _normalize_timetable_connectors(s)

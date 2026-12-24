@@ -105,5 +105,9 @@
   "Alderley Edge": "奥尔德利埃奇",
   "Upperby TMD": "阿珀比机务检修段",
   "Willesden TMD": "威尔斯登机务检修段",
-  "Doncaster Carr Depot": "唐卡斯特卡尔车辆段"
+  "Doncaster Carr Depot": "唐卡斯特卡尔车辆段",
+  "Junction": "道岔",
+  "Service {%}": "常用制动 {%}",
+  "Service {Service}": "常用制动 {Service}",
+  "TPWS Isolate": "TPWS 隔离"
 }
