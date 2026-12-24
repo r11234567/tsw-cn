@@ -98,6 +98,7 @@ def load_colab_engine(work_root: Path):
         'normalize_service_emdash': text_ops.normalize_service_emdash,
         'restore_line_endings': text_ops.restore_line_endings,
         'strip_operator_suffix': text_ops.strip_operator_suffix,
+        'sanitize_legacy_zh': text_ops.sanitize_legacy_zh,
         'IN_COLAB': False,
         'ZIP_CURATED_OVERRIDES': json.loads((ROOT / 'curated_overrides.json').read_text(encoding='utf-8')),
         'ZIP_DICTIONARIES': {},
@@ -3497,6 +3498,94 @@ class StudioTests(unittest.TestCase):
             cands, _, _ = ns['select_ai_review_candidates'](plan, strings, scope='risky', skip_done=False)
             for expected_sid in (sid_t, sid_l, sid_d, sid_o):
                 self.assertIn(expected_sid, cands)
+
+    def test_v15_external_audit_and_legacy_zh_cleanup(self):
+        # 1) New domain bad rules catch all confirmed external-audit AI & official_mem defects
+        for src, bad_zh in [
+            ('FEB', '前行制动'),
+            ('NOV', '主风缸压力阀'),
+            ('MAR', '标志灯'),
+            ('SEP', '串并联'),
+            ('AUG', '增强'),
+            ('Service Application - 1B', '服务制动 - 1B'),
+            ('Doncaster Carr Depot', '唐卡斯特卡车库'),
+            ('Bright', '布莱顿'),
+            ('Drive IC 1972 from Fulda to Kassel with coaches.', '驾驶 IC 1972 在教练陪同下从富尔达开往卡塞尔。'),
+            ('Cut Bar', '切割杆'),
+            ('Buckeye Coupler', 'Buckeye 耦合器'),
+            ('Wait and check head code', '等待并检查车头代码'),
+            ('AWS Override', 'AWS 超驰'),
+            ('Alderley Edge', '奥尔德利奇'),
+            ('Upperby TMD', '上村机车维修车库'),
+            ('Willesden TMD', '威尔士登机车维修车库'),
+            ('Door Release Handle', '车门缓解手柄'),
+            ('Throttle', '节流阀'),
+            ('Day Headlamp', '日用前照灯'),
+            ('Riesa Rbf', '里萨 Rbf'),
+            ('Tunstead SDGS', '坦斯特德 SDGS'),
+            ('Toilet Compt Light', '厕所盥洗室灯'),
+            ('Guard duties on stopping train', '站站停列车列车长职责'),
+            ('Main reservoir pipe angle cock', '总风管风管折角塞门'),
+            ('Shunt wagons at Wurzen', '在武尔岑调车车辆'),
+        ]:
+            self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons(src, bad_zh), f'missed: {src}')
+
+        # Valid translations and legitimate climb-under (钻入车底) MUST NOT be rejected
+        for src, good_zh in [
+            ('FEB', '2月'),
+            ('Look below the buffers and climb under to inspect the coupling.', '查看缓冲器下方并钻入车底检查车钩。'),
+            ('Service Application - 1B', '常用制动 - 1B'),
+            ('Door Release Handle', '车门解锁手柄'),
+            ('Throttle', '牵引手柄'),
+        ]:
+            self.assertNotIn('domain_mistranslation', text_ops.hard_rejection_reasons(src, good_zh), f'false pos: {src}')
+
+        # 2) NBSP and timetable ' -> ' arrow normalization
+        self.assertEqual(
+            text_ops.normalize_zh_punctuation('1H01 Crewe -> Manchester', '1H01 克鲁 -> 曼彻斯特\u00a0站'),
+            '1H01 克鲁—曼彻斯特 站',
+        )
+
+        # 3) Legacy Dovetail official ZH passthrough sanitizer (BR204 / PaddingtonReading / WestSomerset)
+        self.assertEqual(text_ops.sanitize_legacy_zh('BR 204 + 哈比斯卡车 x10 载货', 'MSBBR204'), 'BR 204 + Habbiins 侧移门棚车 x10 载货')
+        self.assertEqual(text_ops.sanitize_legacy_zh('BR 204 + 希姆斯货车 x5 载货', 'MSBBR204'), 'BR 204 + Shimmns 卷钢平车 x5 载货')
+        self.assertEqual(text_ops.sanitize_legacy_zh('BR 204 + 油船 x5 载货', 'MSBBR204'), 'BR 204 + 罐车 x5 载货')
+        self.assertEqual(text_ops.sanitize_legacy_zh('BR 204 + 马车 x3 空车', 'MSBBR204'), 'BR 204 + 车厢 x3 空车')
+        self.assertEqual(text_ops.sanitize_legacy_zh('刹车钥匙', 'MSBBR204'), '制动钥匙')
+        self.assertEqual(text_ops.sanitize_legacy_zh('使用', 'MSBBR204'), '施加')
+        self.assertEqual(text_ops.sanitize_legacy_zh('使用 DB BR 204机车进行调车。', 'MSBBR204'), '使用 DB BR 204机车进行调车。')
+        self.assertEqual(text_ops.sanitize_legacy_zh('0A40：老橡树公地车站—雷丁火车维护站', 'TSW2PaddingtonReading'), '0A40：老橡树公地车辆段—雷丁机务检修段')
+        self.assertEqual(text_ops.sanitize_legacy_zh('从右方驶离', 'TSW2PaddingtonReading'), '右侧探出车窗视角')
+        self.assertEqual(text_ops.sanitize_legacy_zh('更换目的地', 'TSW2PaddingtonReading'), '换端')
+        self.assertEqual(text_ops.sanitize_legacy_zh('西萨默赛特铁路线：将机车迂回到另一端，尽在在体验。', 'TSW2WestSomersetRailway'), '西萨默塞特铁路线：将机车绕行换挂到另一端，尽在体验。')
+        self.assertEqual(text_ops.sanitize_legacy_zh('将司机制动设置为“Service 30%”的位置。', 'TSW2WestSomersetRailway'), '将司机制动设置为“常用制动 30%”的位置。')
+        self.assertEqual(text_ops.sanitize_legacy_zh('运输服务{Service}', 'TSW2WestSomersetRailway'), '常用制动 {Service}')
+        self.assertEqual(text_ops.sanitize_legacy_zh('准备运输服务。', 'TSW2WestSomersetRailway'), '准备运输服务。')
+        self.assertEqual(text_ops.sanitize_legacy_zh('查看缓冲器下方并钻入车底。', 'LiberecStaraPaka'), '查看缓冲器下方并钻入车底。')
+
+        # 4) pack_outputs applies sanitize_legacy_zh to sid=None passthrough entries
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ns = load_colab_engine(root)
+            slot = 'TS2Prototype/Plugins/DLC/MSBBR204/Content/Localization/DB_BR204/zh/DB_BR204.locres'
+            dlc_tables = {
+                slot: {
+                    'pak': 'MSBBR204',
+                    'entries': [
+                        ['NS/K1', 12345, 'BR 204 + 哈比斯卡车 x10 载货', None],
+                        ['NS/K2', 12346, '跑步', None],
+                    ],
+                }
+            }
+            built = ns['pack_outputs'](
+                {}, dlc_tables, {'core_path': 'CSXHeavyHaul.locres', 'stock_core': [], 'mods': {}}, {}, {},
+                bundle_mode='dlc', scope='dlc', allow_partial=False, repak_bin=REPAK,
+            )
+            unp = root / 'unp'
+            subprocess.run([str(REPAK), 'unpack', str(built[0]), '-o', str(unp), '-q'], check=True)
+            res = locres.read(unp / slot)
+            self.assertEqual(res['NS/K1'][1], 'BR 204 + Habbiins 侧移门棚车 x10 载货')
+            self.assertEqual(res['NS/K2'][1], '运行')
 
             # 5) USE_GERMAN_REF='auto' passes DE ref for tutorial titles, editorial prose, and CZ/DE-AT non-timetable
             ns['USE_GERMAN_REF'] = 'auto'

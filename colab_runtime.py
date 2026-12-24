@@ -4159,7 +4159,7 @@ def pack_outputs(
     def pick_text(slot: str, key: str, literal, sid, pak_name: str, h: int, kind: str):
         nonlocal missing_total
         if sid is None:
-            return literal
+            return sanitize_legacy_zh(literal, pak_name) if isinstance(literal, str) else literal
         src = strings[sid]['s']
         edits = cur_plan.get('edits', {})
         approved = edits.get((kind,pak_name,src,slot,key,h)) or edits.get((kind,pak_name,src,'','',None))
@@ -4181,15 +4181,15 @@ def pack_outputs(
         if cand_zh and _blocked_pair(src, cand_zh):
             cand_zh = None
         if layer in ('manual_override', 'curated_override', 'resume_current_run', 'drive_tm', 'service_assembled', 'title_variant', 'track_assembled', 'formation_composed', 'template_expanded', 'imported_pak_mem') and cand_zh is not None:
-            zh = normalize_zh_punctuation(src, cand_zh)
+            zh = sanitize_legacy_zh(normalize_zh_punctuation(src, cand_zh), pak_name)
             record_qa(pak_name, slot, key, src, zh)
             return zh
         if use_imported_paks and not pak_is_forced(pak_name) and (slot, key) in imported_slot_key:
-            zh = normalize_zh_punctuation(src, imported_slot_key[(slot, key)])
+            zh = sanitize_legacy_zh(normalize_zh_punctuation(src, imported_slot_key[(slot, key)]), pak_name)
             record_qa(pak_name, slot, key, src, zh)
             return zh
         if cand_zh is not None:
-            zh = normalize_zh_punctuation(src, cand_zh)
+            zh = sanitize_legacy_zh(normalize_zh_punctuation(src, cand_zh), pak_name)
             record_qa(pak_name, slot, key, src, zh)
             return zh
         missing_total += 1
@@ -4439,8 +4439,9 @@ def pack_outputs(
         if host_slot:
             host_entries = dict(mod_zh_entries)
             base_rows = host_dlc.get('base_entries', [])
+            host_pak = host_dlc.get('pak', '')
             for item in base_rows:
-                host_entries[item[0]] = (item[1], item[2])
+                host_entries[item[0]] = (item[1], sanitize_legacy_zh(item[2], host_pak))
             mod_resources[host_slot] = host_entries
             print(
                 f'Mod 载体槽位: {host_slot} (pak={host_dlc.get("pak", "")}) | '

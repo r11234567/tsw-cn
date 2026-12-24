@@ -524,13 +524,16 @@ def normalize_zh_punctuation(source: str, target: str) -> str:
     trail_ws = source[len(source) - trail_len:] if trail_len else ''
 
     masked, saved = mask_protected(target, include_rail_codes=False)
-    s = _HAN_COLON_RE.sub('：', masked)
+    s = masked.replace('\u00a0', ' ')
+    s = _HAN_COLON_RE.sub('：', s)
     s = _HAN_HALF_PUNCT_RE.sub(lambda m: _HALF_TO_FULL_PUNCT[m.group(1)], s)
     s = _PUNCT_SPACE_BEFORE_RE.sub(r'\1', s)
     s = _PUNCT_SPACE_AFTER_OPEN_RE.sub(r'\1', s)
     s = _PUNCT_SPACE_AFTER_CLOSE_RE.sub(r'\1', s)
     s = _ZH_MONTH_DAY_SPACE_RE.sub('', s)
     if isinstance(source, str):
+        if ' -> ' in source and len(source) <= 120:
+            s = re.sub(r'[ \t]*->[ \t]*', '—', s)
         if ' - ' in source and '--' not in source and '—' not in source:
             s = _ZH_EM_DASH_RUN_RE.sub(' - ', s)
         if _SRC_SLASH_MONTH_RE.search(source):
@@ -758,7 +761,8 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'\bPORTAL\b'), re.compile(r'传送门|门户'), '铁路地图中的 PORTAL 指区外“入口/地图边界”，勿译作“传送门/门户”'),
     (re.compile(r'\bGBRf\b', re.I), re.compile(r'英铁'), 'GBRf 为英国私营货运公司简称，请原样保留 GBRf，勿译作“英铁”'),
     (re.compile(r'\bbrakes?\b', re.I), re.compile(r'刹车'), '铁路制动统一译为“制动”，勿口语化译为“刹车”'),
-    (re.compile(r'\b(?:throttle|gas)\b', re.I), re.compile(r'油门'), '铁路牵引统一译为“牵引/节流阀”，勿译作“油门”'),
+    (re.compile(r'\b(?:throttle|gas)\b', re.I), re.compile(r'油门'), '铁路牵引统一译为“牵引/牵引手柄”，勿译作“油门”'),
+    (re.compile(r'\bThrottle\b', re.I), re.compile(r'节流阀'), '机车/动车组牵引控制语境的 Throttle 应统一译作“牵引手柄”，勿译作“节流阀”'),
     (re.compile(r'\bTraining\s+Center\b', re.I), re.compile(r'培训中心'), 'Training Center 请与游戏官方简中统一译作“训练中心”，勿译作“培训中心”'),
     (re.compile(r'\bPower\s+Handle\b', re.I), re.compile(r'功率手柄'), 'Power Handle 应译作“牵引手柄”或“主控手柄”，勿直译为“功率手柄”'),
     (re.compile(r'\bDeadman\x27?s\s+Pedal\b', re.I), re.compile(r'死人踏板'), 'Deadman\x27s Pedal 应译作“无人警惕踏板/警惕踏板”，严禁直译为“死人踏板”'),
@@ -771,6 +775,7 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'\bSander\b', re.I), re.compile(r'桑德|砂纸|打磨'), 'Sander 为机车“撒砂器”，严禁音译为“桑德”或译作“砂纸/打磨”'),
     (re.compile(r'\bBar\b', re.I), re.compile(r'酒吧'), '铁路气压单位 Bar 应译作“巴”，严禁误译为“酒吧”'),
     (re.compile(r'\bFull\s+Service\b', re.I), re.compile(r'全服务|完整服务|全面服务|全功率'), '空气制动档位 Full Service 应译作“常用全制动”，严禁直译为“全服务”或误译为“全功率”'),
+    (re.compile(r'\bService\s+Application\b', re.I), re.compile(r'服务制动'), '空气制动档位 Service Application 应译作“常用制动”，勿直译为“服务制动”'),
     (re.compile(r'\bFilling\s+Impulse\b', re.I), re.compile(r'注水'), '空气制动 Filling Impulse（Füllstoß）应译作“充风脉冲/过充脉冲”，非“注水脉冲”'),
     (re.compile(r'^Lap$', re.I), re.compile(r'空转|一圈|膝盖|大腿'), '空气制动阀档位 Lap 应译作“保压”，严禁误译为“空转”'),
     (re.compile(r'\bScreen\s+Heater\b', re.I), re.compile(r'屏幕加热'), '机车驾驶室 Screen Heater 指“风挡加热器”，非“屏幕加热器”'),
@@ -783,7 +788,22 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'\brear\s+cab\s+wall\b', re.I), re.compile(r'后驾驶室后壁'), 'rear cab wall 指当前“驾驶室后壁”，勿误译为“后驾驶室后壁”'),
     (re.compile(r'\bSanta\s+Fe\s+Way\b', re.I), re.compile(r'圣菲铁路路'), 'Santa Fe Way 为道路名“圣菲路”，勿译作“圣菲铁路路”'),
     (re.compile(r'Mühlbergtunnel', re.I), re.compile(r'米特尔贝格隧道'), 'Mühlbergtunnel 应译作“米尔贝格隧道”，勿错拼为“米特尔贝格隧道”'),
-    (re.compile(r'.+'), re.compile(r'制动[—\-/]?制动|站台站台|站车站|执行操纵操作|进行操纵操作|尽量尽可能|发现[^，。；！？\n]{0,12}知识'), '译文出现重复词根或明显中文病句（如“站车站/执行操纵操作/尽量尽可能/发现……知识”），请改写为自然通顺的简体中文'),
+    (re.compile(r'^(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)$', re.I), re.compile(r'^(?!\d{1,2}月$).+'), '3字母月份缩写（JAN–DEC）应直接译作“1月–12月”，严禁按设备/制动缩写胡译'),
+    (re.compile(r'^Bright$', re.I), re.compile(r'布莱[特顿]'), '照明/显示亮度档位 Bright 应译作“高亮”，严禁音译为“布莱特/布莱顿”'),
+    (re.compile(r'\bDoncaster\s+Carr\b', re.I), re.compile(r'卡车库'), 'Doncaster Carr Depot 为“唐卡斯特卡尔车辆段”，非“卡车库”'),
+    (re.compile(r'\bwith\s+coaches\b', re.I), re.compile(r'教练陪同|在教练'), '铁路语境下 coaches 指“客车车厢”，非体育“教练”'),
+    (re.compile(r'\bCut\s+(?:Bar|Lever)\b', re.I), re.compile(r'切割杆'), '美铁车钩部件 Cut Bar/Cut Lever 应译作“提钩杆”，非“切割杆”'),
+    (re.compile(r'\bBuckeye\b', re.I), re.compile(r'耦合器'), '铁路车钩 Coupler/Buckeye 请统一译作“车钩”（如巴克艾车钩），勿译作“耦合器”'),
+    (re.compile(r'\bhead\s*code\b', re.I), re.compile(r'车头代码'), '英国铁路 headcode 指“车次号”，勿直译为“车头代码”'),
+    (re.compile(r'\bOverride\b', re.I), re.compile(r'超驰'), '铁路安全/控制语境的 Override 请统一译作“超控”，勿译作“超驰”'),
+    (re.compile(r'\bAlderley\s+Edge\b', re.I), re.compile(r'奥尔德利奇'), 'Alderley Edge 应音译为“奥尔德利埃奇”，勿漏音译作“奥尔德利奇”'),
+    (re.compile(r'\bUpperby\b', re.I), re.compile(r'上村'), '英国卡莱尔地名 Upperby 应音译为“阿珀比”（Upperby TMD 为“阿珀比机务检修段”），严禁意译为“上村”'),
+    (re.compile(r'\bWillesden\b', re.I), re.compile(r'威尔士登'), '英国伦敦地名 Willesden 应统一译作“威尔斯登”，勿误作“威尔士登”'),
+    (re.compile(r'\b(?:Doors?\s+Release|Release\s+(?:the\s+)?Doors?)\b', re.I), re.compile(r'缓解'), '车门语境的 Door Release/Release Doors 应译作“车门解锁/解锁车门”，严禁混用制动术语“缓解”'),
+    (re.compile(r'\bDay\s+Head(?:lamp|light)s?\b', re.I), re.compile(r'日用前照灯'), 'Day Headlamp/Headlight 应译作“日间前照灯”，勿译作“日用前照灯”'),
+    (re.compile(r'\bRbf\b'), re.compile(r'\bRbf\b'), '德铁站名缩写 Rbf（Rangierbahnhof）应译作“编组站”，请勿在译文中保留 Rbf'),
+    (re.compile(r'\bSDGS\b', re.I), re.compile(r'\bSDGS\b', re.I), '英国铁路股道缩写 SDGS（Sidings）应译作“存车线”，请勿在译文中保留 SDGS'),
+    (re.compile(r'.+'), re.compile(r'制动[—\-/]?制动|站台站台|站车站|执行操纵操作|进行操纵操作|尽量尽可能|发现[^，。；！？\n]{0,12}知识|厕所盥洗室|列车列车长|总风管风管|调车车辆|尽在在'), '译文出现重复词根或明显中文病句（如“站车站/厕所盥洗室/总风管风管/尽在在”），请改写为自然通顺的简体中文'),
 ]
 
 _REASON_HINTS = {
@@ -1664,3 +1684,77 @@ def audit_intra_route_consistency(
                 'samples': conn_samples,
             })
     return conflicts
+
+
+_LEGACY_ZH_GLOBAL_EXACT = {
+    '更换目的地': '换端',
+    '从右方驶离': '右侧探出车窗视角',
+    '向左驶离': '左侧探出车窗视角',
+    '中转杆': '道岔手柄',
+}
+
+_LEGACY_ZH_GLOBAL_SUBS: tuple[tuple[str, str], ...] = (
+    ('老橡树公地车站', '老橡树公地车辆段'),
+    ('火车维护站', '机务检修段'),
+    ('西萨默赛特', '西萨默塞特'),
+    ('警卫蜂鸣器', '列车长蜂鸣器'),
+    ('警卫灯', '列车长信号灯'),
+    ('使用乘客沙龙灯', '使用客室照明'),
+    ('沙龙热度 1（保险丝）', '客室暖风 1（保险丝）'),
+    ('列车火险警报器', '列车火灾报警器'),
+    ('日用前照灯', '日间前照灯'),
+    ('节流阀', '牵引手柄'),
+    ('超驰', '超控'),
+    ('尽在在', '尽在'),
+    ('停在火车上，手动连接耦合器', '停在列车旁，手动连挂车钩'),
+    ('将机车迂回到', '将机车绕行换挂到'),
+    ('机车迂回', '机车换挂'),
+    ('进示范调车', '进行示范调车'),
+    ('提高加速', '增加牵引'),
+    ('减小加速', '减小牵引'),
+    ('运输服务{Service}', '常用制动 {Service}'),
+    ('“Service 30%”', '“常用制动 30%”'),
+)
+
+_LEGACY_ZH_BR204_EXACT = {
+    '全面服务': '常用全制动',
+    '最大档位': '常用全制动',
+    '跑步': '运行',
+    '活性': '已激活',
+    '引擎关机': '发动机停机',
+    '使用': '施加',
+}
+
+_LEGACY_ZH_BR204_SUBS: tuple[tuple[str, str], ...] = (
+    ('哈比斯卡车', 'Habbiins 侧移门棚车'),
+    ('希姆斯货车', 'Shimmns 卷钢平车'),
+    ('油船', '罐车'),
+    ('马车', '车厢'),
+    ('汽车货物', '汽车运输车'),
+    ('手刹', '手制动'),
+    ('刹车', '制动'),
+)
+
+
+def sanitize_legacy_zh(text: str, pak_name: str = '') -> str:
+    """Deterministically clean verified Dovetail legacy official ZH defects and NBSP artifacts."""
+    if not isinstance(text, str) or not text or not HAN.search(text):
+        return text
+    s = text.replace('\u00a0', ' ')
+    stripped = s.strip()
+    lead = s[:len(s) - len(s.lstrip())]
+    trail = s[len(s.rstrip()):] if len(s) != len(s.rstrip()) else ''
+    pak_low = (pak_name or '').lower()
+    if 'br204' in pak_low:
+        if stripped in _LEGACY_ZH_BR204_EXACT:
+            return f'{lead}{_LEGACY_ZH_BR204_EXACT[stripped]}{trail}'
+        for old, new in _LEGACY_ZH_BR204_SUBS:
+            if old in s:
+                s = s.replace(old, new)
+        stripped = s.strip()
+    if stripped in _LEGACY_ZH_GLOBAL_EXACT:
+        return f'{lead}{_LEGACY_ZH_GLOBAL_EXACT[stripped]}{trail}'
+    for old, new in _LEGACY_ZH_GLOBAL_SUBS:
+        if old in s:
+            s = s.replace(old, new)
+    return s

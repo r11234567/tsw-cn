@@ -292,6 +292,7 @@ def _load_colab_namespace(
         'normalize_service_emdash': text_ops.normalize_service_emdash,
         'restore_line_endings': text_ops.restore_line_endings,
         'strip_operator_suffix': text_ops.strip_operator_suffix,
+        'sanitize_legacy_zh': text_ops.sanitize_legacy_zh,
         'IN_COLAB': False,
         'ZIP_CURATED_OVERRIDES': {},
         'ZIP_DICTIONARIES': {},
