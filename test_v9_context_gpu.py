@@ -330,6 +330,41 @@ class V9ContextAndGpuTests(unittest.TestCase):
         self.assertNotIn('【Ignore】', wiki_blk)
         self.assertIn('Heidelberg to Bad Friedrichshall', wiki_blk)
 
+    def test_v914_official_pollution_fix_overhaul_and_locres_v2(self):
+        import locres
+        import text_ops
+        # 1) Production defaults disable official TM & official style example pollution
+        src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
+        self.assertRegex(src, r'(?m)^REUSE_OFFICIAL_TM\s*=\s*False\b')
+        self.assertRegex(src, r'(?m)^USE_OFFICIAL_EXAMPLES\s*=\s*False\b')
+        self.assertRegex(src, r'(?m)^OVERHAUL_OFFICIAL_PAKS\s*=\s*\[\]')
+        self.assertIn('TSW7-ZH-OfficialOverhaul_P.pak', src)
+        ext_src = (ROOT / 'extract_pack.py').read_text(encoding='utf-8')
+        self.assertIn('--overhaul-official-paks', ext_src)
+        # 2) glossary.csv beats official_mem even when reuse_official_tm=True
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = load_colab_engine(Path(tmp))
+            exact_map, compiled = ns['resolve_glossary_and_terms'](
+                {'Release Valve': '缓解阀'},
+                {},
+                official_mem={text_ops.text_sha16('Release Valve'): '排放阀'},
+                reuse_official_tm=True,
+                use_builtin_overrides=False,
+            )
+            self.assertEqual(exact_map['Release Valve'], '缓解阀')
+            self.assertTrue(any(k == 'Release Valve' and v == '缓解阀' for _, k, v in compiled))
+            # 3) locres.save writes UE4 v2 (Optimized_CRC32) and round-trips slash-in-key safely
+            p = Path(tmp) / 'test_v2.locres'
+            rows = {
+                'NS/K1': (locres.native_hash('Hello'), '你好'),
+                f'NS/Sub{locres.KEY_SLASH_ESC}Key{locres.KEY_SLASH_ESC}1': (locres.native_hash('World'), '你好'),
+            }
+            locres.save(p, rows)
+            raw = p.read_bytes()
+            self.assertEqual(raw[16], 2)
+            self.assertEqual(locres.read(p), rows)
+            self.assertIn(b'Sub/Key/1\x00', raw)
+
 
 if __name__ == '__main__':
     unittest.main()

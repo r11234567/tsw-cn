@@ -6,6 +6,7 @@ from pathlib import Path
 
 MAGIC = bytes.fromhex('0e147475674a03fc4a15909dc3377f1b')
 LOCMETA_MAGIC = bytes.fromhex('4fee4ca1684855836c4c46bd70da507c')
+KEY_SLASH_ESC = '\x1f'
 GUID = re.compile(rb'\x21\0\0\0([0-9A-Fa-f]{32})\0|\xdf\xff\xff\xff((?:[0-9A-Fa-f]\0){32})\0\0')
 
 
@@ -51,8 +52,7 @@ def read_bytes(b: bytes, label: str = '<bytes>') -> dict[str, tuple[int, str]]:
         offset += 4
         for _ in range(count):
             key, offset = fstring(b, offset + (4 if version >= 2 else 0))
-            if '/' in key:
-                raise ValueError(f'cannot serialize a slash in a locres key: {label}')
+            safe_key = key.replace('/', KEY_SLASH_ESC) if '/' in key else key
             hash_value = uint(b, offset)
             offset += 4
             if version:
@@ -60,7 +60,7 @@ def read_bytes(b: bytes, label: str = '<bytes>') -> dict[str, tuple[int, str]]:
                 offset += 4
             else:
                 localized, offset = fstring(b, offset)
-            identity = f'{namespace}/{key}'
+            identity = f'{namespace}/{safe_key}'
             if identity in entries:
                 raise ValueError(f'duplicate locres key {identity!r}: {label}')
             entries[identity] = (hash_value, localized)
@@ -89,23 +89,41 @@ def serialize_string(text: str) -> bytes:
     return struct.pack('<i', -(len(data) // 2)) + data
 
 
-def save(path, rows: dict[str, tuple[int, str]]) -> None:
+def save(path, rows: dict[str, tuple[int, str]], *, version: int = 2) -> None:
+    """Serialize .locres (default v2 Optimized_CRC32 with StrCrc32 key hashes & RefCount) and verify round-trip."""
+    if version not in (1, 2):
+        raise ValueError(f'unsupported locres save version: {version}')
     namespaces = collections.defaultdict(dict)
     table: dict[str, int] = {}
+    ref_counts: collections.Counter = collections.Counter()
+    total_entries = 0
     for identity, (hash_value, text) in sorted(rows.items()):
-        namespace, key = identity.rsplit('/', 1)
+        namespace, raw_key = identity.rsplit('/', 1)
+        key = raw_key.replace(KEY_SLASH_ESC, '/') if KEY_SLASH_ESC in raw_key else raw_key
         if text not in table:
             table[text] = len(table)
+        ref_counts[text] += 1
         namespaces[namespace][key] = (hash_value, table[text])
+        total_entries += 1
     body = bytearray(struct.pack('<I', len(namespaces)))
     for namespace, entries in namespaces.items():
+        if version >= 2:
+            body.extend(struct.pack('<I', native_hash(namespace)))
         body.extend(serialize_string(namespace))
         body.extend(struct.pack('<I', len(entries)))
         for key, (hash_value, index) in entries.items():
+            if version >= 2:
+                body.extend(struct.pack('<I', native_hash(key)))
             body.extend(serialize_string(key))
             body.extend(struct.pack('<II', hash_value, index))
-    header = MAGIC + b'\x01' + struct.pack('<q', 25 + len(body))
-    strings = struct.pack('<I', len(table)) + b''.join(map(serialize_string, table))
+    if version >= 2:
+        header = MAGIC + b'\x02' + struct.pack('<qI', 29 + len(body), total_entries)
+        strings = struct.pack('<I', len(table)) + b''.join(
+            serialize_string(s) + struct.pack('<i', ref_counts[s]) for s in table
+        )
+    else:
+        header = MAGIC + b'\x01' + struct.pack('<q', 25 + len(body))
+        strings = struct.pack('<I', len(table)) + b''.join(map(serialize_string, table))
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(header + body + strings)

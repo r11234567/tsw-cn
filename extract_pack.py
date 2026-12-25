@@ -339,6 +339,8 @@ def main(argv=None):
     parser.add_argument('--mode', choices=('all', 'dlc', 'mods'), default='all', help='Extraction scope (default: all)')
     parser.add_argument('--dlc-scope', choices=('missing-and-fixes', 'all-gaps'), default='missing-and-fixes',
                         help='DLC selection scope: unlocalized tables + official-fix/stale keys, or all official gaps')
+    parser.add_argument('--overhaul-official-paks', nargs='+', default=[], metavar='PAK',
+                        help='Force full AI retranslation of specified official-zh DLC PAKs (packed separately as TSW7-ZH-OfficialOverhaul_P.pak)')
     parser.add_argument('--fix-ref-dir', type=Path,
                         help='Optional reference .locres tree used strictly to locate known-bad official keys')
     parser.add_argument('--no-fix-ref', action='store_true', help='Disable locating official-fix keys from --fix-ref-dir')
@@ -607,12 +609,20 @@ def main(argv=None):
     recovered = []
     vehicle_aliases = defaultdict(dict)
     if include_dlc:
+        overhaul_targets = [t.strip().lower() for t in (args.overhaul_official_paks or ()) if t and t.strip()]
+        def _matches_overhaul(pak_name: str, pak_stem: str) -> bool:
+            if not overhaul_targets:
+                return False
+            pn, ps = pak_name.lower(), pak_stem.lower()
+            return any(t == pn or t == ps or t in pn or t in ps for t in overhaul_targets)
+
         no_zh_paks: set[str] = set()
         pak_to_slots: dict[str, list[str]] = defaultdict(list)
         for slot, tables in sorted(dlc_catalog.items()):
             pak_stem = sorted(dlc_owners[slot])[-1]
+            pak_name = pak_stem.removeprefix('TS2Prototype-WindowsNoEditor-')
             pak_to_slots[pak_stem].append(slot)
-            if slot_classification[slot][0]:
+            if slot_classification[slot][0] or _matches_overhaul(pak_name, pak_stem):
                 no_zh_paks.add(pak_stem)
 
 
@@ -719,6 +729,7 @@ def main(argv=None):
             zh = select_locales(tables, LOCALES[3:])
             de_tbl = tables.get('de', {})
             is_unlocalized, fix_keys = slot_classification[slot]
+            is_overhaul = _matches_overhaul(pak_name, pak_stem)
             counts = Counter()
             entries_out = []
             slot_key_modules: dict[str, list] = {}
@@ -727,7 +738,18 @@ def main(argv=None):
                 oz = zh.get(key)
                 m_info = pak_mod_index.get(key)
                 m_name, m_ord = (m_info[0], m_info[1]) if m_info else ('', None)
-                if (slot, key) in exact_fixes:
+                if is_overhaul:
+                    if not is_translatable(source):
+                        entries_out.append([key, h, source, None])
+                        counts['literal'] += 1
+                    else:
+                        german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
+                        sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord)
+                        entries_out.append([key, h, None, sid])
+                        if m_info:
+                            slot_key_modules[key] = [m_name, m_ord]
+                        counts['pending'] += 1
+                elif (slot, key) in exact_fixes:
                     entries_out.append([key, h, exact_fixes[slot,key], None])
                     counts['stock_corrected'] += 1
                 elif key in fix_keys:
@@ -781,12 +803,15 @@ def main(argv=None):
                                for key, (h, text) in zh.items()]
             if counts['pending'] > 0 or counts['stock_corrected']:
                 tbl_obj = {'pak': pak_name, 'entries': entries_out}
+                if is_overhaul:
+                    tbl_obj['overhaul'] = True
                 if slot_key_modules:
                     tbl_obj['key_modules'] = slot_key_modules
                 dlc_tables_out[slot] = tbl_obj
 
             table_type = (
-                'unlocalized' if is_unlocalized
+                'official_overhaul' if is_overhaul
+                else 'unlocalized' if is_unlocalized
                 else 'official_fix' if counts['fix_keys'] or counts['stock_corrected']
                 else 'official_stale' if counts['pending'] > 0
                 else 'official_ok'

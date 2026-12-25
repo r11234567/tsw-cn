@@ -10,7 +10,7 @@ CONTEXT_MAX_BATCH_CHARS = 3800  # 语境优先模式每批最大字符数
 CALIBRATE = False  # 首次可设 True 比较实际吞吐，测速消耗 CU
 COMPARE_QUANTS = False  # 额外下载并测速 Q4、Q5、Q5 XL，耗时较长
 CU_PER_HOUR = 0.0  # 可填写当前 Colab 实际每小时用量，0 表示不估算
-USE_OFFICIAL_EXAMPLES = True
+USE_OFFICIAL_EXAMPLES = False  # False(推荐): V9 语境优先与角色专属范例已取代 DTG 官中风格示例
 WEB_LOOKUP = True  # True(推荐): 每条线/每台车翻前自动联网检索维基/铁路术语并生成单包术语档案 (library/dossiers/)
 WEB_LIMIT = 12
 REVIEW_ONLY = False  # 断线续审时设为 True，运行 1、2、3、5b，跳过 4 和 5a
@@ -20,7 +20,7 @@ INPUT_ZIP = 'AUTO_LATEST'  # 'AUTO_LATEST' 或文件名（例如 'TSW7-Full-Inpu
 # --- 历史译文复用与重译控制 ---
 REUSE_DRIVE_TM = False  # V9 语境优先模式默认隔离旧碎片缓存，同一 RUN_TAG 可断线续跑
 AUTO_HEAL_DRIVE_TM = True  # True: 自动核对 Drive 缓存，剔除并重译截断/漏数字/专名误译等坏条目
-REUSE_OFFICIAL_TM = True  # True: 仅复用游戏官方自带简中站名/精确文本（受 OFFICIAL_MEM_CAB_OVERRIDE 约束）
+REUSE_OFFICIAL_TM = False  # False(推荐): 禁用官中记忆直接跳过 AI，避免 DTG 机翻混入（即使手动开启也绝不覆盖自建词典）
 USE_GLOSSARY_EXACT = True  # True: 与官方记忆无冲突的术语表整句命中直接复用
 USE_IMPORTED_PAKS = False  # True: 自动读取 Drive imports/ 里上传的任意 .pak 并按原文哈希校验拼装
 FORCE_RETRANSLATE_PAKS = []  # 当 REUSE_DRIVE_TM=True 时生效，如 ['Neckartalbahn'] 或 ['ALL']
@@ -29,6 +29,7 @@ RUN_TAG = ('studio-v9-ctx-' if CONTEXT_FIRST_MODE else 'studio-v8-') + (L4_QUANT
 
 # --- 删除/清理与增量拼接 ---
 EXCLUDE_DLC_PAKS = []  # 打包时排除指定 DLC，例如 ['RivieraLine']
+OVERHAUL_OFFICIAL_PAKS = []  # 指定强制全量重译覆盖的官中 DLC 包名（独立输出 TSW7-ZH-OfficialOverhaul_P.pak，可随时卸载）
 EXCLUDE_MOD_PAKS = []  # 打包时排除指定 Mod
 INCLUDE_BINARY_PATCHES = True  # V4 ZIP 将梅德韦资产单独打包，可独立卸载
 PRUNE_LIBRARY_TO_CURRENT = False  # True: 打包前自动备份并清理 ai_tm.jsonl 中已不在当前输入包里的旧条目（安全拦截：仅在 full + all 模式下生效）
@@ -1050,14 +1051,9 @@ def resolve_glossary_and_terms(
             continue
         if _blocked_pair(en_s, zh_s):
             continue
-        off_zh = official_mem.get(text_sha16(en_s)) if (reuse_official_tm and official_mem) else None
-        if off_zh and _blocked_pair(en_s, off_zh):
-            off_zh = None
-        if off_zh and en_s not in override_keys and off_zh != zh_s + '站':
-            merged[en_s] = off_zh
-        else:
-            merged[en_s] = zh_s
-            exact_map[en_s] = zh_s
+        # Curated glossary.csv ALWAYS takes precedence over official_mem (never let DTG official TM overwrite glossary)
+        merged[en_s] = zh_s
+        exact_map[en_s] = zh_s
 
     for source_dict in (base_curated, extra_overrides or {}, term_overrides):
         for en, zh in source_dict.items():
@@ -1780,12 +1776,10 @@ def compute_work_plan(
                         zh_hit, layer_hit = imported_text_mem[sid], 'imported_pak_mem'
                     elif use_imported_paks and not forced and sid in imported_full_sids:
                         layer_hit = 'imported_pak_key_covered'
-                    elif use_glossary_exact and not forced and src in scoped_cur_keys and src in scoped_exact_m and is_valid_translation(src, scoped_exact_m[src]):
+                    elif use_glossary_exact and not forced and (src in scoped_cur_keys or not is_ctx_cab) and src in scoped_exact_m and is_valid_translation(src, scoped_exact_m[src]):
                         zh_hit, layer_hit = scoped_exact_m[src], 'glossary_exact'
                     elif allow_official_hit and not forced and sid in local_mem and _tm_accepts(src, local_mem[sid], 'general') and not _official_is_station_suffixed(src, local_mem[sid], scoped_exact_m):
                         zh_hit, layer_hit = local_mem[sid], 'official_mem'
-                    elif use_glossary_exact and not forced and not is_ctx_cab and src in scoped_exact_m and is_valid_translation(src, scoped_exact_m[src]):
-                        zh_hit, layer_hit = scoped_exact_m[src], 'glossary_exact'
                     else:
                         form_zh = try_compose_formation(src, scoped_exact_m)
                         if form_zh and _tm_accepts(src, form_zh, 'general'):
@@ -4826,7 +4820,9 @@ def pack_outputs(
     built = []
     # 1. DLC PAK
     if scope in ('all', 'dlc') and bundle_mode in ('full', 'dlc') and dlc_tables:
+        overhaul_paks = {p.strip().lower() for p in (globals().get('OVERHAUL_OFFICIAL_PAKS') or ()) if isinstance(p, str) and p.strip()}
         dlc_resources = {}
+        overhaul_resources = {}
         for slot, tbl in dlc_tables.items():
             pak_name = tbl['pak']
             if pak_is_excluded(pak_name, excl_dlc):
@@ -4834,7 +4830,10 @@ def pack_outputs(
             entries = {}
             for key, h, literal, sid in tbl['entries']:
                 entries[key] = (h, pick_text(slot, key, literal, sid, pak_name, h, 'dlc'))
-            dlc_resources[slot] = entries
+            if tbl.get('overhaul') or (overhaul_paks and pak_is_excluded(pak_name, overhaul_paks)):
+                overhaul_resources[slot] = entries
+            else:
+                dlc_resources[slot] = entries
         if missing_total and not allow_partial:
             write_fallback()
             raise RuntimeError(f'DLC 仍有 {missing_total} 条未翻译，且 ALLOW_PARTIAL_PACK=False。请重跑第 5 节。')
@@ -4869,6 +4868,8 @@ def pack_outputs(
         separate = bool(globals().get('SEPARATE_ASSETS', False))
         if dlc_resources or (dlc_extra and not separate):
             built.append(build_pak_from_resources('TSW7-ZH-DLC.pak', dlc_resources, repak_bin, extra_files=None if separate else dlc_extra or None))
+        if overhaul_resources:
+            built.append(build_pak_from_resources('TSW7-ZH-OfficialOverhaul_P.pak', overhaul_resources, repak_bin))
         if separate and dlc_extra:
             built.append(build_pak_from_resources('TSW7-ZH-Assets.pak', {}, repak_bin, extra_files=dlc_extra))
 
