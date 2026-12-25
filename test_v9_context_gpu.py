@@ -585,6 +585,92 @@ class V9ContextAndGpuTests(unittest.TestCase):
         # 5) Japanese station names with 和 (浦和/昭和/etc.) pass mode='station'
         self.assertEqual(text_ops.hard_rejection_reasons('Urawa Station', '浦和站', mode='station'), [])
 
+    def test_v924_bisect_minibatch_preserves_single_retry_and_kv_locality(self):
+        """V9.2.4: 2-4 failed rows mini-batch retry still allows single-item rescue;
+        Pass-2 interleaves short+long per pak; L4 31B caps at 4 slots; cross-dict terms harmonized.
+        """
+        import ast
+        import types
+
+        rt_src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
+        # 1) translate_with_bisect: 4 rows where id2 fails once and id3 fails twice must rescue id3 via single-item retry
+        self.assertNotIn("retry=False,depth=globals().get('MAX_RETRY_DEPTH',3)", rt_src)
+        self.assertIn("retry=True,depth=depth+1,temperature=0.3", rt_src)
+
+        class _FakeReqErr(Exception):
+            pass
+
+        class _FakeHTTPError(_FakeReqErr):
+            def __init__(self, status_code=500):
+                self.response = types.SimpleNamespace(status_code=status_code)
+
+        fake_requests = types.SimpleNamespace(HTTPError=_FakeHTTPError, RequestException=_FakeReqErr)
+        attempts = {'id1': 0, 'id2': 0, 'id3': 0, 'id4': 0}
+        seen_calls = []
+
+        def fake_llm_translate_batch(payloads, system_prompt, endpoint_url, model_name, req_headers,
+                                     temperature=0.1, user_prefix=''):
+            batch_ids = [r['id'] for r in payloads]
+            seen_calls.append((tuple(batch_ids), temperature))
+            out = {}
+            for pos, k in enumerate(batch_ids):
+                attempts[k] += 1
+                # id2 fails 1st attempt; id3 fails 1st & 2nd attempts, passes on 3rd (single-item rescue)
+                if k == 'id2' and attempts[k] == 1:
+                    continue
+                if k == 'id3' and attempts[k] <= 2:
+                    continue
+                out[pos] = f'译_{k}'
+            return out
+
+        exec_ns = {
+            'requests': fake_requests,
+            '_request_state': types.SimpleNamespace(),
+            '_failure_log': lambda *a, **kw: None,
+            'llm_translate_batch': fake_llm_translate_batch,
+            'MAX_RETRY_DEPTH': 3,
+            'MAX_BATCH_CHARS': 1200,
+            'API_CLIENT': None,
+        }
+        tree = ast.parse(rt_src)
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name in ('translate_with_bisect', 'detect_gpu_tier'):
+                exec(compile(ast.Module(body=[node], type_ignores=[]), 'colab_runtime.py', 'exec'), exec_ns)
+
+        res = exec_ns['translate_with_bisect'](
+            ['id1', 'id2', 'id3', 'id4'],
+            lambda item_id, pos: ({'id': item_id, 'src': f'src_{item_id}'}, {}),
+            lambda item_id, zh, tok: zh if zh else None,
+            'sys', 'http://local', 'm', {},
+        )
+        self.assertEqual(res, {'id1': '译_id1', 'id2': '译_id2', 'id3': '译_id3', 'id4': '译_id4'})
+        self.assertIn((('id2', 'id3'), 0.3), seen_calls)
+        self.assertIn((('id3',), 0.35), seen_calls)
+
+        # 2) Pass-2 review batches group short + long per pak for KV prefix cache locality
+        self.assertIn('for pak_n in dict.fromkeys(list(short_by_pak) + list(long_by_pak)):', rt_src)
+
+        # 3) L4 max_slots_31b == 4 and dead f16 KV branch removed
+        spec_l4 = exec_ns['detect_gpu_tier']('NVIDIA L4', 22500)
+        self.assertEqual(spec_l4['max_slots_31b'], 4)
+        self.assertNotIn("if kv_type == 'f16':", rt_src)
+
+        # 4) Cross-dictionary consistency: Northampton/Southampton -> 敦, Brake Pipe -> 列车管, Automatic Brake -> 自动制动, Cut-In -> 投入
+        uk = json.loads((ROOT / 'dictionaries' / 'L2_region' / 'uk.json').read_text(encoding='utf-8'))
+        us = json.loads((ROOT / 'dictionaries' / 'L2_region' / 'us.json').read_text(encoding='utf-8'))
+        curated = json.loads((ROOT / 'curated_overrides.json').read_text(encoding='utf-8'))
+        glossary = (ROOT / 'glossary.csv').read_text(encoding='utf-8')
+        rail_tsv = (ROOT / 'dictionaries' / 'rail_terms.tsv').read_text(encoding='utf-8')
+        self.assertEqual(uk['Northampton'], '北安普敦')
+        self.assertEqual(uk['Northampton Depot'], '北安普敦动车段')
+        self.assertEqual(uk['Southampton M.C.T.'], '南安普敦海运集装箱码头')
+        self.assertEqual(curated['Southampton M.C.T.'], '南安普敦海运集装箱码头')
+        self.assertIn('station\tNorthampton\t北安普敦', rail_tsv)
+        self.assertEqual(us['Brake Pipe'], '列车管')
+        self.assertEqual(us['Automatic Brake'], '自动制动')
+        self.assertEqual(us['Cut-In'], '投入')
+        self.assertIn('Cut-In,投入', glossary)
+
 
 if __name__ == '__main__':
     unittest.main()

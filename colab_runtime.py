@@ -345,7 +345,7 @@ def detect_gpu_tier(gpu_name: str, free_mib: int, *, requested_tier: str = 'auto
             'auto_quant_27b': None,
             'auto_quant_31b': 'IQ4_XS',
             'max_slots_27b': 6,
-            'max_slots_31b': 6,
+            'max_slots_31b': 4,
             'ctx_batch_rows': 40,
             'ctx_max_chars': 3800,
             'fallback_main': None,
@@ -2560,7 +2560,7 @@ def translate_with_bisect(
         # A handful of rejected rows can be corrected together, without a binary retry tree.
         answers.update(translate_with_bisect(
             missing,build_row_fn,validate_fn,system_prompt,endpoint_url,model_name,req_headers,
-            retry=False,depth=globals().get('MAX_RETRY_DEPTH',3),temperature=0.3,
+            retry=True,depth=depth+1,temperature=0.3,
             prompt_extra=prompt_extra,feedback_fn=feedback_fn,retry_feedback=retry_feedback,user_prefix=user_prefix))
     elif len(missing) > 1:
         mid = len(missing) // 2
@@ -3994,10 +3994,11 @@ def run_ai_review(
             else:
                 short_by_pak[pak_n].append(w)
         batches = []
-        for pak_wids in short_by_pak.values():
-            batches.extend(make_batches(pak_wids, _rev_row, r_batch, max_chars=4800 if compact else 1400))
-        for pak_wids in long_by_pak.values():
-            batches.extend(make_batches(pak_wids, _rev_row, min(5, r_batch), max_chars=3200 if compact else 1400))
+        for pak_n in dict.fromkeys(list(short_by_pak) + list(long_by_pak)):
+            if short_by_pak.get(pak_n):
+                batches.extend(make_batches(short_by_pak[pak_n], _rev_row, r_batch, max_chars=4800 if compact else 1400))
+            if long_by_pak.get(pak_n):
+                batches.extend(make_batches(long_by_pak[pak_n], _rev_row, min(5, r_batch), max_chars=3200 if compact else 1400))
         try:
             if r_thinking_on and batches:
                 _rev_worker(batches[0])
@@ -4276,14 +4277,6 @@ def start_llama_server(
                         '-b', b_hi if (tier in ('G4', 'A100') or n >= 2) else b_lo,
                         '-ub', ub_hi if (tier in ('G4', 'A100') or n >= 2) else ub_lo]
                 profiles.append((f'{tier}-27B-{q}-NP{n}-C{total_ctx}', args, n))
-            if kv_type == 'f16':
-                # Fallback to q8_0 KV on G4 before dropping quantization
-                for n in (max(2, cap // 2), 1):
-                    total_ctx = ctx_per_slot * n
-                    profiles.append((f'{tier}-27B-{q}-NP{n}-Q8KV', [
-                        '--no-mmproj', '--cache-ram', str(cache_ram_mib),
-                        '-np', str(n), '-c', str(total_ctx), '-ctk', 'q8_0', '-ctv', 'q8_0', '-fa', fa_val,
-                        '-b', b_hi, '-ub', ub_hi], n))
             if ctx_mode and ctx_per_slot > 4096:
                 profiles.append((f'{tier}-27B-{q}-NP1-C6144', [
                     '--no-mmproj', '--cache-ram', str(cache_ram_mib),

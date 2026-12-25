@@ -1965,7 +1965,7 @@ class StudioTests(unittest.TestCase):
             self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['Grampus - Medway Valley Line'], '格兰普斯道砟车 - 梅德韦河谷线')
             self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['FKA'], 'FKA')
             self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['M.C.T.'], '海运集装箱码头')
-            self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['Southampton M.C.T.'], '南安普顿海运集装箱码头')
+            self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['Southampton M.C.T.'], '南安普敦海运集装箱码头')
             self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['Timetable'], '时刻表')
 
             _, compiled_fka = ns['resolve_glossary_and_terms']({}, {})

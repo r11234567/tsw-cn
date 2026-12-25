@@ -215,9 +215,9 @@ class Modes(unittest.TestCase):
         commands.clear()
         name, slots = ns['start_llama_server']('gemma4-31b', parallel_slots=6)
         self.assertIn('gemma-4-31B-it-IQ4_XS.gguf', name)
-        self.assertEqual(slots, 4)
+        self.assertEqual(slots, 2)
         self.assertEqual([(cmd[cmd.index('-np')+1],cmd[cmd.index('-c')+1]) for cmd in commands],
-                         [('6','24576'), ('5','20480'), ('4','16384')])
+                         [('4','16384'), ('3','12288'), ('2','8192')])
         self.assertEqual(ns['_ensure_hf_gguf'].call_count,2)
 
     def test_titles_across_packages_and_context(self):
