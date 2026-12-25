@@ -313,7 +313,16 @@ _ACRONYM_STOP = {
     'BACK','EXIT','SAVE','LOAD','PLAY','PAUSE','SKIP','DONE','VIEW','HELP','INFO','SHOW','HIDE',
     'MOVE','TURN','PUSH','PULL','LEFT','DOWN','FULL','HALF','FAST','SLOW','HIGH','LOW','MAIN',
     'MODE','TYPE','NAME','TIME','DATE','PAGE','LIST','ITEM','TEXT','LINE','DOOR','LAMP','BELL',
-    'HORN','GEAR','CREW','RAIL','YARD','PORT','WEST','EAST','NORTH','SOUTH',
+    'HORN','GEAR','CREW','RAIL','YARD','PORT','WEST','EAST','NORTH','SOUTH','CANCEL',
+}
+_DOSSIER_TERM_STOPWORDS = {
+    'on', 'off', 'set', 'high', 'low', 'fast', 'slow', 'hold', 'both', 'normal',
+    'car', 'coach', 'sand', 'blind', 'active', 'volume', 'forward', 'reverse',
+    'cabin', 'isolated', 'released', 'intermittent', 'energised', 'open', 'close',
+    'northern', 'neutral', 'couple',
+    'jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec',
+    'bright', 'lap', 'junction', 'proceed', 'approach', 'clearance',
+    'guard', 'possession', 'portal', 'summit', 'helper', 'manifest',
 }
 _WIKI_RAIL_RE = re.compile(
     r'\b(?:rail|railway|railroad|train|locomotive|station|depot|yard|siding|junction|signal|signalling|'
@@ -576,7 +585,7 @@ def build_pak_dossier(
                 term_pool[orig_k.casefold()] = (orig_k, clean_val)
     if locked_terms:
         for k, v in locked_terms.items():
-            if k and v:
+            if k and v and k.strip().casefold() not in _DOSSIER_TERM_STOPWORDS:
                 term_pool[k.casefold()] = (k, v)
     term_pats = [
         (orig_k, meaning, re.compile(r'(?<!\w)' + re.escape(orig_k) + r'(?!\w)', re.I))

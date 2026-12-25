@@ -1113,12 +1113,12 @@ def audit_translation(source: str, target: str) -> list[str]:
         'SPAD', 'PBC', 'EASS', 'PTT', 'DPTS', 'MLA', 'PZB', 'LZB', 'Sifa', 'SIFA',
         'Indusi', 'MIREL', 'MCB', 'NBÜ', 'CSS', 'LSL', 'VZ', 'ATB', 'ZUB',
         'AFB', 'KVB', 'TVM', 'VACMA', 'ATS', 'ATS-P', 'ATS-S', 'ACSES', 'ATC', 'PTC', 'Integra-Signum', 'Signum',
-        'ZMS', 'ZWS', 'MFA', 'DMSL', 'LVZ', 'TRS', 'BNSF', 'DRS', 'JNA', 'DIRFT',
+        'ZMS', 'ZWS', 'MFA', 'DMSL', 'LVZ', 'TRS', 'BNSF', 'DRS', 'JNA', 'DIRFT', 'ČKD',
         'BoBo', 'CoCo', 'Wascosa', 'VTG', 'ERMEWA', 'GATX', 'Dako', 'Nacco', 'Touax',
     }
     _unit_reading = bool(
         re.fullmatch(
-            r'(?:[+-]?\d+(?:[.,]\d+)?|\{[A-Za-z0-9_]+\})\s*(?:°C|°F|℃|bar|km/h|mph|kph|kN|kV|kW|MW|Hz|psi|rpm|mm|cm|m|t|%)',
+            r'(?:[+-]?\d+(?:[.,]\d+)?|\{[A-Za-z0-9_]+\})\s*(?:°C|°F|℃|\b[CF]\b|bar|km/h|mph|kph|kN|kV|kW|MW|Hz|psi|rpm|mm|cm|m|t|%)',
             t_stripped, re.I,
         )
         or re.fullmatch(r'[A-Za-z]{1,3}\s*[=<>]=?\s*[+-]?\d+(?:[.,]\d+)?', t_stripped)
@@ -1137,6 +1137,7 @@ def audit_translation(source: str, target: str) -> list[str]:
         or all(tok in _VERBATIM_RAIL_TOKENS for tok in t_stripped.split())
         or (any(tok in _VERBATIM_RAIL_TOKENS for tok in t_stripped.split())
             and all(tok in _VERBATIM_RAIL_TOKENS or re.fullmatch(r'(?:\d+(?:[.,]\d+)?(?:k?V|m?A|k?Hz|km/h|mph|bar|psi|kW|MW|m|km|%|°C)?|V[=<>]\d+|km/h|mph|kV|Hz|bar|psi)', tok, re.I) for tok in t_stripped.split()))
+        or re.fullmatch(r'(?:[A-Z][a-z]{1,2}\s?\d{2,4}|![A-Z]{2,5})', t_stripped)
         or re.fullmatch(r'(?:SJ|SO|SP)\s?\d{5,7} \d{5,7}', t_stripped)))
     if t_stripped == source.strip() and is_translatable(source) and not verbatim_exempt:
         issues.append('untranslated')
@@ -1437,12 +1438,21 @@ def _load_routes_countries() -> dict[str, str]:
     return out
 
 
+def _normalize_pak_lookup_key(pak: str) -> str:
+    s = str(pak or '').strip().lower()
+    if s.startswith('ts2prototype-windowsnoeditor-'):
+        s = s[len('ts2prototype-windowsnoeditor-'):]
+    if s.endswith('.pak'):
+        s = s[:-4]
+    return s
+
+
 def infer_pak_region_context(paks: list[str], namespace: str = '') -> tuple[str, str, str]:
     """Infer (region, ctx_domain, ctx_label) from pak names and optional locres namespace."""
     routes_map = _load_routes_countries()
     region = ''
     for pk in (paks or ()):
-        hit = routes_map.get(str(pk or '').strip().lower())
+        hit = routes_map.get(_normalize_pak_lookup_key(pk))
         if hit:
             region = hit
             break

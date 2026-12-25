@@ -1017,7 +1017,9 @@ _PROMPT_TERM_STOPWORDS = {
     'car', 'coach', 'sand', 'blind', 'active', 'volume', 'forward', 'reverse',
     'cabin', 'isolated', 'released', 'intermittent', 'energised', 'open', 'close',
     'northern', 'neutral', 'couple',
-    'may', 'mar', 'apr', 'bright', 'lap', 'junction', 'proceed', 'approach', 'clearance',
+    'jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec',
+    'bright', 'lap', 'junction', 'proceed', 'approach', 'clearance',
+    'guard', 'possession', 'portal', 'summit', 'helper', 'manifest',
 }
 
 
@@ -1327,7 +1329,13 @@ def _reference(rec):
         role = rec.get('role') or infer_text_role(src, rec.get('slot', ''), rec.get('ns', ''))
         paks = rec.get('paks') or ()
         _rc = globals().get('META', {}).get('routes', {}).get('countries', {})
-        _c_hit = next((_rc[pk] for pk in paks if pk in _rc), '')
+        _rc_l = {str(k).strip().lower(): v for k, v in _rc.items()} if _rc else {}
+        _c_hit = ''
+        for pk in paks:
+            _pk_n = str(pk or '').strip().lower().removeprefix('ts2prototype-windowsnoeditor-').removesuffix('.pak')
+            if _pk_n in _rc_l:
+                _c_hit = _rc_l[_pk_n]
+                break
         if _c_hit:
             region = 'de_at' if str(_c_hit).lower() in ('de', 'at', 'de_at') else str(_c_hit).lower()
         else:
@@ -2386,6 +2394,15 @@ def _response_status(content, finish):
             _request_state.status = 'malformed_json'
 
 
+def _estimate_prompt_tokens(text: str) -> int:
+    """Conservative token estimate distinguishing CJK/non-ASCII (~0.85 tok/char) from ASCII (~0.35 tok/char)."""
+    if not text:
+        return 0
+    non_ascii = sum(1 for ch in text if ord(ch) > 127)
+    ascii_cnt = len(text) - non_ascii
+    return int(non_ascii * 0.85 + ascii_cnt * 0.35) + 1
+
+
 def llm_translate_batch(
     items: list[dict],
     system_prompt: str,
@@ -2409,7 +2426,7 @@ def llm_translate_batch(
     max_tok_cap = 6144 if globals().get('CONTEXT_FIRST_MODE') else 2800
     _active_slot_ctx = int(globals().get('ACTIVE_SLOT_CTX') or 0)
     if _active_slot_ctx > 0:
-        _est_in = int(len(system_prompt) * 0.45 + len(user_content) * 0.5) + 256
+        _est_in = _estimate_prompt_tokens(system_prompt) + _estimate_prompt_tokens(user_content) + 256
         max_tok_cap = min(max_tok_cap, max(384, _active_slot_ctx - _est_in - 128))
     payload = {
         'model': model_name,
@@ -3074,13 +3091,15 @@ def execute_translation_plan(
                     (region, pak_name), pak_wids = item
                     pak_sources = [strings[item_meta[w][0]]['s'] for w in pak_wids]
                     _, _, scoped_ovr_p, _ = plan['scope_bundle_for'](region, pak_name)
+                    _user_ovr_k = {k.strip() for k in (globals().get('TERM_OVERRIDES') or {}) if str(k).strip()}
+                    _dossier_locked = {k: v for k, v in scoped_ovr_p.items() if k.strip().lower() not in _PROMPT_TERM_STOPWORDS or k.strip() in _user_ovr_k}
                     if callable(dossier_fn):
                         return (region, pak_name), dossier_fn(
                             pak_name,
                             region,
                             pak_sources,
                             station_map=stage1_sta.get(pak_name, {}),
-                            locked_terms=scoped_ovr_p,
+                            locked_terms=_dossier_locked,
                             cache_dir=dossiers_dir,
                             online=bool(globals().get('WEB_LOOKUP', False)),
                             limit=int(globals().get('WEB_LIMIT', 12)),
@@ -3195,10 +3214,11 @@ def execute_translation_plan(
                     extra_mod_stations: dict[str, str] = {}
                     if full_sta_map:
                         mod_joined = '\n'.join(strings[item_meta[w][0]]['s'] for w in mod_wids)
+                        mod_joined_l = mod_joined.lower()
                         for s_en, s_zh in full_sta_map.items():
                             if s_en in dossier_top_stations or not s_en or not s_zh:
                                 continue
-                            if s_en in mod_joined and re.search(r'(?<!\w)' + re.escape(s_en) + r'(?!\w)', mod_joined):
+                            if s_en.lower() in mod_joined_l and re.search(r'(?<!\w)' + re.escape(s_en) + r'(?!\w)', mod_joined, re.I):
                                 extra_mod_stations[s_en] = s_zh
                                 if len(extra_mod_stations) >= 30:
                                     break
@@ -3439,17 +3459,37 @@ def _compact_review_results(content, size, *, allow_truncated: bool = False):
     except json.JSONDecodeError:
         if not allow_truncated:
             raise
-        # Salvage already-closed "<id>": [...] entries before the truncation cut point
+        # Sequentially decode top-level "<id>": [...] pairs from the opening '{' so escaped quotes inside values cannot spoof keys
         recovered = []
         dec = json.JSONDecoder()
-        for m in re.finditer(r'"(\d+)"\s*:\s*\[', cleaned):
-            key = m.group(1)
-            try:
-                val, _end = dec.raw_decode(cleaned, m.end() - 1)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(val, list):
-                recovered.append((key, val))
+        n_cl = len(cleaned)
+        pos = cleaned.find('{')
+        if pos != -1:
+            pos += 1
+            while pos < n_cl:
+                while pos < n_cl and cleaned[pos] in ' \t\r\n,':
+                    pos += 1
+                if pos >= n_cl or cleaned[pos] == '}':
+                    break
+                if cleaned[pos] != '"':
+                    break
+                try:
+                    key, pos = dec.raw_decode(cleaned, pos)
+                except json.JSONDecodeError:
+                    break
+                while pos < n_cl and cleaned[pos] in ' \t\r\n':
+                    pos += 1
+                if pos >= n_cl or cleaned[pos] != ':':
+                    break
+                pos += 1
+                while pos < n_cl and cleaned[pos] in ' \t\r\n':
+                    pos += 1
+                try:
+                    val, pos = dec.raw_decode(cleaned, pos)
+                except json.JSONDecodeError:
+                    break
+                if isinstance(key, str) and isinstance(val, list):
+                    recovered.append((key, val))
         pairs = tuple(recovered)
     if not isinstance(pairs, tuple):
         return {}
@@ -3534,6 +3574,10 @@ def llm_review_batch(
         temp = 0.15 if temperature is None else temperature
         tp = top_p
         max_toks = 1536 if compact else min(2800, max(1200, len(user_content) * 2 + 600))
+    _active_slot_ctx = int(globals().get('ACTIVE_SLOT_CTX') or 0)
+    if _active_slot_ctx > 0:
+        _est_in = _estimate_prompt_tokens(system_prompt) + _estimate_prompt_tokens(user_content) + 256
+        max_toks = min(max_toks, max(384, _active_slot_ctx - _est_in - 128))
 
     payload = {
         'model': model_name,
@@ -3954,10 +3998,12 @@ def run_ai_review(
             for (reg_n, pak_n), pak_wids in cands_by_pak.items():
                 pak_sources = [strings[item_meta[w][0]]['s'] for w in pak_wids]
                 _, _, scoped_ovr_p, _ = plan['scope_bundle_for'](reg_n, pak_n)
+                _user_ovr_k = {k.strip() for k in (globals().get('TERM_OVERRIDES') or {}) if str(k).strip()}
+                _dossier_locked = {k: v for k, v in scoped_ovr_p.items() if k.strip().lower() not in _PROMPT_TERM_STOPWORDS or k.strip() in _user_ovr_k}
                 dos = dossier_fn(
                     pak_n, reg_n, pak_sources,
                     station_map=stage1_sta.get(pak_n, {}),
-                    locked_terms=scoped_ovr_p,
+                    locked_terms=_dossier_locked,
                     cache_dir=dossiers_dir,
                     online=False,
                     save_cache=False,

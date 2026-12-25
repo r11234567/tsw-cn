@@ -748,6 +748,69 @@ class V9ContextAndGpuTests(unittest.TestCase):
         self.assertNotIn('no_han', text_ops.audit_translation('GSMR', 'GSM-R'))
         self.assertNotIn('no_han', text_ops.audit_translation('Sifa 203V', 'Sifa 203V'))
 
+    def test_v926_deep_boundary_fixes(self):
+        """V9.2.6: dossier stopword filtering, TS2Prototype prefix stripping in routes.json lookup,
+        CJK token estimator + Pass-2 ACTIVE_SLOT_CTX cap, full month/ambiguous stopwords,
+        sequential compact JSON truncation salvage, CANCEL stopword, and residual no_han codes.
+        """
+        import ast
+        from collections import Counter
+        import reference_pass
+        import text_ops
+        import eval.score_golden as score_golden
+
+        # 1) build_pak_dossier filters stopwords so May/Junction/Proceed/Approach never leak into System Prompt
+        us_dict = json.loads((ROOT / 'dictionaries' / 'L2_region' / 'us.json').read_text(encoding='utf-8'))
+        l1_dict = json.loads((ROOT / 'dictionaries' / 'L1_global.json').read_text(encoding='utf-8'))
+        merged_raw = {**l1_dict, **us_dict}
+        dos = reference_pass.build_pak_dossier(
+            'CajonPass', 'us',
+            ['You may proceed past the junction in May with bright clearance and lap the brake pipe.'],
+            locked_terms=merged_raw, online=False, save_cache=False,
+        )
+        dos_terms = dos.get('terms') or {}
+        for bad in ('May', 'Mar', 'Apr', 'Bright', 'Lap', 'Junction', 'Proceed', 'Approach', 'Clearance'):
+            self.assertNotIn(bad, dos_terms)
+        self.assertEqual(dos_terms.get('Brake Pipe'), '列车管')
+
+        # 2) routes.json lookup strips TS2Prototype-WindowsNoEditor- prefix and .pak suffix
+        self.assertEqual(text_ops.infer_pak_region_context(['TS2Prototype-WindowsNoEditor-AiredaleWharfedaleLines.pak'])[0], 'uk')
+        self.assertEqual(text_ops.infer_pak_region_context(['TS2Prototype-WindowsNoEditor-EastCoastMainline'])[0], 'uk')
+        self.assertEqual(text_ops.infer_pak_region_context(['TS2Prototype-WindowsNoEditor-BremenOldenburg.pak'])[0], 'de_at')
+
+        # 3) All 12 months + high-ambiguity single words blocked from substring matching
+        matcher_uk = score_golden.build_prod_matcher_for('uk', 'WCMLSouth')
+        hits = matcher_uk('Guard the manifest at the summit portal in Jan Feb Jun Jul Aug Sep Oct Nov Dec before possession.')
+        for w in ('Guard', 'Manifest', 'Summit', 'Portal', 'Possession', 'Jan', 'Feb', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'):
+            self.assertNotIn(w, hits)
+
+        # 4) CJK-aware token estimator & sequential compact JSON salvage ignoring spoofed inner key
+        rt_src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
+        exec_ns = {'re': __import__('re'), 'json': json, 'Counter': Counter}
+        tree = ast.parse(rt_src)
+        for node in tree.body:
+            if (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+                    and node.targets[0].id in ('_THINK_BLOCK_RE', '_GEMMA_THINK_BLOCK_RE', '_CODE_FENCE_RE')):
+                exec(compile(ast.Module(body=[node], type_ignores=[]), 'colab_runtime.py', 'exec'), exec_ns)
+            elif isinstance(node, ast.FunctionDef) and node.name in (
+                '_estimate_prompt_tokens', '_strip_thinking_and_fence', '_compact_review_results'
+            ):
+                exec(compile(ast.Module(body=[node], type_ignores=[]), 'colab_runtime.py', 'exec'), exec_ns)
+        # 8000 pure CJK chars should estimate >= 6000 tokens (not ~3600)
+        self.assertGreaterEqual(exec_ns['_estimate_prompt_tokens']('铁' * 8000), 6000)
+        # Escaped \"1\":[123] inside string value must NOT spoof duplicate key '1'
+        tricky = '{"0":["保留\\"1\\":[123]原样","测试"],"1":["OK"],"2":["截断'
+        salvaged = exec_ns['_compact_review_results'](tricky, 3, allow_truncated=True)
+        self.assertEqual(salvaged[0]['zh'], '保留"1":[123]原样')
+        self.assertEqual(salvaged[1], {'ok': True, 'zh': '', 'note': ''})
+
+        # 5) CANCEL filtered in DE acronym lookup; residual no_han codes exempted
+        plan_de = {'individual_queue': ['w1'], 'item_meta': {'w1': ('s1', 'Neckartalbahn', 'de_at')}}
+        res_de = reference_pass.extract_unknown_route_terms(plan_de, {'s1': {'s': 'CANCEL XYZZ'}}, min_freq=1)
+        self.assertNotIn('CANCEL', {r['term'] for r in res_de.get('Neckartalbahn', [])})
+        for code in ('Zg102', 'Gs 216', 'Kbs 442', 'ČKD', '21 C', '!DOB'):
+            self.assertNotIn('no_han', text_ops.audit_translation(code, code), code)
+
 
 if __name__ == '__main__':
     unittest.main()
