@@ -3763,7 +3763,7 @@ def run_ai_review(
                 _request_state.reject = 'marker_restore'
                 return None
             fixed = normalize_zh_punctuation(src, fixed)
-            if fixed.strip() == cur_raw.strip():
+            if fixed.strip() == cur_raw.strip() or re.sub(r'\s+', '', fixed) == re.sub(r'\s+', '', cur_raw):
                 return {'ok': True, 'zh': cur_raw, 'note': ''}
             issues = set(audit_translation(src, fixed))
             if not re.search(r'[（(]', src) and re.search(r'[（(][^（）()]*[\u3400-\u9fff][^（）()]*[）)]',fixed):

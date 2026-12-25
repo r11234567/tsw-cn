@@ -134,10 +134,15 @@ def is_passthrough_code(source: str) -> bool:
     return False
 
 
+_UE_INTERNAL_ID_RE = re.compile(r'^(?:NewEnumerator\d+|(?:BP|Default__|ST|Enum)_[A-Za-z0-9_]+)$')
+
+
 def is_translatable(source: str, is_mod: bool = False) -> bool:
     if not source:
         return False
     if len(source) > 3000:
+        return False
+    if _UE_INTERNAL_ID_RE.fullmatch(source.strip()):
         return False
     if is_mod and MOD_ID.search(source):
         return False
@@ -1070,8 +1075,15 @@ def audit_translation(source: str, target: str) -> list[str]:
     unchanged = t_stripped == source.strip()
     temp = re.fullmatch(r'(-?\d+(?:\.\d+)?)\s*°?[Cc]', source.strip())
     same_temp = temp and re.fullmatch(re.escape(temp[1])+r'\s*(?:℃|°C)', t_stripped)
+    _VERBATIM_RAIL_TOKENS = {
+        'Esc', 'BP', 'DRA', 'DSD', 'AWS', 'TPWS', 'ETCS', 'GSM-R', 'GSMR', 'ERTMS',
+        'SPAD', 'PBC', 'EASS', 'PTT', 'DPTS', 'MLA', 'PZB', 'LZB', 'Sifa', 'SIFA',
+        'AFB', 'KVB', 'TVM', 'ACSES', 'ATC', 'PTC', 'Wascosa', 'VTG', 'ERMEWA', 'GATX', 'Dako', 'Nacco', 'Touax',
+    }
     verbatim_exempt = same_temp or (unchanged and (
-        is_verbatim_exempt_vehicle_code(source) or t_stripped in {'Esc','BP','DRA','DSD','AWS','TPWS','ETCS','GSM-R','ERTMS'}
+        is_verbatim_exempt_vehicle_code(source)
+        or t_stripped in _VERBATIM_RAIL_TOKENS
+        or all(tok in _VERBATIM_RAIL_TOKENS for tok in t_stripped.split())
         or re.fullmatch(r'(?:SJ|SO|SP)\s?\d{5,7} \d{5,7}', t_stripped)))
     if t_stripped == source.strip() and is_translatable(source) and not verbatim_exempt:
         issues.append('untranslated')
@@ -1556,9 +1568,18 @@ def find_glossary_violations(source: str, target: str, terms: dict[str, str] | N
             continue
         zh_core = zh_s[:-1] if zh_s.endswith('站') and len(zh_s) >= 3 else zh_s
         if zh_core not in target:
+            en_cf = en_s.casefold()
             # Allow '牵引' when Throttle is used as traction power in verb phrases (e.g. increase/decrease the Throttle)
-            if en_s.casefold() == 'throttle' and zh_s == '牵引手柄' and '牵引' in target:
+            if en_cf == 'throttle' and zh_s == '牵引手柄' and '牵引' in target:
                 if re.search(r'\b(?:increase|decrease|reduce|apply|cut|close|shut|advance|notch)\b[^.!?]{0,24}\bthrottle\b', source, re.I):
+                    continue
+            # Exempt German town 'Brake (Unterweser)' / service endpoints and compound 'brake shoes' from bare Brake->制动
+            if en_cf == 'brake' and zh_s == '制动':
+                scrubbed = re.sub(r'\bBrake\s*\([^)]{2,24}\)|\bbrake\s+shoes?\b', '', source, flags=re.I)
+                if not re.search(r'(?<!\w)brake(?!\w)', scrubbed, re.I):
+                    continue
+                svc = decompose_service(source)
+                if svc and any(re.search(r'(?<!\w)Brake(?!\w)', svc.get(k, '')) for k in ('origin', 'destination')):
                     continue
             violations.append(f'{en_s}->{zh_s}')
     return violations
@@ -1592,6 +1613,10 @@ def review_regression_reasons(
             reasons.append('glossary_regressed')
     if re.search(r'\brelease\b', source, re.I) and '缓解' in old_zh and '缓解' not in new_zh and re.search(r'松开|释放|解除', new_zh):
         reasons.append('release_regressed')
+    if re.search(r'\brelease\s+valve\b', source, re.I) and '缓解阀' in old_zh and '排放阀' in new_zh:
+        reasons.append('release_valve_regressed')
+    if re.search(r'\bMCB\b', source) and '断路器' in old_zh and '主断路器' in new_zh and '主断路器' not in old_zh:
+        reasons.append('mcb_regressed')
     if re.search(r'\breverser\b', source, re.I) and '反向器' in old_zh and '换向器' in new_zh:
         reasons.append('reverser_regressed')
     if re.search(r'\bcab\b', source, re.I) and '驾驶室' in old_zh and '司机室' in new_zh:

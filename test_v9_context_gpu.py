@@ -266,6 +266,23 @@ class V9ContextAndGpuTests(unittest.TestCase):
             text_ops.find_glossary_violations('You can also use Right Bumper to decrease the Throttle', '你也可以使用右肩键降低牵引', {'Throttle': '牵引手柄'}),
             [],
         )
+        # UE internal enums are non-translatable; rail acronyms/brands are verbatim-exempt
+        self.assertFalse(text_ops.is_translatable('NewEnumerator0'))
+        self.assertFalse(text_ops.is_translatable('BP_TrainDoor_C'))
+        for tok in ('AWS TPWS', 'SPAD', 'PBC', 'Wascosa', 'GSMR'):
+            self.assertEqual(text_ops.audit_translation(tok, tok), [], tok)
+        # German town Brake (Unterweser) and compound 'brake shoes' do not trigger Brake->制动
+        self.assertEqual(
+            text_ops.find_glossary_violations('DGS (41357) Brake (Unterweser) to Štúrovo - Part 1', 'DGS (41357) 布雷克（下韦泽）至什图罗沃 - 第 1 部分', {'Brake': '制动'}),
+            [],
+        )
+        self.assertEqual(
+            text_ops.find_glossary_violations('Check if brake shoes are placed on the track.', '检查轨道上是否放置了止轮器。', {'Brake': '制动'}),
+            [],
+        )
+        # Review regression guards block MCB->主断路器 and Release Valve->排放阀
+        self.assertIn('mcb_regressed', text_ops.review_regression_reasons('Indusi MCB', 'Indusi 微型断路器', 'Indusi 主断路器'))
+        self.assertIn('release_valve_regressed', text_ops.review_regression_reasons('Dako LTR - Release Valve', 'Dako LTR - 缓解阀', 'Dako LTR - 排放阀'))
 
 
 if __name__ == '__main__':
