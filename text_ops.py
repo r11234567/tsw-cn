@@ -655,6 +655,7 @@ _ALLOW_PROSE_LATIN_LOWER = {w.lower() for w in {
     'Cemex', 'Crompton', 'Grampus', 'Buckeye', 'Oerlikon', 'Knorr', 'Westinghouse', 'Siemens', 'Alstom',
     'Bombardier', 'Hitachi', 'Stadler', 'Skoda', 'Škoda', 'Vossloh', 'Krauss-Maffei', 'BREL', 'Brush',
     'Dako', 'ČKD', 'CKD', 'Tatra', 'Cummins', 'Caterpillar', 'EMD', 'GEVO',
+    'Hp', 'Vr', 'Zs', 'Ks', 'Sh', 'Ne', 'Lf', 'Ra', 'Zp',
 }}
 
 
@@ -1078,6 +1079,7 @@ def audit_translation(source: str, target: str) -> list[str]:
     _VERBATIM_RAIL_TOKENS = {
         'Esc', 'BP', 'DRA', 'DSD', 'AWS', 'TPWS', 'ETCS', 'GSM-R', 'GSMR', 'ERTMS',
         'SPAD', 'PBC', 'EASS', 'PTT', 'DPTS', 'MLA', 'PZB', 'LZB', 'Sifa', 'SIFA',
+        'Indusi', 'MIREL', 'MCB', 'NBÜ', 'CSS', 'LSL', 'VZ', 'ATB', 'ZUB',
         'AFB', 'KVB', 'TVM', 'ACSES', 'ATC', 'PTC', 'Wascosa', 'VTG', 'ERMEWA', 'GATX', 'Dako', 'Nacco', 'Touax',
     }
     verbatim_exempt = same_temp or (unchanged and (

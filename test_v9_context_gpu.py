@@ -269,7 +269,7 @@ class V9ContextAndGpuTests(unittest.TestCase):
         # UE internal enums are non-translatable; rail acronyms/brands are verbatim-exempt
         self.assertFalse(text_ops.is_translatable('NewEnumerator0'))
         self.assertFalse(text_ops.is_translatable('BP_TrainDoor_C'))
-        for tok in ('AWS TPWS', 'SPAD', 'PBC', 'Wascosa', 'GSMR'):
+        for tok in ('AWS TPWS', 'SPAD', 'PBC', 'Wascosa', 'GSMR', 'Indusi', 'MIREL', 'MCB', 'NBÜ', 'CSS', 'LSL', 'ATB', 'ZUB'):
             self.assertEqual(text_ops.audit_translation(tok, tok), [], tok)
         # German town Brake (Unterweser) and compound 'brake shoes' do not trigger Brake->制动
         self.assertEqual(
@@ -283,6 +283,16 @@ class V9ContextAndGpuTests(unittest.TestCase):
         # Review regression guards block MCB->主断路器 and Release Valve->排放阀
         self.assertIn('mcb_regressed', text_ops.review_regression_reasons('Indusi MCB', 'Indusi 微型断路器', 'Indusi 主断路器'))
         self.assertIn('release_valve_regressed', text_ops.review_regression_reasons('Dako LTR - Release Valve', 'Dako LTR - 缓解阀', 'Dako LTR - 排放阀'))
+        # UK Class XX keeps Class prefix; new de_at/us terms pass audit_translation cleanly
+        uk = json.loads((ROOT / 'dictionaries' / 'L2_region' / 'uk.json').read_text(encoding='utf-8'))
+        de = json.loads((ROOT / 'dictionaries' / 'L2_region' / 'de_at.json').read_text(encoding='utf-8'))
+        us = json.loads((ROOT / 'dictionaries' / 'L2_region' / 'us.json').read_text(encoding='utf-8'))
+        self.assertEqual(uk['Class 805 AWC'], '阿万蒂西海岸 Class 805 动车组')
+        self.assertEqual(us['Ditch Lights'], '防撞灯')
+        self.assertEqual(us['Dynamic Braking'], '动力制动')
+        self.assertEqual(us['Autorack'], '汽车运输车')
+        for src_t, tgt_t in (('NBÜ', de['NBÜ']), ('FMZ', de['FMZ']), ('Hp 0', de['Hp 0']), ('CTC', us['CTC']), ('EOT', us['EOT'])):
+            self.assertEqual(text_ops.audit_translation(src_t, tgt_t), [], f'{src_t} -> {tgt_t}')
 
 
 if __name__ == '__main__':

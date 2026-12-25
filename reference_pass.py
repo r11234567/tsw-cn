@@ -578,7 +578,10 @@ def build_pak_dossier(
     budget = max(0, min(20, int(limit))) if online else 0
     if budget > 0:
         # Query local-language Wikipedia for pak/route name + strict proper-noun candidates (read-only background only)
-        pak_query = re.sub(r'([a-z])([A-Z])', r'\1 \2', pak).replace('_', ' ').strip()
+        pak_clean = re.sub(r'[_-]+v?\d+$', '', pak, flags=re.I)
+        pak_query = re.sub(r'([A-Z]+)([A-Z][a-z])', r'\1 \2', pak_clean)
+        pak_query = re.sub(r'([a-z])([A-Z])', r'\1 \2', pak_query)
+        pak_query = re.sub(r'([A-Za-z])(\d)', r'\1 \2', pak_query).replace('_', ' ').strip()
         queries = [pak_query] + [t for t, _ in cand_counts.most_common(budget) if t.casefold() not in known_terms_cf]
         for q in queries:
             if not q or q in wiki_notes or budget <= 0:
@@ -642,7 +645,7 @@ def format_pak_dossier_prompt(dossier: dict | None, *, prev_pairs: list[tuple[st
                 tag = f'[{lang}] ' if lang else ''
                 brief_notes.append(f'{q}: {tag}{summary}')
         if brief_notes:
-            parts.append('【当地维基事实背景（仅供理解概念，严禁直抄外文，请按大陆铁道规范意译）】' + ' | '.join(brief_notes))
+            parts.append('【当地维基事实背景（仅供理解概念，勿直抄外文长句或港台译名；列控缩写与车型代号按主规则保留）】' + ' | '.join(brief_notes))
     if prev_pairs:
         recent = [f'{en[:48]} -> {zh[:48]}' for en, zh in prev_pairs[-10:]]
         parts.append('【同模块前文已定译文（请保持控件名、称谓与术语完全一致）】\n' + '\n'.join(recent))

@@ -1306,13 +1306,13 @@ class StudioTests(unittest.TestCase):
             self.assertEqual(exact_map['Southeastern'], '东南铁路')  # curated_overrides beats official_mem!
             self.assertEqual(exact_map['GB Railfreight'], 'GBRf')
             self.assertEqual(exact_map['Manchester Airport Commuter'], '曼彻斯特机场通勤线')
-            self.assertEqual(exact_map['Class 70 FL'], '福莱特莱纳 70 型机车')
+            self.assertEqual(exact_map['Class 70 FL'], '福莱特莱纳 Class 70 机车')
             self.assertEqual(exact_map['Freightliner'], '福莱特莱纳')
             self.assertEqual(exact_map['London Gateway Frghtliner'], '伦敦门户港货运集装箱站')
             self.assertEqual(exact_map['Doncaster R.M.T.'], '唐卡斯特皇家邮政货运站')
-            self.assertEqual(exact_map['Class 90 DB Blue'], '德铁蓝色涂装 90 型电力机车')
-            self.assertEqual(exact_map['Class 90 DB Blue Light Engine'], '德铁蓝色涂装 90 型电力机车（单机）')
-            self.assertEqual(exact_map['Class 165 GWR'], '大西铁路 165 型动车组')
+            self.assertEqual(exact_map['Class 90 DB Blue'], '德铁蓝色涂装 Class 90 电力机车')
+            self.assertEqual(exact_map['Class 90 DB Blue Light Engine'], '德铁蓝色涂装 Class 90 电力机车（单机）')
+            self.assertEqual(exact_map['Class 165 GWR'], '大西铁路 Class 165 动车组')
             self.assertEqual(exact_map['Cross City'], '伯明翰跨城线')
             self.assertEqual(exact_map['WCML: Crewe to Milton Keynes'], '西海岸干线：克鲁至米尔顿凯恩斯')
             self.assertEqual(exact_map['CD 750 Green'], '捷克铁路绿色涂装 750 型机车')
@@ -1341,8 +1341,8 @@ class StudioTests(unittest.TestCase):
                 strings_ovr, dlc_ovr, mod_tables, {}, {},
                 reuse_drive_tm=True, auto_heal_drive_tm=True,
             )
-            self.assertEqual(plan_ovr['resolved'][text_ops.text_sha16(s_c70)], '福莱特莱纳 70 型机车')
-            self.assertEqual(plan_ovr['resolved'][text_ops.text_sha16(s_c165)], '大西铁路 165 型动车组')
+            self.assertEqual(plan_ovr['resolved'][text_ops.text_sha16(s_c70)], '福莱特莱纳 Class 70 机车')
+            self.assertEqual(plan_ovr['resolved'][text_ops.text_sha16(s_c165)], '大西铁路 Class 165 动车组')
             self.assertEqual(plan_ovr['resolved'][text_ops.text_sha16(s_manual_ovr)], '手动覆盖_西米德兰170/5')
 
     def test_ai_review_opt_in_critic_safety_and_checkpoint(self):
@@ -2241,7 +2241,7 @@ class StudioTests(unittest.TestCase):
 
             matcher = ns['build_term_matcher'](compiled_terms)
             self.assertEqual(matcher('Travel across northern England with Mr. Smith in neutral for a couple of minutes.'), {})
-            self.assertEqual(matcher('Check MR pressure on NT Class 70 FL unit.'), {'MR': '主风缸', 'NT': '北方列车', 'Class 70 FL': '福莱特莱纳 70 型机车'})
+            self.assertEqual(matcher('Check MR pressure on NT Class 70 FL unit.'), {'MR': '主风缸', 'NT': '北方列车', 'Class 70 FL': '福莱特莱纳 Class 70 机车'})
 
             # 2) Deterministic review candidate classification helpers (incl. trailing (N Stops) and T.M.D./C.S.)
             self.assertTrue(text_ops.is_boilerplate_drive_service_desc('Drive this Avanti West Coast service between London Euston and Milton Keynes Central.'))

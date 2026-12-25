@@ -60,8 +60,8 @@
   "Awanst": "区间岔线所",
   "Sbk": "自动闭塞信号机",
   "Befehl": "行车命令",
-  "NBÜ": "紧急制动旁路（NBÜ）",
-  "FMZ": "远程重联控制（FMZ）",
+  "NBÜ": "紧急制动旁路",
+  "FMZ": "远程重联控制",
   "Hauptschalter": "主断路器",
   "Fahrschalter": "主手柄",
   "Führerbremsventil": "自动制动阀",
@@ -70,7 +70,7 @@
   "Stellwerk": "信号楼",
   "Rangierfahrt": "调车作业",
   "Sperrfahrt": "封锁区间作业车",
-  "Hp 0": "Hp 0（停车信号）",
-  "Vr 0": "Vr 0（预告停车）",
-  "Zs 3": "Zs 3（限速表示器）"
+  "Hp 0": "Hp 0 停车信号",
+  "Vr 0": "Vr 0 预告停车",
+  "Zs 3": "Zs 3 限速表示器"
 }
