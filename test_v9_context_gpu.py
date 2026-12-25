@@ -204,15 +204,20 @@ class V9ContextAndGpuTests(unittest.TestCase):
             def json(self):
                 return self._payload
 
+        seen_calls = []
         def _fake_get(url, params=None, **kwargs):
+            seen_calls.append((url, dict(params or {})))
             if params and params.get('list') == 'search':
                 q = params.get('srsearch', '')
-                if 'PBC' in q:
-                    return _Resp({'query': {'search': [{'pageid': 1, 'title': 'Presentation Brothers College, Cork', 'snippet': 'secondary school in Cork'}]}})
+                if 'Neckartalbahn' in q:
+                    return _Resp({'query': {'search': [{'pageid': 11, 'title': 'Neckartalbahn', 'snippet': 'Eisenbahnstrecke in Baden-Württemberg'}]}})
                 return _Resp({'query': {'search': [{'pageid': 2, 'title': 'British Rail Class 805', 'snippet': 'bi-mode train operated on UK railway'}]}})
-            if params and params.get('prop') == 'langlinks':
-                return _Resp({'query': {'pages': {'2': {'langlinks': [{'*': '英國鐵路805型列車'}]}}}})
-            return _Resp({'query': {'converted': [{'from': '英國鐵路805型列車', 'to': '英国铁路805型列车'}]}})
+            if params and params.get('prop') == 'extracts':
+                pid = str(params.get('pageids', ''))
+                if pid == '11':
+                    return _Resp({'query': {'pages': {'11': {'extract': 'Die Neckartalbahn ist eine Eisenbahnstrecke von Heidelberg nach Bad Friedrichshall.'}}}})
+                return _Resp({'query': {'pages': {'2': {'extract': 'The British Rail Class 805 is a bi-mode multiple unit built by Hitachi.'}}}})
+            raise AssertionError(f'Unexpected wiki request: {url} {params}')
 
         with tempfile.TemporaryDirectory() as tmp:
             dossier = reference_pass.build_pak_dossier(
@@ -228,10 +233,27 @@ class V9ContextAndGpuTests(unittest.TestCase):
             # Unused alphabetical locked terms must NOT crowd out hit terms
             self.assertNotIn('AlphaUnused', dossier['terms'])
             self.assertIn('PICOP', dossier['terms'])
-            # Wikipedia results must NEVER pollute locked terms, and stop-words like FULL/TAIL/AWS/PBC must not be queried
+            # English-region all-caps UI words/acronyms (FULL/TAIL/AWS/ZZZX) must NOT be sent to Wikipedia
             self.assertNotIn('FULL', dossier['terms'])
             self.assertNotIn('ZZZX', dossier['terms'])
-            self.assertNotIn('PBC', dossier['wiki_notes'])
+            self.assertNotIn('ZZZX', dossier['wiki_notes'])
+            # German region routes to de.wikipedia.org and fetches factual lead summary, never zh langlinks
+            de_dossier = reference_pass.build_pak_dossier(
+                'Neckartalbahn',
+                'de_at',
+                ['Überleitstelle ahead'],
+                cache_dir=Path(tmp),
+                online=True,
+                limit=3,
+                get=_fake_get,
+            )
+            self.assertTrue(any('de.wikipedia.org' in u for u, _ in seen_calls))
+            self.assertTrue(all('zh.wikipedia.org' not in u and p.get('prop') != 'langlinks' for u, p in seen_calls))
+            self.assertEqual(de_dossier['wiki_notes']['Neckartalbahn']['lang'], 'de')
+            self.assertIn('Heidelberg', de_dossier['wiki_notes']['Neckartalbahn']['summary'])
+            prompt_blk = reference_pass.format_pak_dossier_prompt(de_dossier)
+            self.assertIn('[de]', prompt_blk)
+            self.assertIn('Heidelberg', prompt_blk)
 
     def test_v91_infer_text_role_radio_and_tutorial(self):
         import text_ops

@@ -310,21 +310,25 @@ _ACRONYM_STOP = {
 _WIKI_RAIL_RE = re.compile(
     r'\b(?:rail|railway|railroad|train|locomotive|station|depot|yard|siding|junction|signal|signalling|'
     r'freight|passenger|traction|pantograph|bogie|coupler|brake|tram|metro|underground|subway|'
-    r'british\s+rail|deutsche\s+bahn|ceske\s+drahy|české\s+dráhy|obb|öbb|amtrak|class\s+\d+|br\s+\d+)\b',
+    r'british\s+rail|deutsche\s+bahn|ceske\s+drahy|české\s+dráhy|obb|öbb|amtrak|sncf|class\s+\d+|br\s+\d+|'
+    r'eisenbahn|bahnhof|bahnstrecke|betriebsbahnhof|lokomotive|triebzug|gleis|stellwerk|notbremse|'
+    r'železnic[eí]|nádraží|trať|lokomotiva|vlečka|motorový|dopravna|výhybna|'
+    r'chemin\s+de\s+fer|gare|ligne\s+ferroviaire|motrice)\b',
     re.I,
 )
 _WIKI_NOISE_RE = re.compile(
     r'\b(?:secondary\s+school|high\s+school|college|university|football|soccer|basketball|baseball|'
     r'cricket|rugby|album|singer|musician|actor|actress|film|movie|television|novel|politician|'
-    r'bishop|genus\s+of|species\s+of|asteroid|video\s+game\s+character|fictional)\b',
+    r'bishop|genus\s+of|species\s+of|asteroid|video\s+game\s+character|fictional|'
+    r'fußball|sänger|schauspieler|fotbal|zpěvák|herec|chanteur|acteur)\b',
     re.I,
 )
-_TRAD_ONLY_RE = re.compile(r'[車鐵軌統開關號線點臺輛調動運電氣機燈門風壓頭尾發進過遠連雙單廣廠場站臺]')
-_REGION_QUERY_CTX = {
-    'uk': 'UK railway',
-    'de_at': 'Deutsche Bahn railway',
-    'cz': 'Czech railway',
-    'us': 'railroad',
+_REGION_WIKI = {
+    'de_at': ('de', 'Eisenbahn'),
+    'cz': ('cs', 'železnice'),
+    'fr': ('fr', 'chemin de fer'),
+    'uk': ('en', 'UK railway'),
+    'us': ('en', 'railroad'),
 }
 
 
@@ -373,13 +377,14 @@ def extract_unknown_route_terms(plan, strings, *, min_freq: int = 1, max_per_rou
     return out
 
 
-def _wiki_lookup_with_zh(term: str, region: str, get) -> dict:
-    """Query Wikipedia search + Chinese langlink for a single railway term/facility."""
-    q_ctx = _REGION_QUERY_CTX.get(region, 'railway')
+def _wiki_lookup_local(term: str, region: str, get) -> dict:
+    """Query local-language Wikipedia (de/cs/fr/en) for a concise 1-2 sentence factual lead summary (never zh langlinks)."""
+    lang, q_ctx = _REGION_WIKI.get((region or '').lower(), ('en', 'railway'))
+    api_url = 'https://' + lang + '.wikipedia.org/w/api.php'
     headers = {'User-Agent': 'TSWLocStudio/7 (https://github.com/r11234567/tsw-cn)'}
     resp = get(
-        'https://en.wikipedia.org/w/api.php',
-        params=dict(action='query', list='search', srsearch=f'"{term}" {q_ctx}', srlimit=2, srprop='snippet', format='json'),
+        api_url,
+        params=dict(action='query', list='search', srsearch=f'"{term}" {q_ctx}', srlimit=3, srprop='snippet', format='json'),
         headers=headers,
         timeout=(3, 6),
         allow_redirects=False,
@@ -387,7 +392,7 @@ def _wiki_lookup_with_zh(term: str, region: str, get) -> dict:
     resp.raise_for_status()
     hits = resp.json().get('query', {}).get('search', [])
     if not hits:
-        return {'zh_wiki': '', 'url': '', 'snippet': ''}
+        return {'lang': lang, 'title': '', 'summary': '', 'url': '', 'snippet': ''}
     top = None
     term_cf = term.strip().casefold()
     for cand in hits:
@@ -400,45 +405,33 @@ def _wiki_lookup_with_zh(term: str, region: str, get) -> dict:
             top = cand
             break
     if top is None:
-        return {'zh_wiki': '', 'url': '', 'snippet': ''}
+        return {'lang': lang, 'title': '', 'summary': '', 'url': '', 'snippet': ''}
     pageid = int(top['pageid'])
-    url = f'https://en.wikipedia.org/?curid={pageid}'
-    snippet = re.sub(r'<[^>]+>', '', top.get('snippet', '')).strip()[:160]
-    zh_wiki = ''
+    title = (top.get('title') or '').strip()
+    url = 'https://' + lang + '.wikipedia.org/?curid=' + str(pageid)
+    snippet = re.sub(r'<[^>]+>', '', top.get('snippet', '')).strip()[:180]
+    summary = ''
     try:
-        r_zh = get(
-            'https://en.wikipedia.org/w/api.php',
-            params=dict(action='query', pageids=str(pageid), prop='langlinks', lllang='zh', format='json'),
+        r_ex = get(
+            api_url,
+            params=dict(
+                action='query', pageids=str(pageid), prop='extracts',
+                exintro='1', explaintext='1', exsentences='2', exchars='240', format='json',
+            ),
             headers=headers,
             timeout=(3, 6),
             allow_redirects=False,
         )
-        r_zh.raise_for_status()
-        pages = r_zh.json().get('query', {}).get('pages', {})
-        ll = pages.get(str(pageid), {}).get('langlinks', [])
-        if ll:
-            zh_wiki = ll[0].get('*', '')
-            if zh_wiki:
-                try:
-                    r_cn = get(
-                        'https://' + 'zh.wikipedia.org/w/api.php',
-                        params=dict(action='query', titles=zh_wiki, converttitles='1', variant='zh-cn', format='json'),
-                        headers=headers,
-                        timeout=(3, 6),
-                        allow_redirects=False,
-                    )
-                    r_cn.raise_for_status()
-                    q_cn = r_cn.json().get('query', {})
-                    conv = q_cn.get('converted') or []
-                    if conv and conv[0].get('to'):
-                        zh_wiki = conv[0]['to']
-                except Exception:
-                    pass
-                if _TRAD_ONLY_RE.search(zh_wiki):
-                    zh_wiki = ''
+        r_ex.raise_for_status()
+        pages = r_ex.json().get('query', {}).get('pages', {})
+        raw_ex = (pages.get(str(pageid), {}).get('extract') or '').strip()
+        summary = re.sub(r'\s+', ' ', raw_ex)[:220]
     except Exception:
         pass
-    return {'zh_wiki': zh_wiki, 'url': url, 'snippet': snippet}
+    return {'lang': lang, 'title': title, 'summary': summary or snippet, 'url': url, 'snippet': summary or snippet}
+
+
+_wiki_lookup_with_zh = _wiki_lookup_local
 
 
 def research_route_unknowns(
@@ -474,25 +467,27 @@ def research_route_unknowns(
             if info is None and budget > 0:
                 budget -= 1
                 try:
-                    info = _wiki_lookup_with_zh(term, region, get)
+                    info = _wiki_lookup_local(term, region, get)
                     cache[ck] = info
                     cache_path.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding='utf8')
                 except (requests.RequestException, ValueError, KeyError, TypeError, OSError) as exc:
                     print('未知专名联网预研暂停，继续离线生成草案:', type(exc).__name__)
                     budget = 0
-                    info = {'zh_wiki': '', 'url': '', 'snippet': ''}
+                    info = {'lang': '', 'title': '', 'summary': '', 'url': '', 'snippet': ''}
                 if get is requests.get:
                     time.sleep(0.5)
-            info = info or {'zh_wiki': '', 'url': '', 'snippet': ''}
+            info = info or {'lang': '', 'title': '', 'summary': '', 'url': '', 'snippet': ''}
+            summary_s = info.get('summary') or info.get('snippet', '')
             draft_obj[term] = {
-                'zh_suggested': info.get('zh_wiki', ''),
+                'wiki_lang': info.get('lang', ''),
+                'wiki_title': info.get('title', ''),
+                'summary': summary_s,
                 'kind': item['kind'],
                 'count': item['count'],
                 'url': info.get('url', ''),
-                'snippet': info.get('snippet', ''),
                 'sample': item['sample'],
             }
-            csv_rows.append((pak, region, item['kind'], term, item['count'], info.get('zh_wiki', ''), info.get('url', ''), info.get('snippet', '')))
+            csv_rows.append((pak, region, item['kind'], term, item['count'], info.get('lang', ''), info.get('url', ''), summary_s))
         if draft_obj:
             draft_dir.mkdir(parents=True, exist_ok=True)
             dp = draft_dir / f'{pak}_draft.json'
@@ -533,19 +528,15 @@ def build_pak_dossier(
         except (OSError, ValueError):
             cached = {}
 
-    # Keep cached wiki_notes only if they pass relevance/non-noise filter
+    # Keep only new-format local-language wiki_notes (evict legacy zh_wiki polluted entries automatically)
     wiki_notes: dict[str, dict] = {}
     for k, v in (cached.get('wiki_notes') or {}).items():
-        if not isinstance(v, dict) or k in _ACRONYM_STOP:
+        if not isinstance(v, dict) or k in _ACRONYM_STOP or not v.get('lang') or not v.get('summary'):
             continue
-        comb = f"{k} {v.get('snippet', '')}"
+        comb = f"{k} {v.get('title', '')} {v.get('summary', '')}"
         if _WIKI_NOISE_RE.search(comb) and not _WIKI_RAIL_RE.search(comb):
             continue
-        zh_w = (v.get('zh_wiki') or '').strip()
-        if zh_w and _TRAD_ONLY_RE.search(zh_w):
-            v = dict(v, zh_wiki='')
-        if v.get('zh_wiki') or v.get('snippet'):
-            wiki_notes[k] = v
+        wiki_notes[k] = v
 
     # Filter locked_terms + VERIFIED strictly to terms that actually hit this pak's texts, ranked by frequency
     term_pool: dict[str, tuple[str, str]] = {}
@@ -561,6 +552,9 @@ def build_pak_dossier(
     ]
     term_hits: Counter = Counter()
     term_val: dict[str, str] = {}
+    # Strict query whitelist: only facility proper nouns, foreign diacritic words, and non-English rail abbreviations
+    region_l = (region or '').lower()
+    allow_acronym_lookup = region_l in ('de_at', 'cz', 'fr')
     cand_counts: Counter = Counter()
     for src in sources:
         if not src:
@@ -569,18 +563,21 @@ def build_pak_dossier(
             if pat.search(src):
                 term_hits[orig_k] += 1
                 term_val[orig_k] = meaning
-        for tok in set(_ACRONYM_CAND_RE.findall(src)):
-            if tok not in _ACRONYM_STOP and not tok.isdigit() and not re.fullmatch(r'\d[A-Z]\d{2}', tok):
-                cand_counts[tok] += 1
         for phrase in set(_PLACE_PHRASE_RE.findall(src)):
             cand_counts[phrase] += 1
+        for tok in set(_DIACRITIC_CAND_RE.findall(src)):
+            cand_counts[tok] += 1
+        if allow_acronym_lookup:
+            for tok in set(_ACRONYM_CAND_RE.findall(src)):
+                if tok not in _ACRONYM_STOP and not tok.isdigit() and not re.fullmatch(r'\d[A-Z]\d{2}', tok):
+                    cand_counts[tok] += 1
 
     terms_out: dict[str, str] = {k: term_val[k] for k, _ in term_hits.most_common(60)}
     known_terms_cf = {k.casefold() for k in term_pool}
 
     budget = max(0, min(20, int(limit))) if online else 0
     if budget > 0:
-        # Look up the pak/route name + top unknown railway candidates as read-only wiki_notes (NEVER into locked terms)
+        # Query local-language Wikipedia for pak/route name + strict proper-noun candidates (read-only background only)
         pak_query = re.sub(r'([a-z])([A-Z])', r'\1 \2', pak).replace('_', ' ').strip()
         queries = [pak_query] + [t for t, _ in cand_counts.most_common(budget) if t.casefold() not in known_terms_cf]
         for q in queries:
@@ -588,8 +585,8 @@ def build_pak_dossier(
                 continue
             budget -= 1
             try:
-                info = _wiki_lookup_with_zh(q, region, get)
-                if info.get('zh_wiki') or info.get('snippet'):
+                info = _wiki_lookup_local(q, region, get)
+                if info.get('summary'):
                     wiki_notes[q] = info
             except (requests.RequestException, ValueError, KeyError, TypeError, OSError):
                 break
@@ -639,12 +636,13 @@ def format_pak_dossier_prompt(dossier: dict | None, *, prev_pairs: list[tuple[st
         wiki_notes = dossier.get('wiki_notes') or {}
         brief_notes = []
         for q, info in list(wiki_notes.items())[:5]:
-            zh_w = (info.get('zh_wiki') or '').strip()
-            snip = (info.get('snippet') or '').strip()[:90]
-            if zh_w or snip:
-                brief_notes.append(f'{q}: {zh_w or snip}')
+            summary = (info.get('summary') or info.get('snippet') or '').strip()[:140]
+            lang = (info.get('lang') or '').strip()
+            if summary:
+                tag = f'[{lang}] ' if lang else ''
+                brief_notes.append(f'{q}: {tag}{summary}')
         if brief_notes:
-            parts.append('【联网查证参考】' + ' | '.join(brief_notes))
+            parts.append('【当地维基事实背景（仅供理解概念，严禁直抄外文，请按大陆铁道规范意译）】' + ' | '.join(brief_notes))
     if prev_pairs:
         recent = [f'{en[:48]} -> {zh[:48]}' for en, zh in prev_pairs[-10:]]
         parts.append('【同模块前文已定译文（请保持控件名、称谓与术语完全一致）】\n' + '\n'.join(recent))

@@ -207,16 +207,20 @@ class ReferencePass(unittest.TestCase):
         self.assertIn('QXYZ', uk_terms)
         self.assertIn('Eastcroft Down Siding', uk_terms)
 
+        seen_urls = []
         def fake_get(url, params=None, **kw):
+            seen_urls.append((url, params.get('prop') if params else None))
             r = Mock(status_code=200)
             if params.get('list') == 'search':
-                r.json.return_value = {'query': {'search': [{'pageid': 99, 'snippet': 'UK railway depot siding'}]}}
+                r.json.return_value = {'query': {'search': [{'pageid': 99, 'title': 'Eastcroft Depot', 'snippet': 'UK railway depot siding'}]}}
             else:
-                r.json.return_value = {'query': {'pages': {'99': {'langlinks': [{'*': '伊斯特克罗夫特侧线'}]}}}}
+                r.json.return_value = {'query': {'pages': {'99': {'extract': 'Eastcroft Depot is a railway traction maintenance depot in Nottingham.'}}}}
             return r
 
         drafts = refs.research_route_unknowns(unknowns, self.root/'u_cache.json', self.root, online=True, limit=5, get=fake_get)
         self.assertIn('FreightlinerBRClass70', drafts)
         payload = json.loads(drafts['FreightlinerBRClass70'].read_text(encoding='utf8'))
-        self.assertEqual(payload['Eastcroft Down Siding']['zh_suggested'], '伊斯特克罗夫特侧线')
+        self.assertIn('traction maintenance depot', payload['Eastcroft Down Siding']['summary'])
+        self.assertEqual(payload['Eastcroft Down Siding']['wiki_lang'], 'en')
+        self.assertTrue(all(prop != 'langlinks' and 'zh.wikipedia.org' not in u for u, prop in seen_urls))
         self.assertTrue((self.root / 'unknown_terms_draft.csv').is_file())
