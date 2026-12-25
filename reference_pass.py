@@ -180,7 +180,12 @@ def lookup_terms(terms, cache_path, limit, get=None):
                            headers={'User-Agent':'TSWLocStudio/7 (https://github.com/r11234567/tsw-cn)'},
                            timeout=(3,6),allow_redirects=False)
             response.raise_for_status()
-            hits = response.json()['query']['search']
+            data_json = response.json()
+            if not isinstance(data_json, dict) or 'error' in data_json:
+                err_info = (data_json.get('error') or {}).get('code', 'bad_payload') if isinstance(data_json, dict) else type(data_json).__name__
+                print('联网检索暂停，继续使用离线资料', err_info)
+                break
+            hits = [h for h in ((data_json.get('query') or {}).get('search') or []) if isinstance(h, dict) and h.get('pageid')]
             cache[term] = ['https://en.wikipedia.org/?curid='+str(int(h['pageid'])) for h in hits[:2]]
             cache_path.write_text(json.dumps(cache,indent=2),encoding='utf8')
         except (requests.RequestException, ValueError, KeyError, TypeError, OSError) as exc:

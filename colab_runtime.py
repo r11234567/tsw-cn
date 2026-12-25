@@ -302,11 +302,14 @@ def detect_gpu_tier(gpu_name: str, free_mib: int, *, requested_tier: str = 'auto
             'label': 'G4 (RTX PRO 6000 / ≥80GB)',
             'ctx_per_slot_ctx_mode': 16384,
             'ctx_per_slot_std': 8192,
-            'batch': 2048,
+            'batch': 4096,
             'ubatch': 1024,
             'fa': 'on',
-            'max_slots_27b': 6,
-            'max_slots_31b': 6,
+            'kv_type': 'f16',
+            'auto_quant_27b': 'Q8_K_XL',
+            'auto_quant_31b': 'UD-Q8_K_XL',
+            'max_slots_27b': 12 if free_mib >= 85000 else 8,
+            'max_slots_31b': 12 if free_mib >= 85000 else 8,
             'ctx_batch_rows': 56,
             'ctx_max_chars': 4800,
             'fallback_main': None,
@@ -317,11 +320,14 @@ def detect_gpu_tier(gpu_name: str, free_mib: int, *, requested_tier: str = 'auto
             'label': 'A100 (40/80GB)',
             'ctx_per_slot_ctx_mode': 12288,
             'ctx_per_slot_std': 6144,
-            'batch': 1536,
-            'ubatch': 512,
+            'batch': 2048,
+            'ubatch': 1024,
             'fa': 'on',
-            'max_slots_27b': 4,
-            'max_slots_31b': 4,
+            'kv_type': 'q8_0',
+            'auto_quant_27b': 'Q8_0',
+            'auto_quant_31b': 'UD-Q6_K_XL',
+            'max_slots_27b': 6,
+            'max_slots_31b': 6,
             'ctx_batch_rows': 48,
             'ctx_max_chars': 4400,
             'fallback_main': None,
@@ -335,6 +341,9 @@ def detect_gpu_tier(gpu_name: str, free_mib: int, *, requested_tier: str = 'auto
             'batch': 1024,
             'ubatch': 512,
             'fa': 'on',
+            'kv_type': 'q8_0',
+            'auto_quant_27b': None,
+            'auto_quant_31b': 'IQ4_XS',
             'max_slots_27b': 6,
             'max_slots_31b': 6,
             'ctx_batch_rows': 40,
@@ -350,8 +359,11 @@ def detect_gpu_tier(gpu_name: str, free_mib: int, *, requested_tier: str = 'auto
             'batch': 512,
             'ubatch': 256,
             'fa': 'auto',
-            'max_slots_27b': 1,
-            'max_slots_31b': 1,
+            'kv_type': 'q8_0',
+            'auto_quant_27b': None,
+            'auto_quant_31b': None,
+            'max_slots_27b': 2,
+            'max_slots_31b': 2,
             'ctx_batch_rows': 24,
             'ctx_max_chars': 2200,
             'fallback_main': 'qwen3-14b',
@@ -3026,8 +3038,9 @@ def execute_translation_plan(
         ctx_first_mode = bool(globals().get('CONTEXT_FIRST_MODE', False))
         try:
             if ctx_first_mode:
-                # Plan A: Translate one vehicle / one route at a time, module-by-module in sequence,
-                # injecting a per-pak web-verified dossier and clearing context completely after each pak.
+                # Plan A (Full-VRAM Concurrency): Each module runs strictly sequentially with its own
+                # intra-module rolling context & isolated per-pak dossier; independent modules/paks run
+                # concurrently across all active_slots so L4/A100/G4 GPU slots stay saturated.
                 ctx_rows = int(globals().get('CONTEXT_BATCH_ROWS', 40))
                 ctx_chars = int(globals().get('CONTEXT_MAX_BATCH_CHARS', 3800))
                 by_pak: dict[tuple[str, str], list[str]] = defaultdict(list)
@@ -3039,72 +3052,88 @@ def execute_translation_plan(
                 fmt_dossier_fn = globals().get('format_pak_dossier_prompt')
                 stage1_sta = plan.get('stage1_station_terms') or {}
                 dossiers_dir = LIB_DIR / 'dossiers'
-                pbar = tqdm_cls(total=len(stage3_queue), unit='条', desc='3/3 按车/按线/按模块语境翻译') if tqdm_cls else None
-                try:
-                    for (region, pak_name), pak_wids in sorted(by_pak.items()):
-                        # 1) Build/load fresh per-pak dossier (stations + locked terms + optional web lookup)
-                        pak_sources = [strings[item_meta[w][0]]['s'] for w in pak_wids]
-                        _, _, scoped_ovr_p, _ = plan['scope_bundle_for'](region, pak_name)
-                        dossier = (
-                            dossier_fn(
-                                pak_name,
-                                region,
-                                pak_sources,
-                                station_map=stage1_sta.get(pak_name, {}),
-                                locked_terms=scoped_ovr_p,
-                                cache_dir=dossiers_dir,
-                                online=bool(globals().get('WEB_LOOKUP', False)),
-                                limit=int(globals().get('WEB_LIMIT', 12)),
-                            )
-                            if callable(dossier_fn)
-                            else {'pak': pak_name, 'region': region, 'stations': stage1_sta.get(pak_name, {})}
+
+                # 1) Build isolated per-pak dossiers and chunk every module in exact appearance order
+                module_tasks: list[tuple[str, str, dict, list[str], list[list[str]]]] = []
+                for (region, pak_name), pak_wids in sorted(by_pak.items()):
+                    pak_sources = [strings[item_meta[w][0]]['s'] for w in pak_wids]
+                    _, _, scoped_ovr_p, _ = plan['scope_bundle_for'](region, pak_name)
+                    dossier = (
+                        dossier_fn(
+                            pak_name,
+                            region,
+                            pak_sources,
+                            station_map=stage1_sta.get(pak_name, {}),
+                            locked_terms=scoped_ovr_p,
+                            cache_dir=dossiers_dir,
+                            online=bool(globals().get('WEB_LOOKUP', False)),
+                            limit=int(globals().get('WEB_LIMIT', 12)),
                         )
-                        # 2) Group within this pak by module, preserving exact appearance order inside each module
-                        by_mod: dict[str, list[tuple[int, str]]] = defaultdict(list)
-                        for wid in pak_wids:
-                            m_name, m_ord = _module_of(wid)
-                            by_mod[m_name].append((m_ord, wid))
+                        if callable(dossier_fn)
+                        else {'pak': pak_name, 'region': region, 'stations': stage1_sta.get(pak_name, {})}
+                    )
+                    by_mod: dict[str, list[tuple[int, str]]] = defaultdict(list)
+                    for wid in pak_wids:
+                        m_name, m_ord = _module_of(wid)
+                        by_mod[m_name].append((m_ord, wid))
 
-                        for m_name, mod_pairs in sorted(by_mod.items()):
-                            mod_pairs.sort(key=lambda pair: (pair[0], strings[item_meta[pair[1]][0]]['s'].lower()))
-                            mod_wids = [w for _, w in mod_pairs]
-                            rolling_pairs: list[tuple[str, str]] = []  # Intra-module rolling context only
-
-                            # Chunk module into coherent sequential batches without breaking order
-                            cur_batch, cur_chars = [], 0
-                            mod_batches: list[list[str]] = []
-                            for wid in mod_wids:
-                                row_preview, _ = _ind_row(wid, 0)
-                                cost = len(json.dumps(row_preview, ensure_ascii=False))
-                                if cur_batch and (len(cur_batch) >= ctx_rows or cur_chars + cost > ctx_chars):
-                                    mod_batches.append(cur_batch)
-                                    cur_batch, cur_chars = [], 0
-                                cur_batch.append(wid)
-                                cur_chars += cost
-                            if cur_batch:
+                    for m_name, mod_pairs in sorted(by_mod.items()):
+                        mod_pairs.sort(key=lambda pair: (pair[0], strings[item_meta[pair[1]][0]]['s'].lower()))
+                        mod_wids = [w for _, w in mod_pairs]
+                        cur_batch, cur_chars = [], 0
+                        mod_batches: list[list[str]] = []
+                        for wid in mod_wids:
+                            row_preview, _ = _ind_row(wid, 0)
+                            cost = len(json.dumps(row_preview, ensure_ascii=False))
+                            if cur_batch and (len(cur_batch) >= ctx_rows or cur_chars + cost > ctx_chars):
                                 mod_batches.append(cur_batch)
+                                cur_batch, cur_chars = [], 0
+                            cur_batch.append(wid)
+                            cur_chars += cost
+                        if cur_batch:
+                            mod_batches.append(cur_batch)
+                        module_tasks.append((pak_name, m_name, dossier, mod_wids, mod_batches))
 
-                            for batch in mod_batches:
-                                is_rep = any(('ai', w) in rejected_by_key for w in batch)
-                                dom_role = Counter(_role_of(w) for w in batch).most_common(1)[0][0]
-                                base_prompt = prompt_for_role(dom_role, is_repair=is_rep)
-                                dossier_block = (
-                                    fmt_dossier_fn(dossier, prev_pairs=rolling_pairs)
-                                    if callable(fmt_dossier_fn)
-                                    else ''
-                                )
-                                mod_header = f'\n【当前模块】{m_name}（共 {len(mod_wids)} 条，请严格按顺序连贯翻译并保持同组控件/剧情译名一致）'
-                                ans = _ind_worker(batch, base_prompt + mod_header + dossier_block)
-                                for wid in batch:
-                                    if wid in ans:
-                                        rolling_pairs.append((strings[item_meta[wid][0]]['s'], ans[wid]))
-                                rolling_pairs = rolling_pairs[-12:]
-                                if pbar:
+                # Schedule longest modules first (LPT) so multi-slot concurrency finishes without long tails
+                module_tasks.sort(key=lambda t: len(t[3]), reverse=True)
+                workers = max(1, min(int(active_slots or 1), len(module_tasks) or 1))
+                pbar_lock = threading.Lock()
+                pbar = tqdm_cls(total=len(stage3_queue), unit='条', desc=f'3/3 语境优先翻译 ({workers}路模块并发)') if tqdm_cls else None
+
+                def _run_module_task(task):
+                    _pak, m_name, dossier, mod_wids, mod_batches = task
+                    rolling_pairs: list[tuple[str, str]] = []  # Private intra-module rolling context
+                    try:
+                        for batch in mod_batches:
+                            is_rep = any(('ai', w) in rejected_by_key for w in batch)
+                            dom_role = Counter(_role_of(w) for w in batch).most_common(1)[0][0]
+                            base_prompt = prompt_for_role(dom_role, is_repair=is_rep)
+                            dossier_block = (
+                                fmt_dossier_fn(dossier, prev_pairs=rolling_pairs)
+                                if callable(fmt_dossier_fn)
+                                else ''
+                            )
+                            mod_header = f'\n【当前模块】{m_name}（共 {len(mod_wids)} 条，请严格按顺序连贯翻译并保持同组控件/剧情译名一致）'
+                            ans = _ind_worker(batch, base_prompt + mod_header + dossier_block)
+                            for wid in batch:
+                                if wid in ans:
+                                    rolling_pairs.append((strings[item_meta[wid][0]]['s'], ans[wid]))
+                            rolling_pairs = rolling_pairs[-12:]
+                            if pbar:
+                                with pbar_lock:
                                     pbar.update(len(batch))
-                            # Clear intra-module rolling context at module boundary
-                            rolling_pairs.clear()
-                        # Clear per-pak dossier at vehicle/route boundary
-                        dossier = None
+                    finally:
+                        rolling_pairs.clear()
+
+                try:
+                    if workers == 1:
+                        for task in module_tasks:
+                            _run_module_task(task)
+                    else:
+                        with ThreadPoolExecutor(max_workers=workers) as ex:
+                            futs = [ex.submit(_run_module_task, task) for task in module_tasks]
+                            for fut in as_completed(futs):
+                                fut.result()
                 finally:
                     if pbar:
                         pbar.close()
@@ -3976,18 +4005,28 @@ def start_llama_server(
             effective_model = tier_spec['fallback_review']
             print(f'检测到 {tier_spec["label"]}，自动回退审校模型: {model_key} -> {effective_model}', flush=True)
     else:
-        print(f'GPU 档位自动识别: {tier_spec["label"]} | 空闲显存 {free_mib:,} MiB | 保持 27B/31B 模型，上下文窗口按档位扩展', flush=True)
+        print(f'GPU 档位自动识别: {tier_spec["label"]} | 空闲显存 {free_mib:,} MiB | 自动升档量化+高并发吃满显存（留 ~1.5-2GB 应急）', flush=True)
 
     host_ram_mib = _detect_host_ram_mib()
-    cache_ram_mib = 16384 if host_ram_mib >= 40000 else (8192 if host_ram_mib >= 24000 else (4096 if host_ram_mib >= 16000 else 0))
+    cache_ram_mib = (
+        65536 if host_ram_mib >= 120000 else
+        49152 if host_ram_mib >= 76000 else
+        28672 if host_ram_mib >= 48000 else
+        16384 if host_ram_mib >= 32000 else
+        8192 if host_ram_mib >= 20000 else
+        (4096 if host_ram_mib >= 12000 else 0)
+    )
     slot_limit = {
-        'qwen3.8-27b': tier_spec['max_slots_27b'] if ctx_mode else 8,
+        'qwen3.8-27b': tier_spec['max_slots_27b'] if ctx_mode else max(8, tier_spec['max_slots_27b']),
         'gemma4-31b': tier_spec['max_slots_31b'],
         'qwen3-14b': 4 if tier != 'T4' else 2,
         'gemma4-12b': 4 if tier != 'T4' else 2,
     }.get(effective_model, 4)
-    req_slots = max(1, min(slot_limit,
-                           int(PARALLEL_SLOTS if parallel_slots is None else parallel_slots)))
+    base_slots = int(PARALLEL_SLOTS if parallel_slots is None else parallel_slots)
+    # On A100/G4, automatically scale up concurrency to fill VRAM unless caller explicitly pinned a smaller count
+    if parallel_slots is None and tier in ('G4', 'A100'):
+        base_slots = max(base_slots, slot_limit)
+    req_slots = max(1, min(slot_limit, base_slots))
     model_cache = LOCAL_CACHE / 'hf-gguf'
 
     review_eff = str(globals().get('AI_REVIEW_REASONING_EFFORT', 'low') if reasoning_effort is None else reasoning_effort).strip().lower()
@@ -3999,6 +4038,7 @@ def start_llama_server(
     )
 
     fa_val = tier_spec['fa']
+    kv_type = tier_spec.get('kv_type', 'q8_0')
     b_hi = str(tier_spec['batch'])
     ub_hi = str(tier_spec['ubatch'])
     b_lo = str(max(256, tier_spec['batch'] // 2))
@@ -4012,8 +4052,8 @@ def start_llama_server(
 
     if effective_model == 'qwen3-14b':
         reasoning_args = ['--reasoning', 'off']
-        cap_14b = 1 if (tier == 'T4' and ctx_mode) else req_slots
-        profiles = [(f'{tier}-14B-NP{n}', ['--cache-ram', str(cache_ram_mib), '-np', str(n), '-c', str(ctx_per_slot * n),
+        cap_14b = min(req_slots, 2) if tier == 'T4' else req_slots
+        profiles = [(f'{tier}-14B-NP{n}', ['--cache-ram', str(cache_ram_mib), '-np', str(n), '-c', str((6144 if (tier == 'T4' and n >= 2) else ctx_per_slot) * n),
                      '-fa', fa_val, '-ctk', 'q8_0', '-ctv', 'q8_0',
                      '-b', b_hi if n >= 2 else b_lo, '-ub', ub_hi if n >= 2 else ub_lo], n)
                     for n in range(cap_14b, 0, -1)]
@@ -4024,57 +4064,90 @@ def start_llama_server(
                       '530227a7d994db8eca5ab5ced2fb692b614357fd', 9_100_000_000, False, profiles))
     elif effective_model == 'qwen3.8-27b':
         qwen_revision = '4af51b3542f775b0a8e4b310bfb3f17e01c306c9'
-        selected = quant or globals().get('L4_QUANT', 'Q4_K_M')
-        sizes = {'Q5_K_XL': 20_976_962_464, 'Q5_K_M': 19_870_878_624,
-                 'Q4_K_M': 16_564_259_744, 'IQ4_XS': 14_352_911_264}
-        if selected not in sizes:
+        # Exact verified GGUF filenames & byte sizes in unsloth/Qwen3.8-27B-GGUF
+        quant_catalog = {
+            'Q8_K_XL': ('Qwen3.8-27B-UD-Q8_K_XL.gguf', 31_500_000_000),
+            'Q8_0': ('Qwen3.8-27B-Q8_0.gguf', 29_000_000_000),
+            'Q6_K_XL': ('Qwen3.8-27B-UD-Q6_K_XL.gguf', 25_900_000_000),
+            'Q5_K_XL': ('Qwen3.8-27B-UD-Q5_K_XL.gguf', 20_976_962_464),
+            'Q5_K_M': ('Qwen3.8-27B-UD-Q5_K_M.gguf', 19_870_878_624),
+            'Q4_K_M': ('Qwen3.8-27B-UD-Q4_K_M.gguf', 16_564_259_744),
+            'IQ4_XS': ('Qwen3.8-27B-UD-IQ4_XS.gguf', 14_352_911_264),
+        }
+        auto_q = tier_spec.get('auto_quant_27b') if (quant is None and not strict_quant) else None
+        selected = quant or auto_q or globals().get('L4_QUANT', 'Q5_K_M')
+        if selected not in quant_catalog:
             raise ValueError(f'不支持的量化 {selected}')
-        options = [selected] if strict_quant else list(sizes)[list(sizes).index(selected):]
+        q_keys = list(quant_catalog)
+        options = [selected] if strict_quant else q_keys[q_keys.index(selected):]
         for q in options:
-            if free_mib < sizes[q] / 1048576 + 900:
-                print(f'跳过 {q}，空闲显存不足以容纳权重和运行开销')
+            fname, q_bytes = quant_catalog[q]
+            # Reserve ~1.6 GiB headroom above raw weight size so KV + compute buffers fit cleanly
+            if free_mib < q_bytes / 1048576 + 1500:
+                print(f'跳过 {q}，空闲显存不足以留出应急余量与 KV 缓存')
                 continue
             if ctx_mode:
-                # Plan A runs sequential per-module rolling context; prioritize wide context window per slot over high NP
+                # Fill VRAM (leaving ~1.5-2 GiB safety margin) via multi-module concurrency + wide per-slot ctx
                 if tier == 'G4':
-                    cap = min(req_slots, 2)
+                    cap = req_slots
                 elif tier == 'A100':
-                    cap = min(req_slots, 2)
+                    cap = min(req_slots, 6)
                 else:
-                    cap = 1 if q in ('Q5_K_XL', 'Q5_K_M') else min(req_slots, 2)
+                    # L4 (22.5 GiB): Q5_K_M (~18.2 GiB) easily fits NP3/NP2 (20.5-21.0 GiB) with q8_0 KV
+                    cap = min(req_slots, {'Q5_K_XL': 2, 'Q5_K_M': 4, 'Q4_K_M': 6, 'IQ4_XS': 6}.get(q, 2))
             else:
-                cap = min(req_slots, {'Q5_K_XL': 3, 'Q5_K_M': 6, 'Q4_K_M': 8, 'IQ4_XS': 2}[q])
+                cap = min(req_slots, {'Q8_K_XL': 12, 'Q8_0': 8, 'Q6_K_XL': 8, 'Q5_K_XL': 3, 'Q5_K_M': 6, 'Q4_K_M': 8, 'IQ4_XS': 2}[q])
             profiles = []
+            # On L4 Q5_K_M with NP>=3, use 6144/slot so 3-4 parallel modules pack right up to ~20.8/22.5 GiB
             for n in range(cap, 0, -1):
-                total_ctx = ctx_per_slot * n
+                slot_ctx = 6144 if (ctx_mode and tier == 'L4' and q in ('Q5_K_M', 'Q5_K_XL') and n >= 3) else ctx_per_slot
+                total_ctx = slot_ctx * n
                 args = ['--no-mmproj', '--cache-ram', str(cache_ram_mib),
-                        '-np', str(n), '-c', str(total_ctx), '-ctk', 'q8_0', '-ctv', 'q8_0', '-fa', fa_val,
-                        '-b', b_hi if (tier in ('G4', 'A100') or n >= 3) else b_lo,
-                        '-ub', ub_hi if (tier in ('G4', 'A100') or n >= 3) else ub_lo]
+                        '-np', str(n), '-c', str(total_ctx), '-ctk', kv_type, '-ctv', kv_type, '-fa', fa_val,
+                        '-b', b_hi if (tier in ('G4', 'A100') or n >= 2) else b_lo,
+                        '-ub', ub_hi if (tier in ('G4', 'A100') or n >= 2) else ub_lo]
                 profiles.append((f'{tier}-27B-{q}-NP{n}-C{total_ctx}', args, n))
+            if kv_type == 'f16':
+                # Fallback to q8_0 KV on G4 before dropping quantization
+                for n in (max(2, cap // 2), 1):
+                    total_ctx = ctx_per_slot * n
+                    profiles.append((f'{tier}-27B-{q}-NP{n}-Q8KV', [
+                        '--no-mmproj', '--cache-ram', str(cache_ram_mib),
+                        '-np', str(n), '-c', str(total_ctx), '-ctk', 'q8_0', '-ctv', 'q8_0', '-fa', fa_val,
+                        '-b', b_hi, '-ub', ub_hi], n))
             if ctx_mode and ctx_per_slot > 4096:
-                # Fallback safety profile with 6K/4K context if tight on L4
                 profiles.append((f'{tier}-27B-{q}-NP1-C6144', [
                     '--no-mmproj', '--cache-ram', str(cache_ram_mib),
                     '-np', '1', '-c', '6144', '-ctk', 'q8_0', '-ctv', 'q8_0', '-fa', fa_val,
                     '-b', b_lo, '-ub', ub_lo], 1))
-            tiers.append(('unsloth/Qwen3.8-27B-GGUF', [f'Qwen3.8-27B-UD-{q}.gguf'],
-                          qwen_revision, sizes[q], False, profiles))
+            tiers.append(('unsloth/Qwen3.8-27B-GGUF', [fname],
+                          qwen_revision, q_bytes, False, profiles))
         if not tiers:
             raise MemoryError(f'{free_mib} MiB 空闲显存不足，请释放显存或切换为 T4/balanced')
     elif effective_model == 'gemma4-31b':
         gemma_revision = 'c1ac76e99d5513b141e8adde7288b85c3f9c32ec'
         review_ctx_per_slot = {'G4': 8192, 'A100': 6144, 'L4': 4096}.get(tier, 4096)
-        for q, size in [('IQ4_XS', 16_372_460_480), ('UD-Q3_K_XL', 15_380_222_912)]:
+        gemma_catalog = [
+            ('UD-Q8_K_XL', 'gemma-4-31B-it-UD-Q8_K_XL.gguf', 35_000_000_000),
+            ('Q8_0', 'gemma-4-31B-it-Q8_0.gguf', 32_600_000_000),
+            ('UD-Q6_K_XL', 'gemma-4-31B-it-UD-Q6_K_XL.gguf', 27_500_000_000),
+            ('IQ4_XS', 'gemma-4-31B-it-IQ4_XS.gguf', 16_372_460_480),
+            ('UD-Q3_K_XL', 'gemma-4-31B-it-UD-Q3_K_XL.gguf', 15_380_222_912),
+        ]
+        start_q = tier_spec.get('auto_quant_31b') or 'IQ4_XS'
+        start_idx = next((i for i, item in enumerate(gemma_catalog) if item[0] == start_q), 3)
+        for q, fname, size in gemma_catalog[start_idx:]:
+            if free_mib < size / 1048576 + 1500:
+                continue
             profiles = []
             for n in range(req_slots, 0, -1):
                 total_ctx = max(6144, review_ctx_per_slot * n)
                 args = ['--no-mmproj', '--cache-ram', str(cache_ram_mib),
-                        '-np', str(n), '-c', str(total_ctx), '-ctk', 'q8_0', '-ctv', 'q8_0', '-fa', fa_val,
+                        '-np', str(n), '-c', str(total_ctx), '-ctk', kv_type, '-ctv', kv_type, '-fa', fa_val,
                         '-b', b_hi if (tier in ('G4', 'A100') or n >= 3) else b_lo,
                         '-ub', ub_hi if (tier in ('G4', 'A100') or n >= 3) else ub_lo]
                 profiles.append((f'{tier}-31B-{q}-NP{n}', args, n))
-            tiers.append(('unsloth/gemma-4-31B-it-GGUF', [f'gemma-4-31B-it-{q}.gguf'],
+            tiers.append(('unsloth/gemma-4-31B-it-GGUF', [fname],
                           gemma_revision, size, False, profiles))
     elif effective_model == 'gemma4-12b':
         profiles = (
@@ -4167,7 +4240,11 @@ def run_secondary_review(data, progress):
     critic = AI_REVIEW_MODEL if AI_REVIEW_MODEL not in ('same','') else MODEL
     print(f'待审 {len(ids):,} 条 | {critic}')
     if globals().get('serving_model')!=critic or server.poll() is not None:
-        slots = globals().get('GEMMA_REVIEW_SLOTS', 6) if critic == 'gemma4-31b' else None
+        slots = (
+            None
+            if (critic == 'gemma4-31b' and globals().get('ACTIVE_GPU_TIER') in ('G4', 'A100'))
+            else (globals().get('GEMMA_REVIEW_SLOTS', 6) if critic == 'gemma4-31b' else None)
+        )
         chosen, active_slots = start_llama_server(critic,parallel_slots=slots,reasoning_effort=AI_REVIEW_REASONING_EFFORT)
     with InferenceMeter():
         return run_ai_review(*data,endpoint_url=base_url,model_name=chosen,req_headers=headers,

@@ -126,5 +126,53 @@ if (CALIBRATE or COMPARE_QUANTS) and not REVIEW_ONLY:
     print(f'Built notebook: {NOTEBOOK_OUT} ({len(cells)} cells)')
 
 
+def build_pilot(
+    paks: list[str] | None = None,
+    out_path: Path | None = None,
+    run_tag: str = 'studio-v9-pilot-fresh',
+):
+    """Build a ready-to-upload fresh pilot Colab notebook (zero historical TM reuse) without altering the generic repo notebook."""
+    if not NOTEBOOK_OUT.is_file():
+        build()
+    nb = json.loads(NOTEBOOK_OUT.read_text(encoding='utf-8'))
+    pilot_list = paks or [
+        'Neckartalbahn',          # 德国·内卡河谷铁路整线 + BR 140 及全套车辆/任务
+        'LiberecStaraPaka',       # 捷克·利贝雷茨—旧帕卡整线 + Class 843 及全套车辆/任务
+        'FreightlinerBRClass70',  # 英国·70型货运机车整车 + 封锁施工全部剧情/时刻表
+        'BRClass805',             # 英国·805型 Evero 整车 + 西海岸干线全部剧情/时刻表
+    ]
+    cfg_cell = next(c for c in nb['cells'] if c.get('cell_type') == 'code')
+    src = ''.join(cfg_cell['source'])
+    replacements = [
+        ("PILOT_PAKS = []", f"PILOT_PAKS = {pilot_list!r}"),
+        ("SCOPE = 'all'", "SCOPE = 'dlc'"),
+        ("REUSE_DRIVE_TM = False", "REUSE_DRIVE_TM = False"),
+        ("USE_IMPORTED_PAKS = False", "USE_IMPORTED_PAKS = False"),
+        ("FORCE_RETRANSLATE_PAKS = []", "FORCE_RETRANSLATE_PAKS = ['ALL']"),
+        ("ALLOW_PARTIAL_PACK = False", "ALLOW_PARTIAL_PACK = True"),
+        (
+            "RUN_TAG = ('studio-v9-ctx-' if CONTEXT_FIRST_MODE else 'studio-v8-') + (L4_QUANT if L4_PROFILE == 'quality' else L4_PROFILE)",
+            f"RUN_TAG = {run_tag!r}  # 独立试点批次，完全隔离历史缓存与二审记录",
+        ),
+    ]
+    for old, new in replacements:
+        if old not in src:
+            raise ValueError(f'配置项未找到，无法生成试点 Notebook: {old}')
+        src = src.replace(old, new, 1)
+    compile(src, 'pilot-cell-01', 'exec')
+    cfg_cell['source'] = src.splitlines(keepends=True)
+    nb['cells'][0]['source'].insert(
+        0,
+        f'> **V9 试点测试专用版（完全不复用历史缓存）**：仅翻译 `{", ".join(pilot_list)}`；`RUN_TAG = {run_tag!r}`、`FORCE_RETRANSLATE_PAKS = ["ALL"]`、`ALLOW_PARTIAL_PACK = True`。\n\n',
+    )
+    target = out_path or (ROOT / 'output' / 'TSW7-Colab-V9-Pilot.ipynb')
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(nb, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
+    print(f'Built fresh pilot notebook: {target}')
+
+
 if __name__ == '__main__':
+    import sys
     build()
+    if '--pilot' in sys.argv[1:]:
+        build_pilot()

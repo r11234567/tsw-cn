@@ -2878,7 +2878,7 @@ class StudioTests(unittest.TestCase):
         self.assertFalse(cfg_ns['REUSE_DRIVE_TM'])
         self.assertIn('TM_SYNC_INTERVAL_SEC = 15.0', rt_src)
         self.assertIn('TM_SYNC_BATCH_LINES = 20', rt_src)
-        self.assertIn('cache_ram_mib = 16384', rt_src)
+        self.assertIn('28672 if host_ram_mib >= 48000', rt_src)
         self.assertIn('{tier}-27B-{q}-NP{n}', rt_src)
 
         with tempfile.TemporaryDirectory() as tmp:

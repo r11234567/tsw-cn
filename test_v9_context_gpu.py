@@ -53,6 +53,17 @@ class V9ContextAndGpuTests(unittest.TestCase):
             downgraded_t4 = detect('Tesla T4', 15000, requested_tier='A100')
             self.assertEqual(downgraded_t4['tier'], 'T4')
 
+            # Higher-tier GPUs auto-upgrade quantization & concurrency
+            self.assertEqual(g4['auto_quant_27b'], 'Q8_K_XL')
+            self.assertEqual(g4['auto_quant_31b'], 'UD-Q8_K_XL')
+            self.assertEqual(g4['kv_type'], 'f16')
+            self.assertEqual(g4['max_slots_27b'], 12)
+            self.assertEqual(a100_40['auto_quant_27b'], 'Q8_0')
+            self.assertEqual(a100_40['auto_quant_31b'], 'UD-Q6_K_XL')
+            self.assertEqual(a100_40['max_slots_27b'], 6)
+            self.assertIsNone(l4['auto_quant_27b'])
+            self.assertEqual(l4['max_slots_27b'], 6)
+
     def test_context_first_isolation_cab_guard_and_pilot_paks(self):
         import locres
         import text_ops
