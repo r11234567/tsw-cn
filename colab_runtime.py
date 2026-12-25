@@ -3273,7 +3273,7 @@ SYSTEM_CRITIC = _CRITIC_CHECKS + (
 )
 
 _FAST_CRITIC = _CRITIC_CHECKS + (
-    '逐条独立核对每个 id。输出 JSON 对象，键为 id 字符串，不得漏项、合并或调换。'
+    '逐条独立核对每个 id。仅输出一个 JSON 对象（如 {"0":["OK"],"1":["修正后简体中文","简短原因"]}），键为 id 字符串，不得漏项、合并或调换。'
     '当前译文准确通顺即返回 ["OK"]。当存在错译、漏译、行话/口语直译、明显病句/叠词、人称“您”混用或违背术语/语境时返回 ["完整修正译文","简短原因"]，'
     '禁用半角双引号，原样保留 ⟦T数字⟧。不要重复输出已通过的译文。'
 )
@@ -3611,8 +3611,9 @@ def _review_with_bisect(
                      for item in ids if item not in answers}, depth)
 
     missing = [item_id for item_id in ids if item_id not in answers]
-    if system_prompt == _FAST_CRITIC:
-        # Recheck only unresolved items with the standard, verbose schema.
+    _rev_eff = (reasoning_effort if reasoning_effort is not None else str(globals().get('AI_REVIEW_REASONING_EFFORT', 'low'))).strip().lower()
+    if system_prompt == _FAST_CRITIC and (_rev_eff in ('off', '', 'none', 'false') or depth >= 1):
+        # Recheck unresolved items with the standard verbose schema (keep compact on first thinking bisect).
         system_prompt = SYSTEM_CRITIC
     if depth >= globals().get('MAX_RETRY_DEPTH',3):
         return answers
@@ -3682,7 +3683,8 @@ def run_ai_review(
                and globals().get('RESPONSE_FORMAT_MODE', 'llama.cpp') == 'llama.cpp'
                and 'gemma-4-31b' in model_name.lower())
     if compact and batch_rows is None:
-        r_batch = max(1, min(8, int(globals().get('GEMMA_REVIEW_BATCH_ROWS', 8))))
+        max_fast_batch = 6 if r_thinking_on else 8
+        r_batch = max(1, min(max_fast_batch, int(globals().get('GEMMA_REVIEW_BATCH_ROWS', max_fast_batch))))
     r_skip = bool(globals().get('AI_REVIEW_SKIP_DONE', True) if skip_done is None else skip_done)
     effective_reuse = bool(globals().get('REUSE_DRIVE_TM', True)) if reuse_drive_tm is None else reuse_drive_tm
 
@@ -3758,15 +3760,14 @@ def run_ai_review(
             if guards or _blocked_pair(src, fixed) or not is_acceptable_translation(src, fixed, mode='general'):
                 _request_state.reject = '|'.join(sorted(guards or issues)) or 'blocked_pair'
                 if guards and is_acceptable_translation(src, cur_raw, mode='general'):
-                    with _TM_LOCK:
-                        _reg_guard_hits[wid] = _reg_guard_hits.get(wid, 0) + 1
-                        hit_n = _reg_guard_hits[wid]
-                    if hit_n >= 2:
-                        return {'ok': True, 'zh': cur_raw, 'note': ''}
+                    # Guard rejected a risky AI rewrite while cur_raw is already clean -> keep cur_raw without burning retries
+                    return {'ok': True, 'zh': cur_raw, 'note': ''}
                 return None
             return {'ok': False, 'zh': fixed, 'note': res['note'] or 'AI二审修正'}
 
-        review_state = {'use_json_schema': True, 'compact': compact}
+        # Gemma 4 + thinking conflicts with llama.cpp GBNF json_schema; start with plain JSON while keeping compact=True
+        init_schema = not (r_thinking_on and compact and 'gemma' in model_name.lower())
+        review_state = {'use_json_schema': init_schema, 'compact': compact}
 
         def _rev_worker(batch):
             nonlocal reviewed_total
@@ -3774,7 +3775,7 @@ def run_ai_review(
                 use_schema = review_state['use_json_schema']
                 fast = review_state['compact']
             sys_prompt = _FAST_CRITIC if fast else SYSTEM_CRITIC
-            if not use_schema:
+            if not use_schema and not fast:
                 sys_prompt += SYSTEM_CRITIC_PLAIN_JSON_SUFFIX
             try:
                 ans = _review_with_bisect(
@@ -3783,17 +3784,19 @@ def run_ai_review(
                 )
             except _GrammarThinkingConflict:
                 with _TM_LOCK:
-                    if fast:
-                        if review_state['compact']:
-                            print('[AI二审] 服务不支持精简格式，切回标准审校格式。', flush=True)
-                        review_state['compact'] = False
-                    elif review_state['use_json_schema']:
-                        print('[AI二审] 检测到 llama-server json_schema 与思考模式冲突，自动切换为纯 JSON 容错解析（保留 low 思考）...', flush=True)
+                    if review_state['use_json_schema']:
+                        print('[AI二审] 检测到 json_schema 与思考模式冲突，切换为纯 JSON 容错解析（保留 low 思考与紧凑格式）...', flush=True)
                         review_state['use_json_schema'] = False
+                        use_schema = False
+                    elif fast:
+                        print('[AI二审] 服务不支持精简格式，切回标准审校格式。', flush=True)
+                        review_state['compact'] = False
+                        fast = False
+                retry_prompt = _FAST_CRITIC if fast else (SYSTEM_CRITIC + ('' if use_schema else SYSTEM_CRITIC_PLAIN_JSON_SUFFIX))
                 ans = _review_with_bisect(
                     batch, _rev_row, _rev_val, endpoint_url, model_name, req_headers,
-                    system_prompt=SYSTEM_CRITIC if fast else SYSTEM_CRITIC + SYSTEM_CRITIC_PLAIN_JSON_SUFFIX,
-                    reasoning_effort=r_effort, use_json_schema=fast,
+                    system_prompt=retry_prompt,
+                    reasoning_effort=r_effort, use_json_schema=use_schema,
                 )
             now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
             tm_updates = []
@@ -4129,7 +4132,7 @@ def start_llama_server(
             raise MemoryError(f'{free_mib} MiB 空闲显存不足，请释放显存或切换为 T4/balanced')
     elif effective_model == 'gemma4-31b':
         gemma_revision = 'c1ac76e99d5513b141e8adde7288b85c3f9c32ec'
-        review_ctx_per_slot = {'G4': 8192, 'A100': 6144, 'L4': 4096}.get(tier, 4096)
+        review_ctx_per_slot = {'G4': 8192, 'A100': 6144, 'L4': 6144 if ctx_mode else 4096}.get(tier, 4096)
         gemma_catalog = [
             ('UD-Q8_K_XL', 'gemma-4-31B-it-UD-Q8_K_XL.gguf', 35_000_000_000),
             ('Q8_0', 'gemma-4-31B-it-Q8_0.gguf', 32_600_000_000),
