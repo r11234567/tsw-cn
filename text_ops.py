@@ -660,7 +660,10 @@ _ALLOW_PROSE_LATIN_LOWER = {w.lower() for w in {
     'Indusi', 'Mirel', 'BoBo', 'CoCo', 'kN', 'Koploper', 'Allegra', 'Duplex', 'Shinkansen',
     'Hp', 'Vr', 'Zs', 'Ks', 'Sh', 'Ne', 'Lf', 'Ra', 'Zp', 'Gs',
     'BNSF', 'DRS', 'AI', 'JNA', 'DIRFT', 'Pn', 'Nex', 'ZMS', 'ZWS', 'MFA', 'DMSL', 'LVZ', 'TRS', 'GSM',
+    'Postz', 'PbZ', 'ZvB', 'Westcode', 'Speedlink',
 }}
+_DE_UIC_COACH_CODE_RE = re.compile(r'^(?:AB|BD|WR|WL|AR|DA|DB|[ABDW])(?:[a-z]{1,6}(?:mz|dzf?|rz|pza?|mbz|mbdzf|nrz|imdzf|vmz|pmz|kimbz))$')
+_LONG_RAIL_CODE_RE = re.compile(r'^(?:[A-Z]{1,2}-[A-Z]{3,8}|[A-Z]{6,10})$')
 
 
 def find_bare_foreign_words(source: str, target: str) -> list[str]:
@@ -677,6 +680,18 @@ def find_bare_foreign_words(source: str, target: str) -> list[str]:
         if tok.lower() in _ALLOW_PROSE_LATIN_LOWER:
             continue
         if tok.isupper() and 2 <= len(tok) <= 5 and tok not in _FORBID_UPPER_IN_PROSE:
+            continue
+        if tok in source and _DE_UIC_COACH_CODE_RE.fullmatch(tok):
+            continue
+        if (
+            tok in source
+            and _LONG_RAIL_CODE_RE.fullmatch(tok)
+            and (
+                '-' in tok
+                or sum(c in 'AEIOU' for c in tok) == 0
+                or (len(tok) >= 7 and sum(c in 'AEIOU' for c in tok) <= 1 and re.search(r'[BCDFGHJKLMNPQRSTVWXZ]{4}', tok))
+            )
+        ):
             continue
         if tok not in seen:
             seen.add(tok)

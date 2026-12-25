@@ -506,6 +506,29 @@ class V9ContextAndGpuTests(unittest.TestCase):
         self.assertEqual(text_ops.audit_translation('Pn 53014 - Part 1', 'Pn 53014 - 第 1 部分'), [])
         self.assertEqual(text_ops.audit_translation('Drive BNSF freight', '驾驶 BNSF 货运列车'), [])
         self.assertEqual(text_ops.audit_translation('Run DRS locomotive to DIRFT', '驾驶 DRS 机车前往 DIRFT'), [])
+        # 3) German UIC coach codes, dispatch acronyms, and long uppercase consist codes pass bare_foreign_word,
+        #    while genuinely untranslated UK operators (Northern/Colas/Thameslink/Avanti) remain flagged
+        for src_ok, zh_ok in [
+            ('Couple the Bpmmbdzf control car', '连挂 Bpmmbdzf 控制车'),
+            ('Run Postz mail service', '驾驶 Postz 邮政列车'),
+            ('Operate PbZ empty stock with ZvB', '执行带 ZvB 的 PbZ 空车回送'),
+            ('Haul Z-SBDWSP and VSDGBAR wagons with HBARSDG', '牵引 Z-SBDWSP、VSDGBAR 与 HBARSDG 货车'),
+            ('Check Westcode brake on Speedlink service', '检查 Speedlink 货运列车的 Westcode 制动'),
+        ]:
+            self.assertEqual(text_ops.find_bare_foreign_words(src_ok, zh_ok), [], src_ok)
+        for src_bad, zh_bad in [
+            ('Drive the Northern train', '驾驶 Northern 列车'),
+            ('Operate Colas freight', '运行 Colas 货运'),
+            ('Board the Thameslink service', '乘坐 Thameslink 列车'),
+            ('Drive Avanti express', '驾驶 Avanti 特快'),
+        ]:
+            self.assertTrue(text_ops.find_bare_foreign_words(src_bad, zh_bad), src_bad)
+        uk = json.loads((ROOT / 'dictionaries' / 'L2_region' / 'uk.json').read_text(encoding='utf-8'))
+        self.assertEqual(uk['Colas'], '科拉斯铁路')
+        self.assertEqual(uk['Thameslink'], '泰晤士连线')
+        self.assertEqual(uk['Avanti'], '阿万蒂西海岸')
+        self.assertNotIn('Northern', uk)
+        self.assertEqual(uk['Northern Trains'], '北方列车')
 
 
 if __name__ == '__main__':
