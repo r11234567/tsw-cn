@@ -873,5 +873,51 @@ class V9ContextAndGpuTests(unittest.TestCase):
         self.assertIn("'--slot-prompt-similarity', '0.2'", rt_src)
 
 
+    def test_v929_l2_expansion(self):
+        """V9.2.9: Expanded 6 regional L2 dictionaries with signaling/cab terms and zero stopword collisions."""
+        import json
+        from eval import score_golden
+
+        expected_min = {
+            'de_at': 120,
+            'ch': 65,
+            'fr': 60,
+            'nl': 55,
+            'jp': 60,
+            'ca': 50,
+        }
+        stopwords = reference_pass._DOSSIER_TERM_STOPWORDS
+        for reg, min_cnt in expected_min.items():
+            d = json.loads((ROOT / 'dictionaries' / 'L2_region' / f'{reg}.json').read_text(encoding='utf-8'))
+            self.assertGreaterEqual(len(d), min_cnt, f'{reg}.json should have >= {min_cnt} entries')
+            for k in d:
+                self.assertNotIn(k.lower(), stopwords, f'{reg}.json key {k!r} collides with stopword')
+
+        # Spot-check high-frequency signaling & cab controls per region
+        de_m = score_golden.build_prod_matcher_for('de_at', 'Neckartalbahn')
+        self.assertEqual(de_m('Press PZB Wachsam at Hp 1 and set Richtungswender forward.').get('Hp 1'), 'Hp 1 开放信号')
+        self.assertEqual(de_m('Check Richtungswender and Bremsstellung before departure.').get('Richtungswender'), '反向器')
+
+        ch_m = score_golden.build_prod_matcher_for('ch', 'ArosaLine')
+        self.assertEqual(ch_m('Observe Fahrbegriff 2 on ETCS Level 1 LS approaching Landquart.').get('ETCS Level 1 LS'), 'ETCS 1 级有限监控')
+
+        fr_m = score_golden.build_prod_matcher_for('fr', 'LGVMediterranee')
+        self.assertEqual(fr_m('Lower the Pantographe at Baisse panto before Section de séparation.').get('Pantographe'), '受电弓')
+        self.assertEqual(fr_m('Apply Frein direct near Paris Gare de Lyon.').get('Paris Gare de Lyon'), '巴黎里昂')
+
+        nl_m = score_golden.build_prod_matcher_for('nl', 'ZwolleGroningen')
+        self.assertEqual(nl_m('Keep Dodemanspedaal pressed and release Deurvrijgave at Perron 2.').get('Dodemanspedaal'), '无人警惕踏板')
+
+        jp_m = score_golden.build_prod_matcher_for('jp', 'TadamiLine')
+        jp_hits = jp_m('Check Departure Signal and Master Controller, Local control and Rapid braking.')
+        self.assertEqual(jp_hits.get('Master Controller'), '主控制器')
+        self.assertNotIn('Local', jp_hits)
+        self.assertNotIn('Rapid', jp_hits)
+
+        ca_m = score_golden.build_prod_matcher_for('ca', 'CN_Oakville')
+        ca_hits = ca_m('Request OCS Clearance from the Rail Traffic Controller on Lakeshore West.')
+        self.assertEqual(ca_hits.get('OCS Clearance'), 'OCS 行车许可')
+        self.assertEqual(ca_hits.get('Rail Traffic Controller'), '铁路行车调度员')
+
 if __name__ == '__main__':
     unittest.main()
