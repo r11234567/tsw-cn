@@ -623,11 +623,26 @@ def build_pak_dossier(
         for k, v in station_map.items():
             if k and v:
                 stations_out[k] = v
+    if stations_out and sources and save_cache:
+        # Rank stations by frequency in this pak's texts so M-Z hubs are never dropped by alphabetical slicing
+        sta_hits: Counter = Counter()
+        sta_pats = [(k, re.compile(r'(?<!\w)' + re.escape(k) + r'(?!\w)', re.I)) for k in stations_out]
+        for src in sources:
+            if not src:
+                continue
+            for k, pat in sta_pats:
+                if pat.search(src):
+                    sta_hits[k] += 1
+        ranked_stations = dict(
+            sorted(stations_out.items(), key=lambda kv: (-sta_hits.get(kv[0], 0), kv[0]))[:80]
+        )
+    else:
+        ranked_stations = dict(list(stations_out.items())[:80])
 
     dossier = {
         'pak': pak,
         'region': region,
-        'stations': dict(sorted(stations_out.items())[:80]),
+        'stations': ranked_stations,
         'terms': terms_out,
         'wiki_notes': {k: v for k, v in list(wiki_notes.items())[:15]},
     }
@@ -688,6 +703,6 @@ def format_pak_dossier_prompt(
             if wiki_blk:
                 parts.append(wiki_blk)
     if prev_pairs:
-        recent = [{'en': en[:48], 'zh': zh[:48]} for en, zh in prev_pairs[-10:]]
+        recent = [{'en': en[:120], 'zh': zh[:120]} for en, zh in prev_pairs[-10:]]
         parts.append('<recent_module_translations>\n' + json.dumps(recent, ensure_ascii=False, separators=(',', ':')) + '\n</recent_module_translations>')
     return ('\n' + '\n'.join(parts)) if parts else ''

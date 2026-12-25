@@ -58,9 +58,11 @@ class V9ContextAndGpuTests(unittest.TestCase):
             self.assertEqual(g4['auto_quant_31b'], 'UD-Q8_K_XL')
             self.assertEqual(g4['kv_type'], 'q8_0')
             self.assertEqual(g4['max_slots_27b'], 12)
-            self.assertEqual(a100_40['auto_quant_27b'], 'Q8_0')
+            self.assertEqual(a100_40['auto_quant_27b'], 'Q6_K_XL')
             self.assertEqual(a100_40['auto_quant_31b'], 'UD-Q6_K_XL')
-            self.assertEqual(a100_40['max_slots_27b'], 6)
+            self.assertEqual(a100_40['max_slots_27b'], 4)
+            self.assertEqual(a100_pinned['auto_quant_27b'], 'Q8_0')
+            self.assertEqual(a100_pinned['max_slots_27b'], 6)
             self.assertIsNone(l4['auto_quant_27b'])
             self.assertEqual(l4['max_slots_27b'], 6)
 
@@ -403,6 +405,30 @@ class V9ContextAndGpuTests(unittest.TestCase):
             )
             self.assertEqual(ro_dos['terms'].get('Relief Line'), '缓行线')
             self.assertEqual((d_dir / 'BRClass805.json').read_text(encoding='utf-8'), before_disk)
+
+    def test_v916_p1_kv_prefix_order_station_freq_and_overhaul_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = load_colab_engine(Path(tmp))
+            dossier_blk = '\n【当前独立包】BRClass805（区域：uk）'
+            prefix = ns['_ROLE_PROMPT_CORE'] + dossier_blk
+            for role in ('cab_ui', 'timetable', 'objective', 'dialogue', 'lore', 'general'):
+                p_fresh = ns['build_role_system_prompt'](role, dossier_blk, is_repair=False)
+                p_rep = ns['build_role_system_prompt'](role, dossier_blk, is_repair=True)
+                self.assertTrue(p_fresh.startswith(prefix), role)
+                self.assertTrue(p_rep.startswith(prefix), role)
+            many_stations = {f'AA_Stop_{i:02d}': f'甲站{i}' for i in range(90)}
+            many_stations['Wolverhampton'] = '伍尔弗汉普顿'
+            many_stations['Watford Junction'] = '沃特福德枢纽'
+            dos = reference_pass.build_pak_dossier(
+                'WCMLTest', 'uk',
+                ['Train from Wolverhampton to Watford Junction', 'Depart Wolverhampton platform 2'],
+                station_map=many_stations, cache_dir=Path(tmp) / 'dossiers', online=False,
+            )
+            self.assertIn('Wolverhampton', dos['stations'])
+            self.assertIn('Watford Junction', dos['stations'])
+            prompt_blk = reference_pass.format_pak_dossier_prompt(dos)
+            self.assertIn('伍尔弗汉普顿', prompt_blk)
+            self.assertIn('沃特福德枢纽', prompt_blk)
 
 
 if __name__ == '__main__':
