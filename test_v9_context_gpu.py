@@ -671,6 +671,83 @@ class V9ContextAndGpuTests(unittest.TestCase):
         self.assertEqual(us['Cut-In'], '投入')
         self.assertIn('Cut-In,投入', glossary)
 
+    def test_v925_p0_p1_p2_fixes(self):
+        """V9.2.5: stopword-guarded common English terms, routes.json region lookup,
+        slot_ctx max_tokens cap, acronym region gate, throughput.jsonl in Context-First,
+        score_golden prod matcher, compact review length salvage, and no_han exemptions.
+        """
+        import ast
+        from collections import Counter
+        import reference_pass
+        import text_ops
+        import eval.score_golden as score_golden
+
+        rt_src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
+
+        # 1) High-frequency English words stay blocked from substring injection in build_term_matcher
+        matcher_us = score_golden.build_prod_matcher_for('us', 'CajonPass')
+        prose_hits = matcher_us('You may proceed on approach to Hillmorton Junction in bright sun with clearance.')
+        for w in ('May', 'Proceed', 'Approach', 'Junction', 'Bright', 'Clearance'):
+            self.assertNotIn(w, prose_hits)
+        self.assertEqual(matcher_us('Check the Brake Pipe pressure').get('Brake Pipe'), '列车管')
+
+        # 2) infer_pak_region_context resolves routes.json entries without explicit country prefixes
+        self.assertEqual(text_ops.infer_pak_region_context(['BremenOldenburg'])[0], 'de_at')
+        self.assertEqual(text_ops.infer_pak_region_context(['FifeCircle'])[0], 'uk')
+        self.assertEqual(text_ops.infer_pak_region_context(['HarlemLine'])[0], 'us')
+        self.assertIn("_rc = globals().get('META', {}).get('routes', {}).get('countries', {})", rt_src)
+
+        # 3) Dynamic max_tokens cap & Context-First prefix overhead + throughput.jsonl + L4 Q5_K_M cap=3
+        self.assertIn("globals()['ACTIVE_SLOT_CTX']", rt_src)
+        self.assertIn('_eff_ctx_chars = max(1200, ctx_chars - _prefix_overhead)', rt_src)
+        self.assertIn("stage='3/3 语境优先翻译'", rt_src)
+        self.assertIn("{'Q5_K_XL': 2, 'Q5_K_M': 3, 'Q4_K_M': 6, 'IQ4_XS': 6}", rt_src)
+
+        # 4) reference_pass acronym gate: uk/us skip acronym extraction; de_at allows rail acronyms but filters UI verbs
+        plan_uk = {
+            'individual_queue': ['w1'],
+            'item_meta': {'w1': ('s1', 'WCMLSouth', 'uk')},
+        }
+        plan_de = {
+            'individual_queue': ['w2'],
+            'item_meta': {'w2': ('s2', 'Neckartalbahn', 'de_at')},
+        }
+        strings_mock = {
+            's1': {'s': 'PRESS STOP OPEN XYZZ'},
+            's2': {'s': 'PRESS STOP OPEN XYZZ'},
+        }
+        res_uk = reference_pass.extract_unknown_route_terms(plan_uk, strings_mock, min_freq=1)
+        res_de = reference_pass.extract_unknown_route_terms(plan_de, strings_mock, min_freq=1)
+        self.assertEqual(res_uk, {})
+        de_terms = {r['term'] for r in res_de.get('Neckartalbahn', [])}
+        self.assertIn('XYZZ', de_terms)
+        self.assertNotIn('PRESS', de_terms)
+        self.assertNotIn('STOP', de_terms)
+        self.assertNotIn('OPEN', de_terms)
+
+        # 5) Pass-2 compact review length-truncation salvage
+        exec_ns = {'re': __import__('re'), 'json': json, 'Counter': Counter}
+        tree = ast.parse(rt_src)
+        for node in tree.body:
+            if (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+                    and node.targets[0].id in ('_THINK_BLOCK_RE', '_GEMMA_THINK_BLOCK_RE', '_CODE_FENCE_RE')):
+                exec(compile(ast.Module(body=[node], type_ignores=[]), 'colab_runtime.py', 'exec'), exec_ns)
+            elif isinstance(node, ast.FunctionDef) and node.name in ('_strip_thinking_and_fence', '_compact_review_results'):
+                exec(compile(ast.Module(body=[node], type_ignores=[]), 'colab_runtime.py', 'exec'), exec_ns)
+        truncated_json = '{"0":["OK"],"1":["修正译文","术语统一"],"2":["截断到一半'
+        salvaged = exec_ns['_compact_review_results'](truncated_json, 4, allow_truncated=True)
+        self.assertEqual(salvaged, {
+            0: {'ok': True, 'zh': '', 'note': ''},
+            1: {'ok': False, 'zh': '修正译文', 'note': '术语统一'},
+        })
+
+        # 6) P2: glossary.csv Train Stop Override -> 超控, and audit_translation no_han exemptions
+        glossary = (ROOT / 'glossary.csv').read_text(encoding='utf-8')
+        self.assertIn('Train Stop Override,列车停车超控', glossary)
+        self.assertNotIn('列车停车超驰', glossary)
+        self.assertNotIn('no_han', text_ops.audit_translation('GSMR', 'GSM-R'))
+        self.assertNotIn('no_han', text_ops.audit_translation('Sifa 203V', 'Sifa 203V'))
+
 
 if __name__ == '__main__':
     unittest.main()

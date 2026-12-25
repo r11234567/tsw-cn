@@ -1123,11 +1123,20 @@ def audit_translation(source: str, target: str) -> list[str]:
         )
         or re.fullmatch(r'[A-Za-z]{1,3}\s*[=<>]=?\s*[+-]?\d+(?:[.,]\d+)?', t_stripped)
     )
-    verbatim_exempt = same_temp or (unchanged and (
+    _norm_src = re.sub(r'[\s-]+', '', source.strip()).casefold()
+    _norm_tgt = re.sub(r'[\s-]+', '', t_stripped).casefold()
+    same_rail_acronym = bool(
+        _norm_src and _norm_src == _norm_tgt
+        and (t_stripped in _VERBATIM_RAIL_TOKENS
+             or any(re.sub(r'[\s-]+', '', k).casefold() == _norm_tgt for k in _VERBATIM_RAIL_TOKENS))
+    )
+    verbatim_exempt = same_temp or same_rail_acronym or (unchanged and (
         _unit_reading
         or is_verbatim_exempt_vehicle_code(source)
         or t_stripped in _VERBATIM_RAIL_TOKENS
         or all(tok in _VERBATIM_RAIL_TOKENS for tok in t_stripped.split())
+        or (any(tok in _VERBATIM_RAIL_TOKENS for tok in t_stripped.split())
+            and all(tok in _VERBATIM_RAIL_TOKENS or re.fullmatch(r'(?:\d+(?:[.,]\d+)?(?:k?V|m?A|k?Hz|km/h|mph|bar|psi|kW|MW|m|km|%|°C)?|V[=<>]\d+|km/h|mph|kV|Hz|bar|psi)', tok, re.I) for tok in t_stripped.split()))
         or re.fullmatch(r'(?:SJ|SO|SP)\s?\d{5,7} \d{5,7}', t_stripped)))
     if t_stripped == source.strip() and is_translatable(source) and not verbatim_exempt:
         issues.append('untranslated')
@@ -1403,10 +1412,44 @@ _REGION_BADGE = {
 }
 
 
+_ROUTES_COUNTRIES_CACHE: dict[str, str] | None = None
+
+
+def _load_routes_countries() -> dict[str, str]:
+    global _ROUTES_COUNTRIES_CACHE
+    if _ROUTES_COUNTRIES_CACHE is not None:
+        return _ROUTES_COUNTRIES_CACHE
+    out: dict[str, str] = {}
+    try:
+        import json as _json
+        from pathlib import Path as _Path
+        p = _Path(__file__).resolve().parent / 'dictionaries' / 'routes.json'
+        if p.is_file():
+            raw = _json.loads(p.read_text(encoding='utf-8')).get('countries') or {}
+            for k, v in raw.items():
+                if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                    vv = 'de_at' if v.strip().lower() in ('de', 'at', 'de_at') else v.strip().lower()
+                    if vv in _REGION_BADGE:
+                        out[k.strip().lower()] = vv
+    except Exception:
+        pass
+    _ROUTES_COUNTRIES_CACHE = out
+    return out
+
+
 def infer_pak_region_context(paks: list[str], namespace: str = '') -> tuple[str, str, str]:
     """Infer (region, ctx_domain, ctx_label) from pak names and optional locres namespace."""
+    routes_map = _load_routes_countries()
+    region = ''
+    for pk in (paks or ()):
+        hit = routes_map.get(str(pk or '').strip().lower())
+        if hit:
+            region = hit
+            break
     joined = ' '.join(paks or ())
-    if _REGION_CZ_RE.search(joined):
+    if region:
+        pass
+    elif _REGION_CZ_RE.search(joined):
         region = 'cz'
     elif _REGION_CH_RE.search(joined):
         region = 'ch'

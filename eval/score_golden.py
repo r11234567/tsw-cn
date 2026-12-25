@@ -98,35 +98,59 @@ def evaluate_dataset(
     return results, summary
 
 
-def load_prod_role_prompts() -> tuple[str, dict[str, str]]:
-    """Extract production _ROLE_PROMPT_CORE and ROLE_PROMPT_SUFFIXES directly from colab_runtime.py without executing it."""
-    tree = ast.parse((ROOT / 'colab_runtime.py').read_text(encoding='utf-8'))
-    core = ''
-    suffixes: dict[str, str] = {}
+def load_prod_runtime_helpers() -> dict:
+    """Extract production role prompts, tiered dictionary loader, and build_term_matcher from colab_runtime.py without executing top-level code."""
+    src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
+    tree = ast.parse(src)
+    ns: dict = {'re': re, 'json': json, 'Path': Path, 'ZIP_DICTIONARIES': {}, 'DICTIONARIES_DIR': ROOT / 'dictionaries'}
+    wanted_assigns = {'_ROLE_PROMPT_CORE', 'ROLE_PROMPT_SUFFIXES', '_PROMPT_TERM_STOPWORDS'}
+    wanted_funcs = {'_clean_dict_kv', 'load_tiered_dictionaries', '_is_short_upper_acronym', 'build_term_matcher'}
+    nodes = []
     for node in tree.body:
         if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            name = node.targets[0].id
-            if name == '_ROLE_PROMPT_CORE':
-                core = ast.literal_eval(node.value)
-            elif name == 'ROLE_PROMPT_SUFFIXES':
-                suffixes = ast.literal_eval(node.value)
-    if not core or not suffixes:
-        raise RuntimeError('Failed to extract production role prompts from colab_runtime.py')
-    return core, suffixes
+            if node.targets[0].id in wanted_assigns:
+                nodes.append(node)
+        elif isinstance(node, ast.FunctionDef) and node.name in wanted_funcs:
+            nodes.append(node)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), 'colab_runtime.py', 'exec'), ns)
+    if not ns.get('_ROLE_PROMPT_CORE') or not ns.get('ROLE_PROMPT_SUFFIXES') or not ns.get('load_tiered_dictionaries'):
+        raise RuntimeError('Failed to extract production runtime helpers from colab_runtime.py')
+    return ns
 
 
-def match_region_terms(src: str, region_glossary: dict[str, str]) -> dict[str, str]:
-    hits: dict[str, str] = {}
-    for en, zh in region_glossary.items():
-        if en and zh and re.search(r'(?<!\w)' + re.escape(en) + r'(?!\w)', src, re.I):
-            hits[en] = zh
-    return hits
+def load_prod_role_prompts() -> tuple[str, dict[str, str]]:
+    """Extract production _ROLE_PROMPT_CORE and ROLE_PROMPT_SUFFIXES directly from colab_runtime.py without executing it."""
+    ns = load_prod_runtime_helpers()
+    return ns['_ROLE_PROMPT_CORE'], ns['ROLE_PROMPT_SUFFIXES']
+
+
+def build_prod_matcher_for(region: str, pak: str = '', helpers: dict | None = None):
+    """Build production-aligned tiered term matcher (L1 + L2[region] + L3[pak] + curated_overrides, filtered by _PROMPT_TERM_STOPWORDS)."""
+    ns = helpers if helpers is not None else load_prod_runtime_helpers()
+    tiered = ns['load_tiered_dictionaries'](zip_dicts={}, drive_dir=ROOT / 'dictionaries')
+    merged: dict[str, str] = {}
+    curated_path = ROOT / 'curated_overrides.json'
+    if curated_path.is_file():
+        merged.update(ns['_clean_dict_kv'](json.loads(curated_path.read_text(encoding='utf-8'))))
+    merged.update(tiered.get('L1', {}))
+    merged.update((tiered.get('L2') or {}).get(region, {}))
+    if pak and pak in (tiered.get('L3') or {}):
+        merged.update(tiered['L3'][pak])
+    stopwords = ns.get('_PROMPT_TERM_STOPWORDS') or set()
+    compiled = [
+        (re.compile(r'(?<!\w)' + re.escape(en) + r'(?!\w)', re.I), en, zh)
+        for en, zh in merged.items()
+        if en and zh and en.lower() not in stopwords
+    ]
+    return ns['build_term_matcher'](compiled)
 
 
 def translate_online(items: list[dict], endpoint: str, model: str, api_key: str = '') -> dict[str, str]:
     url = endpoint.rstrip('/') + '/v1/chat/completions'
-    core_prompt, role_suffixes = load_prod_role_prompts()
-    glossary_cache: dict[str, dict[str, str]] = {}
+    helpers = load_prod_runtime_helpers()
+    core_prompt = helpers['_ROLE_PROMPT_CORE']
+    role_suffixes = helpers['ROLE_PROMPT_SUFFIXES']
+    matcher_cache: dict[tuple[str, str], object] = {}
     grouped: dict[tuple[str, str], list[dict]] = defaultdict(list)
     for it in items:
         grouped[(it['region'], it['role'])].append(it)
@@ -134,17 +158,18 @@ def translate_online(items: list[dict], endpoint: str, model: str, api_key: str 
     preds: dict[str, str] = {}
     batch_size = 12
     for (region, role), group_items in sorted(grouped.items()):
-        if region not in glossary_cache:
-            glossary_cache[region] = load_region_glossary(region)
-        reg_gloss = glossary_cache[region]
         sys_prompt = core_prompt + role_suffixes.get(role, role_suffixes.get('general', ''))
         for i in range(0, len(group_items), batch_size):
             chunk = group_items[i:i + batch_size]
             user_rows = []
             for j, it in enumerate(chunk):
-                _, _, ctx_label = text_ops.infer_pak_region_context([it['pak']])
+                pak = it.get('pak', '')
+                mkey = (region, pak)
+                if mkey not in matcher_cache:
+                    matcher_cache[mkey] = build_prod_matcher_for(region, pak, helpers)
+                _, _, ctx_label = text_ops.infer_pak_region_context([pak])
                 row_obj: dict = {'id': j, 'role': role, 'ctx': ctx_label, 'src': it['src']}
-                terms = match_region_terms(it['src'], reg_gloss)
+                terms = matcher_cache[mkey](it['src'])
                 if terms:
                     row_obj['terms'] = terms
                 user_rows.append(row_obj)

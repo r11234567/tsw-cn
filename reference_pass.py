@@ -309,6 +309,11 @@ _ACRONYM_STOP = {
     'BRAKE','CAMERA','HANDLE','COUPLE','DOORS','PAUSE','SPEED','STOPPED','LIGHTS','POWER','SWITCH',
     'SIGNAL','ROUTE','TRACK','CHECK','READY','ENTER','PRESS','RELEASE','APPLY','CLOSE','RIGHT',
     'FRONT','MOTOR','PANEL','RESET','ALERT','SOUND','AUDIO','VIDEO','SETUP','DRIVE','LEVEL','LIMIT','ALARM',
+    'START','STOP','OPEN','HOLD','LOCK','NEXT','MENU','AUTO','MANUAL','WARN','TEST','OFF','ON',
+    'BACK','EXIT','SAVE','LOAD','PLAY','PAUSE','SKIP','DONE','VIEW','HELP','INFO','SHOW','HIDE',
+    'MOVE','TURN','PUSH','PULL','LEFT','DOWN','FULL','HALF','FAST','SLOW','HIGH','LOW','MAIN',
+    'MODE','TYPE','NAME','TIME','DATE','PAGE','LIST','ITEM','TEXT','LINE','DOOR','LAMP','BELL',
+    'HORN','GEAR','CREW','RAIL','YARD','PORT','WEST','EAST','NORTH','SOUTH',
 }
 _WIKI_RAIL_RE = re.compile(
     r'\b(?:rail|railway|railroad|train|locomotive|station|depot|yard|siding|junction|signal|signalling|'
@@ -367,11 +372,13 @@ def extract_unknown_route_terms(plan, strings, *, min_freq: int = 1, max_per_rou
             continue
         matched_lower = {k.casefold() for k in (match_fn(src, region, pak) if match_fn else {})}
         cands: list[tuple[str, str]] = []
-        for tok in set(_ACRONYM_CAND_RE.findall(src)):
-            if tok in _ACRONYM_STOP or tok.isdigit() or re.fullmatch(r'\d[A-Z]\d{2}', tok):
-                continue
-            if tok.casefold() not in known_fixed and tok.casefold() not in matched_lower:
-                cands.append((tok, 'acronym'))
+        allow_acronym_lookup = (region or '').lower() in ('de_at', 'cz', 'fr', 'ch', 'nl')
+        if allow_acronym_lookup:
+            for tok in set(_ACRONYM_CAND_RE.findall(src)):
+                if tok in _ACRONYM_STOP or tok.isdigit() or re.fullmatch(r'\d[A-Z]\d{2}', tok):
+                    continue
+                if tok.casefold() not in known_fixed and tok.casefold() not in matched_lower:
+                    cands.append((tok, 'acronym'))
         for tok in set(_DIACRITIC_CAND_RE.findall(src)):
             if tok.casefold() not in known_fixed and tok.casefold() not in matched_lower:
                 cands.append((tok, 'foreign'))

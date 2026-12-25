@@ -204,7 +204,7 @@ class ReferencePass(unittest.TestCase):
         strings = {sid1: {'s': s1}, sid2: {'s': s2}}
         unknowns = refs.extract_unknown_route_terms(plan, strings)
         uk_terms = {x['term'] for x in unknowns.get('FreightlinerBRClass70', [])}
-        self.assertIn('QXYZ', uk_terms)
+        self.assertNotIn('QXYZ', uk_terms)
         self.assertIn('Eastcroft Down Siding', uk_terms)
 
         seen_urls = []

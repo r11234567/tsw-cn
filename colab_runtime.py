@@ -1017,6 +1017,7 @@ _PROMPT_TERM_STOPWORDS = {
     'car', 'coach', 'sand', 'blind', 'active', 'volume', 'forward', 'reverse',
     'cabin', 'isolated', 'released', 'intermittent', 'energised', 'open', 'close',
     'northern', 'neutral', 'couple',
+    'may', 'mar', 'apr', 'bright', 'lap', 'junction', 'proceed', 'approach', 'clearance',
 }
 
 
@@ -1325,7 +1326,12 @@ def _reference(rec):
     if mode == 'auto':
         role = rec.get('role') or infer_text_role(src, rec.get('slot', ''), rec.get('ns', ''))
         paks = rec.get('paks') or ()
-        region = infer_pak_region_context(list(paks), rec.get('ns', ''))[0] if paks else 'global'
+        _rc = globals().get('META', {}).get('routes', {}).get('countries', {})
+        _c_hit = next((_rc[pk] for pk in paks if pk in _rc), '')
+        if _c_hit:
+            region = 'de_at' if str(_c_hit).lower() in ('de', 'at', 'de_at') else str(_c_hit).lower()
+        else:
+            region = infer_pak_region_context(list(paks), rec.get('ns', ''))[0] if paks else 'global'
         is_editorial = role in ('lore', 'dialogue') or is_tutorial_or_scenario_title(src)
         is_eu_nontt = region in ('cz', 'de_at', 'ch') and role != 'timetable' and not is_boilerplate_drive_service_desc(src)
         if is_editorial:
@@ -2401,6 +2407,10 @@ def llm_translate_batch(
     user_json = json.dumps(items, ensure_ascii=False, separators=(',',':'))
     user_content = f'{user_prefix}\n{user_json}' if user_prefix else user_json
     max_tok_cap = 6144 if globals().get('CONTEXT_FIRST_MODE') else 2800
+    _active_slot_ctx = int(globals().get('ACTIVE_SLOT_CTX') or 0)
+    if _active_slot_ctx > 0:
+        _est_in = int(len(system_prompt) * 0.45 + len(user_content) * 0.5) + 256
+        max_tok_cap = min(max_tok_cap, max(384, _active_slot_ctx - _est_in - 128))
     payload = {
         'model': model_name,
         'temperature': temperature,
@@ -3102,6 +3112,9 @@ def execute_translation_plan(
                         # Split module chunks on role boundaries (preserving appearance order) so genres never mix;
                         # within Scenario/Training/Journey modules, co-batch objective + dialogue (each row carries 'role')
                         # so alternating instructions and radio chatter share context instead of fragmenting into solo(1).
+                        _dossier_chars = len(fmt_dossier_fn(dossier, prev_pairs=None, include_wiki=False)) if (callable(fmt_dossier_fn) and dossier) else 0
+                        _prefix_overhead = min(int(ctx_chars * 0.45), int(_dossier_chars * 0.5) + 450)
+                        _eff_ctx_chars = max(1200, ctx_chars - _prefix_overhead)
                         cur_batch, cur_chars, cur_role, cur_card = [], 0, None, False
                         mod_batches: list[tuple[str, list[str]]] = []
                         for wid in mod_wids:
@@ -3111,7 +3124,7 @@ def execute_translation_plan(
                             row_preview, _ = _ind_row(wid, 0)
                             cost = len(json.dumps(row_preview, ensure_ascii=False))
                             row_cap = min(ctx_rows, 5) if w_card else ctx_rows
-                            if cur_batch and (w_role != cur_role or w_card != cur_card or len(cur_batch) >= row_cap or cur_chars + cost > ctx_chars):
+                            if cur_batch and (w_role != cur_role or w_card != cur_card or len(cur_batch) >= row_cap or cur_chars + cost > _eff_ctx_chars):
                                 mod_batches.append((cur_role, cur_batch))
                                 cur_batch, cur_chars = [], 0
                             cur_role, cur_card = w_role, w_card
@@ -3160,6 +3173,10 @@ def execute_translation_plan(
                 workers = max(1, min(int(active_slots or 1), len(module_tasks) or 1))
                 pbar_lock = threading.Lock()
                 pbar = tqdm_cls(total=len(stage3_queue), unit='条', desc=f'3/3 语境优先翻译 ({workers}路模块并发)') if tqdm_cls else None
+                ctx_tp_started = time.monotonic()
+                ctx_tp_meter = globals().get('_meter')
+                ctx_tp_init_calls = ctx_tp_meter.calls if ctx_tp_meter is not None else 0
+                ctx_tp_stats = {'submitted': 0, 'completed': 0, 'accepted': 0}
 
                 fmt_wiki_fn = globals().get('format_pak_wiki_context')
 
@@ -3221,8 +3238,11 @@ def execute_translation_plan(
                                 if wid in ans:
                                     rolling_pairs.append((strings[item_meta[wid][0]]['s'], ans[wid]))
                             rolling_pairs = rolling_pairs[-12:]
-                            if pbar:
-                                with pbar_lock:
+                            with pbar_lock:
+                                ctx_tp_stats['submitted'] += 1
+                                ctx_tp_stats['completed'] += len(batch)
+                                ctx_tp_stats['accepted'] += len(ans)
+                                if pbar:
                                     pbar.update(len(batch))
                     finally:
                         rolling_pairs.clear()
@@ -3239,6 +3259,26 @@ def execute_translation_plan(
                 finally:
                     if pbar:
                         pbar.close()
+                    if ctx_tp_stats['completed'] and 'OUTPUT_DIR' in globals():
+                        _sec = time.monotonic() - ctx_tp_started
+                        _ev = dict(
+                            stage='3/3 语境优先翻译',
+                            slots=workers,
+                            completed=ctx_tp_stats['completed'],
+                            accepted=ctx_tp_stats['accepted'],
+                            seconds=round(_sec, 3),
+                            accepted_per_s=round(ctx_tp_stats['accepted'] / max(0.001, _sec), 3),
+                        )
+                        if ctx_tp_meter is not None:
+                            _ev.update(
+                                failed=ctx_tp_stats['completed'] - ctx_tp_stats['accepted'],
+                                extra_requests=max(0, ctx_tp_meter.calls - ctx_tp_init_calls - ctx_tp_stats['submitted']),
+                            )
+                        try:
+                            with (OUTPUT_DIR / 'throughput.jsonl').open('a', encoding='utf8') as _tf:
+                                _tf.write(json.dumps(_ev, ensure_ascii=False) + '\n')
+                        except Exception:
+                            pass
             else:
                 ind_repair = sorted([wid for wid in stage3_queue if ('ai', wid) in rejected_by_key], key=_stem_sort_key)
                 ind_fresh = sorted([wid for wid in stage3_queue if ('ai', wid) not in rejected_by_key], key=_stem_sort_key)
@@ -3390,9 +3430,27 @@ def _compact_review_schema(size):
             'required': keys, 'additionalProperties': False}
 
 
-def _compact_review_results(content, size):
+def _compact_review_results(content, size, *, allow_truncated: bool = False):
     # Preserve duplicate keys until validated. Absent or ambiguous IDs never pass.
-    pairs = json.loads(_strip_thinking_and_fence(content), object_pairs_hook=tuple)
+    cleaned = _strip_thinking_and_fence(content)
+    pairs = None
+    try:
+        pairs = json.loads(cleaned, object_pairs_hook=tuple)
+    except json.JSONDecodeError:
+        if not allow_truncated:
+            raise
+        # Salvage already-closed "<id>": [...] entries before the truncation cut point
+        recovered = []
+        dec = json.JSONDecoder()
+        for m in re.finditer(r'"(\d+)"\s*:\s*\[', cleaned):
+            key = m.group(1)
+            try:
+                val, _end = dec.raw_decode(cleaned, m.end() - 1)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(val, list):
+                recovered.append((key, val))
+        pairs = tuple(recovered)
     if not isinstance(pairs, tuple):
         return {}
     counts = Counter(k for k, _ in pairs)
@@ -3535,7 +3593,7 @@ def llm_review_batch(
     _response_status(content, choice.get('finish_reason'))
     if compact:
         if choice.get('finish_reason') == 'length':
-            return {}
+            return _compact_review_results(content, len(items), allow_truncated=True)
         res_compact = _compact_review_results(content, len(items))
         if not res_compact and items and thinking_on and use_json_schema:
             raise _GrammarThinkingConflict('compact json_schema + thinking returned non-structured output')
@@ -4263,8 +4321,8 @@ def start_llama_server(
                 elif tier == 'A100':
                     cap = min(req_slots, 6)
                 else:
-                    # L4 (22.5 GiB): Q5_K_M (~18.2 GiB) easily fits NP3/NP2 (20.5-21.0 GiB) with q8_0 KV
-                    cap = min(req_slots, {'Q5_K_XL': 2, 'Q5_K_M': 4, 'Q4_K_M': 6, 'IQ4_XS': 6}.get(q, 2))
+                    # L4 (22.5 GiB): Q5_K_M (~18.2 GiB) starts at NP3 (skipping NP4 OOM retry) with q8_0 KV
+                    cap = min(req_slots, {'Q5_K_XL': 2, 'Q5_K_M': 3, 'Q4_K_M': 6, 'IQ4_XS': 6}.get(q, 2))
             else:
                 cap = min(req_slots, {'Q8_K_XL': 12, 'Q8_0': 8, 'Q6_K_XL': 8, 'Q5_K_XL': 3, 'Q5_K_M': 6, 'Q4_K_M': 8, 'IQ4_XS': 2}[q])
             profiles = []
@@ -4374,6 +4432,11 @@ def start_llama_server(
                 active_slots = slots
                 serving_model = model_key
                 globals()['serving_effective_model'] = effective_model
+                if '-c' in extra_args:
+                    try:
+                        globals()['ACTIVE_SLOT_CTX'] = int(extra_args[extra_args.index('-c') + 1]) // max(1, int(active_slots or 1))
+                    except Exception:
+                        pass
                 print(f'模型已就绪: {prof_name} (实际模型={effective_model}, 并发槽位={active_slots})，日志 {log}', flush=True)
                 return chosen, active_slots
             stop_server()
