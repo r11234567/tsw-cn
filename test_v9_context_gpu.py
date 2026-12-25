@@ -491,6 +491,22 @@ class V9ContextAndGpuTests(unittest.TestCase):
             self.assertIn('Wolverhampton', dos['stations'])
             self.assertFalse((cache_dir / 'WCMLUncached.json').exists())
 
+    def test_v919_e2e_pak_regex_batch_merge_audit_units_and_mod_stations(self):
+        import text_ops
+        # 1) Non-letter boundaries match real pak names without falling into global
+        self.assertEqual(text_ops.infer_pak_region_context(['BR145Expert'])[0], 'de_at')
+        self.assertEqual(text_ops.infer_pak_region_context(['TGV_GermanSafety'])[0], 'fr')
+        self.assertEqual(text_ops.infer_pak_region_context(['TSW7-SY-SouthYorkshireCommuter'])[0], 'uk')
+        self.assertEqual(text_ops.infer_pak_region_context(['SevernValleyRailwayWIP_V0-1-41'])[0], 'uk')
+        self.assertEqual(text_ops.infer_pak_region_context(['!BrandedFCA'])[0], 'uk')
+        self.assertEqual(text_ops.infer_pak_region_context(['UKGBJNA'])[0], 'uk')
+        # 2) Real-corpus audit_translation false positives eliminated
+        for ok_tok in ('V=0', 'V>0', '{Temperature} °C', '{TargetSpeed}km/h', 'ZMS', 'ZWS', 'MFA', 'DMSL', 'LVZ', 'TRS', 'GSM'):
+            self.assertEqual(text_ops.audit_translation(ok_tok, ok_tok), [], ok_tok)
+        self.assertEqual(text_ops.audit_translation('Pn 53014 - Part 1', 'Pn 53014 - 第 1 部分'), [])
+        self.assertEqual(text_ops.audit_translation('Drive BNSF freight', '驾驶 BNSF 货运列车'), [])
+        self.assertEqual(text_ops.audit_translation('Run DRS locomotive to DIRFT', '驾驶 DRS 机车前往 DIRFT'), [])
+
 
 if __name__ == '__main__':
     unittest.main()

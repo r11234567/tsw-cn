@@ -3098,11 +3098,15 @@ def execute_translation_plan(
                     for m_name, mod_pairs in sorted(by_mod.items()):
                         mod_pairs.sort(key=lambda pair: (pair[0], strings[item_meta[pair[1]][0]]['s'].lower()))
                         mod_wids = [w for _, w in mod_pairs]
-                        # Split module chunks on role boundaries (preserving appearance order) so genres never mix
+                        is_story_mod = m_name.startswith(('Scenario:', 'Training:', 'Journey:'))
+                        # Split module chunks on role boundaries (preserving appearance order) so genres never mix;
+                        # within Scenario/Training/Journey modules, co-batch objective + dialogue (each row carries 'role')
+                        # so alternating instructions and radio chatter share context instead of fragmenting into solo(1).
                         cur_batch, cur_chars, cur_role, cur_card = [], 0, None, False
                         mod_batches: list[tuple[str, list[str]]] = []
                         for wid in mod_wids:
-                            w_role = _role_of(wid)
+                            raw_role = _role_of(wid)
+                            w_role = 'dialogue' if (is_story_mod and raw_role in ('objective', 'dialogue')) else raw_role
                             w_card = is_vehicle_card(strings[item_meta[wid][0]]['s'])
                             row_preview, _ = _ind_row(wid, 0)
                             cost = len(json.dumps(row_preview, ensure_ascii=False))
@@ -3115,6 +3119,25 @@ def execute_translation_plan(
                             cur_chars += cost
                         if cur_batch:
                             mod_batches.append((cur_role, cur_batch))
+                        # Coalesce tiny <=2-row prose fragments into adjacent compatible prose batches within the same module
+                        _PROSE_ROLES = ('objective', 'dialogue', 'lore', 'general')
+                        if len(mod_batches) > 1:
+                            merged_batches: list[tuple[str, list[str]]] = []
+                            for r_role, b_wids in mod_batches:
+                                b_has_card = any(is_vehicle_card(strings[item_meta[w][0]]['s']) for w in b_wids)
+                                if (
+                                    merged_batches
+                                    and len(b_wids) <= 2
+                                    and not b_has_card
+                                    and r_role in _PROSE_ROLES
+                                    and merged_batches[-1][0] in _PROSE_ROLES
+                                    and not any(is_vehicle_card(strings[item_meta[w][0]]['s']) for w in merged_batches[-1][1])
+                                    and len(merged_batches[-1][1]) + len(b_wids) <= ctx_rows
+                                ):
+                                    merged_batches[-1][1].extend(b_wids)
+                                else:
+                                    merged_batches.append((r_role, list(b_wids)))
+                            mod_batches = merged_batches
                         # Shard oversized non-story/non-training modules (>300 rows) into ~200-row parallel windows to eliminate tail stalls
                         if len(mod_wids) > 300 and not m_name.startswith(('Scenario:', 'Training:', 'Journey:')):
                             shard_batches, shard_wids, shard_idx = [], [], 1
@@ -3149,6 +3172,23 @@ def execute_translation_plan(
                     wiki_ctx_block = fmt_wiki_fn(dossier) if callable(fmt_wiki_fn) else ''
                     mod_header = f'【当前模块】{m_name}（共 {len(mod_wids)} 条，请严格按顺序连贯翻译并保持同组控件/剧情译名一致）'
                     dossier_top_terms = dict(list(((dossier or {}).get('terms') or {}).items())[:35])
+                    # Dynamically inject module-hit stations omitted from the static top-45 dossier cap into user_prefix
+                    dossier_top_stations = set(list(((dossier or {}).get('stations') or {}).keys())[:45])
+                    full_sta_map = stage1_sta.get(_pak) or {}
+                    extra_mod_stations: dict[str, str] = {}
+                    if full_sta_map:
+                        mod_joined = '\n'.join(strings[item_meta[w][0]]['s'] for w in mod_wids)
+                        for s_en, s_zh in full_sta_map.items():
+                            if s_en in dossier_top_stations or not s_en or not s_zh:
+                                continue
+                            if s_en in mod_joined and re.search(r'(?<!\w)' + re.escape(s_en) + r'(?!\w)', mod_joined):
+                                extra_mod_stations[s_en] = s_zh
+                                if len(extra_mod_stations) >= 30:
+                                    break
+                    mod_sta_block = (
+                        '【本模块补充站名】' + '；'.join(f'{k}={v}' for k, v in extra_mod_stations.items())
+                        if extra_mod_stations else ''
+                    )
 
                     def _dedup_row(wid, pos):
                         row, saved = _ind_row(wid, pos)
@@ -3165,6 +3205,8 @@ def execute_translation_plan(
                             is_rep = any(('ai', w) in rejected_by_key for w in batch)
                             sys_prompt = build_role_system_prompt(dom_role, static_dossier_block, is_repair=is_rep)
                             u_parts = [mod_header]
+                            if mod_sta_block:
+                                u_parts.append(mod_sta_block)
                             if wiki_ctx_block:
                                 u_parts.append(wiki_ctx_block)
                             if rolling_pairs:
@@ -3867,8 +3909,8 @@ def run_ai_review(
                 if callable(fmt_wiki_fn):
                     _rev_wiki_prefix[pak_n] = fmt_wiki_fn(dos)
 
-        # Gemma 4 + thinking conflicts with llama.cpp GBNF json_schema; start with plain JSON while keeping compact=True
-        init_schema = not (r_thinking_on and compact and 'gemma' in model_name.lower())
+        # Gemma 4 + thinking conflicts with llama.cpp GBNF json_schema regardless of compact mode; start with plain JSON
+        init_schema = not (r_thinking_on and 'gemma' in model_name.lower())
         review_state = {'use_json_schema': init_schema, 'compact': compact}
 
         def _rev_worker(batch):
