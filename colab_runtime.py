@@ -3363,7 +3363,7 @@ def llm_review_batch(
         chat_kwargs = {'enable_thinking': True} if 'gemma' in model_name.lower() else {'enable_thinking': True, 'reasoning_effort': effort}
         temp = float(globals().get('AI_REVIEW_TEMPERATURE', 0.6)) if temperature is None else temperature
         tp = float(globals().get('AI_REVIEW_TOP_P', 0.95)) if top_p is None else top_p
-        max_toks = 1600 if compact else 3200
+        max_toks = 1800 if compact else 3200
     else:
         chat_kwargs = {'enable_thinking': False}
         temp = 0.15 if temperature is None else temperature
@@ -3834,7 +3834,7 @@ def run_ai_review(
             return (region, pak_name, role, clustering_stem_key(src), src.lower())
 
         batches = list(make_batches(sorted(candidates, key=_rev_sort_key), _rev_row, r_batch,
-                                    max_chars=2400 if compact else 1400))
+                                    max_chars=4800 if compact else 1400))
         try:
             if r_thinking_on and batches:
                 _rev_worker(batches[0])
