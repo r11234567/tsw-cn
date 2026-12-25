@@ -833,6 +833,7 @@ _REASON_HINTS = {
     'bare_foreign_word': '中文译文中裸留未翻译的外文词（请全部译为自然纯中文，不要附加英文括号注释）',
     'unsolicited_paren_gloss': '原文不含括号，请删除站名/地名/运营商后冗余的英文括号注释，直接输出自然纯中文',
     'awkward_vehicle_card': '车型牌卡语序生硬（英铁须保留 Class XX，如“运营商中文+涂装中文+Class XX 机车/动车组”；非英铁用“运营商中文+涂装中文+型号+型机车/动车组”）',
+    'class_xx_mistranslated': '英国铁路 Class XX 应保留“Class XX”编号，禁止译为“XX 型”或“车型 XX”',
     'inconsistent_oebb': 'ÖBB 请统一译为“奥铁”，勿混用“奥地利联邦铁路”或半截保留 ÖBB',
     'untranslated_foreign_place': '中文译文中裸留未翻译的外文地名或带变音符外文词（请直接完整汉化，不要保留外文原文或追加英文括号）',
     'sentence_dropped': '英文包含多句但中文译文明显漏翻整句',
@@ -1029,6 +1030,18 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
     for sp, tp, _hint in _DOMAIN_BAD_RULES:
         if sp.search(ss) and tp.search(zs):
             reasons.append('domain_mistranslation')
+            break
+
+    _NON_UK_CLASS_NUMS = {'750', '843', '043'}
+    for m_cls in re.finditer(r'\bClass\s+(\d{2,3}(?:/\d+)?)\b', ss, re.I):
+        cls_num = m_cls.group(1)
+        if cls_num.split('/', 1)[0] in _NON_UK_CLASS_NUMS:
+            continue
+        if (
+            not re.search(rf'\bClass\s*{re.escape(cls_num)}\b', zs, re.I)
+            and re.search(rf'(?:(?<!\d){re.escape(cls_num)}\s*型|车型\s*{re.escape(cls_num)}(?!\d))', zs)
+        ):
+            reasons.append('class_xx_mistranslated')
             break
 
     if check_sentence_drop(ss, zs, max_ratio=0.22):
@@ -1357,11 +1370,11 @@ def try_compose_formation(source: str, term_lookup: dict[str, str]) -> str | Non
 
 _REGION_CZ_RE = re.compile(r'(?:liberec|stara\s*paka|vsim_cz|\bcz\b|cd\d{3})', re.I)
 _REGION_CH_RE = re.compile(r'(?:arosa|bernina|luzern|lucerne|sursee|gotthard|albula|rhaetian|\brhb\b|\bsbb\b|rabe\s*523|allegra|\bch\b)', re.I)
-_REGION_NL_RE = re.compile(r'(?:zwolle|groningen|koploper|icmm|prorail|\bns_|\bnl\b)', re.I)
+_REGION_NL_RE = re.compile(r'(?:zwolle|groningen|koploper|icmm|prorail|nederland|ns_(?:icmm|sng|slt|virm|ddz|ddm|flirt|1700|1800)|\bnl\b)', re.I)
 _REGION_FR_RE = re.compile(r'(?:lgv|mediterranee|marseille|avignon|\bsncf\b|\btgv\b|\bfr\b)', re.I)
 _REGION_JP_RE = re.compile(r'(?:tadami|shinkansen|kiha\s*\d+|aizu|wakamatsu|\bjr\b|\bjp\b)', re.I)
 _REGION_CA_RE = re.compile(r'(?:oakville|canadian\s*national|canadian\s*pacific|via\s*rail|\bcn_?gp|\bca\b)', re.I)
-_REGION_US_RE = re.compile(r'(?:santafe|cajon|bnsf|sandpatch|horseshoe|clinchfield|sherman|harlem|peninsula|\bus\b)', re.I)
+_REGION_US_RE = re.compile(r'(?:santafe|cajon|bnsf|sandpatch|horseshoe|clinchfield|sherman|harlem|peninsula|norfolk|ns_heritage|dash8|dash9|sd70|sd40|gp38|gp40|es44|c40|ac4400|amtrak|csx|metrolink|caltrain|lirr|mbta|njt|\bus\b)', re.I)
 _REGION_DE_RE = re.compile(r'(?:neckartal|nurnberg|nuremberg|kassel|koln|aachen|spessart|almtal|austria|oebb|öbb|eurofima|westbahn|\bdb\b|\bbr101\b|\bbr145\b|\bbr193\b|\bbr204\b|\bbr412\b|\be94\b|sbn|srm|vbrg|dresden|flirt)', re.I)
 _REGION_UK_RE = re.compile(r'(?:wcml|crewe|preston|manchester|birmingham|cross.?city|medway|faversham|paddington|thames|ecw|london|southeastern|great.?western|gwr|tpe|tfw|emr|colas|freightliner|class\s*\d{2,3}|\bcl-|\bhst\b)', re.I)
 _REGION_BADGE = {

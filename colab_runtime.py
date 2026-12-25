@@ -1327,7 +1327,7 @@ def _reference(rec):
         paks = rec.get('paks') or ()
         region = infer_pak_region_context(list(paks), rec.get('ns', ''))[0] if paks else 'global'
         is_editorial = role in ('lore', 'dialogue') or is_tutorial_or_scenario_title(src)
-        is_eu_nontt = region in ('cz', 'de_at') and role != 'timetable' and not is_boilerplate_drive_service_desc(src)
+        is_eu_nontt = region in ('cz', 'de_at', 'ch') and role != 'timetable' and not is_boilerplate_drive_service_desc(src)
         if is_editorial:
             if len(src) > 650 or len(de) > 900:
                 return ''
@@ -1632,7 +1632,7 @@ def compute_work_plan(
             is_hi_abbr = (
                 2 <= len(k) <= 6
                 and ' ' not in k
-                and ((k.isupper() and k.replace('-', '').replace('.', '').isalnum()) or k in ('Rbf', 'Bbf', 'Hbf', 'Wye', 'Vlečka'))
+                and ((k.isupper() and k.replace('-', '').replace('.', '').isalnum()) or k in ('Rbf', 'Bbf', 'Hbf', 'Abzw', 'Üst', 'Bft', 'Awanst', 'Anst', 'RhB', 'ICMm', 'KiHa', 'Sifa', 'Wye', 'Vlečka'))
             )
             return (0 if is_hi_abbr else 1, -len(k))
         return dict(sorted(found.items(), key=_term_prio)[:limit])

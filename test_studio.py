@@ -1022,7 +1022,7 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(
             text_ops.hard_rejection_reasons(
                 'In this tutorial, you will learn how to carry out a full cold start on the Freightliner Class 70 locomotive.',
-                '在本教程中，您将学习如何对福莱特莱纳 70 型机车完成一次完整的冷启动。',
+                '在本教程中，您将学习如何对福莱特莱纳 Class 70 机车完成一次完整的冷启动。',
             ),
             [],
         )
@@ -1109,10 +1109,10 @@ class StudioTests(unittest.TestCase):
             ),
             [],
         )
-        # Awkward "X 型 OP" cards & inconsistent ÖBB caught; technical codes like "171 型 DMCL" allowed
+        # Awkward "X 型 OP" cards & inconsistent ÖBB caught; non-UK technical codes like "171 型 DMCL" allowed
         self.assertIn('awkward_vehicle_card', text_ops.hard_rejection_reasons('Class 375/3 SEB', '375/3 型 SEB'))
         self.assertIn('awkward_vehicle_card', text_ops.hard_rejection_reasons('Class 150/1 NT', '150/1 型 NT'))
-        self.assertEqual(text_ops.hard_rejection_reasons('Class 171 DMCL', '171 型 DMCL'), [])
+        self.assertEqual(text_ops.hard_rejection_reasons('BR 171 DMCL', '171 型 DMCL'), [])
         self.assertIn('inconsistent_oebb', text_ops.hard_rejection_reasons('ÖBB 5022 (Cityjet - VOR)', '奥地利联邦铁路 5022 型（“城市快线”-VOR）'))
         self.assertIn('inconsistent_oebb', text_ops.hard_rejection_reasons('ÖBB 5022 (Cityjet - OÖVV)', 'ÖBB 5022（Cityjet - 上奥地利）'))
 
@@ -2176,7 +2176,7 @@ class StudioTests(unittest.TestCase):
                     if len(calls) == 1:
                         rows.append({'id': it['id'], 'zh': '170/5 型 SEB'})  # triggers awkward_vehicle_card!
                     else:
-                        rows.append({'id': it['id'], 'zh': '东南铁路 170/5 型动车组'})
+                        rows.append({'id': it['id'], 'zh': '东南铁路 Class 170/5 动车组'})
                 payload = json.dumps({'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps({'rows': rows})}}]})
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
@@ -2202,7 +2202,7 @@ class StudioTests(unittest.TestCase):
                     url, 'qwen4', {},
                     feedback_fn=lambda k, bad: text_ops.describe_defects(src_text, bad),
                 )
-                self.assertEqual(ans, {'s1': '东南铁路 170/5 型动车组'})
+                self.assertEqual(ans, {'s1': '东南铁路 Class 170/5 动车组'})
                 self.assertEqual(len(calls), 2)
                 self.assertEqual(calls[0][0], 'FIXED_SYS_PROMPT')
                 self.assertEqual(calls[1][0], 'FIXED_SYS_PROMPT')  # Prefix Cache preserved!
@@ -2318,7 +2318,7 @@ class StudioTests(unittest.TestCase):
                             rows = [{'id': it['id'], 'zh': '170/5 型 SEB'} for it in items]
                         else:
                             rows = [
-                                {'id': it['id'], 'zh': '东南铁路 170/5 型动车组' if it['src'] == 'Class 170/5 SEB' else f'测试译文_{it["id"]}'}
+                                {'id': it['id'], 'zh': '东南铁路 Class 170/5 动车组' if it['src'] == 'Class 170/5 SEB' else f'测试译文_{it["id"]}'}
                                 for it in items
                             ]
                         content = json.dumps({'rows': rows}, ensure_ascii=False)
@@ -2358,7 +2358,7 @@ class StudioTests(unittest.TestCase):
                     'SYS_REP', url, 'qwen4', {},
                     feedback_fn=lambda k, bad: text_ops.describe_defects(src_veh, bad),
                 )
-                self.assertEqual(repaired, {'s_rep': '东南铁路 170/5 型动车组'})
+                self.assertEqual(repaired, {'s_rep': '东南铁路 Class 170/5 动车组'})
                 self.assertEqual(json.loads(req_log[2]['messages'][1]['content'])[0]['prev_bad'], '170/5 型 SEB')
                 self.assertIn('生硬', json.loads(req_log[2]['messages'][1]['content'])[0]['defect'])
 

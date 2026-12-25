@@ -236,7 +236,7 @@ def prepare_references(runtime,data,*,online=False,limit=8):
             for row in csv.DictReader(f):
                 region,term,zh,url = (row.get(k,'') or '' for k in ('region','term','zh','url'))
                 key = region,term
-                if (term not in RESEARCH or region not in ('uk','us','de_at','cz')
+                if (term not in RESEARCH or region not in ('uk', 'us', 'de_at', 'cz', 'ch', 'nl', 'fr', 'jp', 'ca')
                         or row.get('approved')!='yes' or not url.startswith('https://')
                         or not re.fullmatch(r'[\u3400-\u9fffA-Za-z0-9 （）/-]{2,24}',zh)
                         or not re.search(r'[\u3400-\u9fff]',zh) or blocked(term,zh)):
@@ -578,7 +578,7 @@ def build_pak_dossier(
     term_hits: Counter = Counter()
     term_val: dict[str, str] = {}
     # Strict query whitelist: only facility proper nouns, foreign diacritic words, and non-English rail abbreviations
-    allow_acronym_lookup = region_l in ('de_at', 'cz', 'fr')
+    allow_acronym_lookup = region_l in ('de_at', 'cz', 'fr', 'ch', 'nl')
     cand_counts: Counter = Counter()
     for src in sources:
         if not src:
@@ -630,7 +630,7 @@ def build_pak_dossier(
         for k, v in station_map.items():
             if k and v:
                 stations_out[k] = v
-    if stations_out and sources and save_cache:
+    if stations_out and sources and (save_cache or not cached.get('stations')):
         # Rank stations by frequency in this pak's texts so M-Z hubs are never dropped by alphabetical slicing
         sta_hits: Counter = Counter()
         sta_pats = [(k, re.compile(r'(?<!\w)' + re.escape(k) + r'(?!\w)', re.I)) for k in stations_out]

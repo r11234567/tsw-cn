@@ -458,6 +458,39 @@ class V9ContextAndGpuTests(unittest.TestCase):
         self.assertEqual(text_ops.audit_translation('Dako LTR - Brake Mode', 'Dako LTR - 制动模式'), [])
         self.assertEqual(text_ops.audit_translation('Gs 216 Empty', 'Gs 216 空车'), [])
 
+    def test_v918_audit_followups_nl_us_jp_class_xx_and_dossier(self):
+        import text_ops
+        # 1) Norfolk Southern US packs must NOT be misclassified as NL
+        for us_pak in ('NS_Heritage', 'NS_Dash8_40CW', 'NS_GP38-2'):
+            self.assertEqual(text_ops.infer_pak_region_context([us_pak])[0], 'us', us_pak)
+        self.assertEqual(text_ops.infer_pak_region_context(['NS_ICMm'])[0], 'nl')
+        self.assertEqual(text_ops.infer_pak_region_context(['CN_GP38-2'])[0], 'ca')
+        # 2) jp.json must not contain bare Local/Rapid that pollute cab UI phrases
+        jp = json.loads((ROOT / 'dictionaries' / 'L2_region' / 'jp.json').read_text(encoding='utf-8'))
+        self.assertNotIn('Local', jp)
+        self.assertNotIn('Rapid', jp)
+        self.assertEqual(text_ops.find_glossary_violations('Local control', '本地控制', jp), [])
+        self.assertEqual(text_ops.find_glossary_violations('Rapid braking', '快速制动', jp), [])
+        # 3) Pass-1 hard_rejection_reasons catches mid-sentence Class XX -> XX 型
+        self.assertIn('class_xx_mistranslated', text_ops.hard_rejection_reasons('Drive the Class 805', '驾驶 805 型'))
+        self.assertEqual(text_ops.hard_rejection_reasons('Drive the Class 805', '驾驶 Class 805'), [])
+        # 4) ca.json Subdivision consistency
+        ca = json.loads((ROOT / 'dictionaries' / 'L2_region' / 'ca.json').read_text(encoding='utf-8'))
+        self.assertEqual(ca['Oakville Subdivision'], '奥克维尔区段')
+        self.assertEqual(ca['Subdivision'], '区段')
+        # 5) Uncached Pass-2 (save_cache=False) still ranks stations by frequency in memory without writing disk
+        with tempfile.TemporaryDirectory() as tmp:
+            many_stations = {f'Alpha{i:03d}': f'甲{i:03d}' for i in range(95)}
+            many_stations['Wolverhampton'] = '伍尔弗汉普顿'
+            cache_dir = Path(tmp) / 'dossiers'
+            dos = reference_pass.build_pak_dossier(
+                'WCMLUncached', 'uk',
+                ['Train to Wolverhampton', 'Depart Wolverhampton'],
+                station_map=many_stations, cache_dir=cache_dir, online=False, save_cache=False,
+            )
+            self.assertIn('Wolverhampton', dos['stations'])
+            self.assertFalse((cache_dir / 'WCMLUncached.json').exists())
+
 
 if __name__ == '__main__':
     unittest.main()
