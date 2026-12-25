@@ -322,7 +322,7 @@ _DOSSIER_TERM_STOPWORDS = {
     'northern', 'neutral', 'couple',
     'jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec',
     'bright', 'lap', 'junction', 'proceed', 'approach', 'clearance',
-    'guard', 'possession', 'portal', 'summit', 'helper', 'manifest',
+    'guard', 'summit',
 }
 _WIKI_RAIL_RE = re.compile(
     r'\b(?:rail|railway|railroad|train|locomotive|station|depot|yard|siding|junction|signal|signalling|'
@@ -681,15 +681,24 @@ def build_pak_dossier(
     return dossier
 
 
-def format_pak_wiki_context(dossier: dict | None) -> str:
-    """Render untrusted local-language Wikipedia summaries fenced in <wiki_context> for user-side injection only."""
+def format_pak_wiki_context(dossier: dict | None, batch_sources: list[str] | None = None) -> str:
+    """Render untrusted local-language Wikipedia summaries fenced in <wiki_context> for user-side injection only.
+
+    When batch_sources is provided, only include entries whose term actually appears in the batch.
+    """
     if not dossier:
         return ''
     wiki_notes = dossier.get('wiki_notes') or {}
+    joined_src = '\n'.join(s for s in (batch_sources or ()) if s) if batch_sources is not None else None
+    joined_low = joined_src.lower() if joined_src is not None else None
     lines: list[str] = []
     for q, info in list(wiki_notes.items())[:5]:
         if not isinstance(info, dict):
             continue
+        if joined_low is not None:
+            q_s = str(q or '').strip()
+            if not q_s or q_s.lower() not in joined_low or not re.search(r'(?<!\w)' + re.escape(q_s) + r'(?!\w)', joined_src, re.I):
+                continue
         summary = _sanitize_untrusted_text(info.get('summary') or info.get('snippet') or '', max_len=140)
         lang = _sanitize_untrusted_text(info.get('lang') or '', max_len=8)
         q_clean = _sanitize_untrusted_text(q, max_len=60)

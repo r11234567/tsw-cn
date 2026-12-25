@@ -778,11 +778,13 @@ class V9ContextAndGpuTests(unittest.TestCase):
         self.assertEqual(text_ops.infer_pak_region_context(['TS2Prototype-WindowsNoEditor-EastCoastMainline'])[0], 'uk')
         self.assertEqual(text_ops.infer_pak_region_context(['TS2Prototype-WindowsNoEditor-BremenOldenburg.pak'])[0], 'de_at')
 
-        # 3) All 12 months + high-ambiguity single words blocked from substring matching
+        # 3) All 12 months + high-ambiguity prose words blocked from substring matching; core rail terms allowed
         matcher_uk = score_golden.build_prod_matcher_for('uk', 'WCMLSouth')
         hits = matcher_uk('Guard the manifest at the summit portal in Jan Feb Jun Jul Aug Sep Oct Nov Dec before possession.')
-        for w in ('Guard', 'Manifest', 'Summit', 'Portal', 'Possession', 'Jan', 'Feb', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'):
+        for w in ('Guard', 'Summit', 'Jan', 'Feb', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'):
             self.assertNotIn(w, hits)
+        self.assertEqual(hits.get('Portal'), '地图边界')
+        self.assertEqual(hits.get('Possession'), '封锁施工')
 
         # 4) CJK-aware token estimator & sequential compact JSON salvage ignoring spoofed inner key
         rt_src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
@@ -823,6 +825,52 @@ class V9ContextAndGpuTests(unittest.TestCase):
         salvaged_noisy = exec_ns['_compact_review_results'](noisy, 3, allow_truncated=True)
         self.assertEqual(salvaged_noisy[0], {'ok': True, 'zh': '', 'note': ''})
         self.assertEqual(salvaged_noisy[1], {'ok': False, 'zh': '新译文', 'note': '修正'})
+
+    def test_v928_batch1_fixes(self):
+        """V9.2.8: restore_line_endings wired, region regex blindspots closed, fr.json no trailing 站 + 站站 guard,
+        ca->us / ch->de_at L2 inheritance, mod_tables key_modules, batch-filtered wiki_context, and slot-prompt-similarity.
+        """
+        import reference_pass
+        import text_ops
+        import eval.score_golden as score_golden
+
+        rt_src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
+        # 1) restore_line_endings wired in colab_runtime.py
+        self.assertGreaterEqual(rt_src.count('restore_line_endings('), 4)
+        self.assertEqual(text_ops.audit_translation('Line 1\r\nLine 2', text_ops.restore_line_endings('Line 1\r\nLine 2', '第一行\n第二行')), [])
+
+        # 2) Region regex blindspots closed
+        self.assertEqual(text_ops.infer_pak_region_context(['CN_SD70M_Mod'])[0], 'ca')
+        self.assertEqual(text_ops.infer_pak_region_context(['Custom_UK_Route_2026'])[0], 'uk')
+        self.assertEqual(text_ops.infer_pak_region_context(['AT_Semmering_Mod'])[0], 'de_at')
+
+        # 3) fr.json station names drop trailing 站 & 站站 is hard-rejected
+        fr_dict = json.loads((ROOT / 'dictionaries' / 'L2_region' / 'fr.json').read_text(encoding='utf-8'))
+        self.assertEqual(fr_dict['Marseille Saint-Charles'], '马赛圣夏尔')
+        self.assertEqual(fr_dict['Avignon TGV'], '阿维尼翁 TGV')
+        self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons('Marseille Saint-Charles Station', '马赛圣夏尔站站'))
+
+        # 4) Cross-region L2 inheritance: ca inherits us (Dynamic Brake / Helper / Manifest); ch inherits de_at
+        ca_matcher = score_golden.build_prod_matcher_for('ca', 'CN_Oakville')
+        ca_hits = ca_matcher('Use Dynamic Brake with the helper locomotive on this manifest freight.')
+        self.assertEqual(ca_hits.get('Dynamic Brake'), '动力制动')
+        self.assertEqual(ca_hits.get('Helper'), '补机')
+        self.assertEqual(ca_hits.get('Manifest'), '混编货运列车')
+        ch_matcher = score_golden.build_prod_matcher_for('ch', 'LuzernSursee')
+        de_d=json.loads((ROOT/'dictionaries/L2_region/de_at.json').read_text('utf-8')); ch_d=json.loads((ROOT/'dictionaries/L2_region/ch.json').read_text('utf-8')); k=next(x for x in de_d if x not in ch_d and x.isalpha() and len(x) not in (0,1,2,3,4)); self.assertEqual(ch_matcher(f'Check {k} ahead').get(k), de_d[k])
+
+        # 5) Batch-filtered wiki_context only injects terms mentioned in current batch
+        dos = {'wiki_notes': {'KVB': {'lang': 'fr', 'summary': 'French speed control'}, 'PZB': {'lang': 'de', 'summary': 'German train protection'}}}
+        w_kvb = reference_pass.format_pak_wiki_context(dos, batch_sources=['Activate KVB before departure.'])
+        self.assertIn('KVB', w_kvb)
+        self.assertNotIn('PZB', w_kvb)
+        self.assertEqual(reference_pass.format_pak_wiki_context(dos, batch_sources=['Open the doors.']), '')
+
+        # 6) mod_tables in pak_sid_modules, fragment char budget, Pass-2 2400 cap, and --slot-prompt-similarity
+        self.assertIn("for mod_name, mod_data in (mod_tables.get('mods') or {}).items():", rt_src)
+        self.assertIn('_batch_chars(merged_batches[-1][1]) + _batch_chars(b_wids) <= _eff_ctx_chars', rt_src)
+        self.assertIn('min(2400, max(768, 640 + 160 * len(items)))', rt_src)
+        self.assertIn("'--slot-prompt-similarity', '0.2'", rt_src)
 
 
 if __name__ == '__main__':

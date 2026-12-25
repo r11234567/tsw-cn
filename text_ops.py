@@ -833,7 +833,7 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'^Service\s+\{(?:%|Service)\}$', re.I), re.compile(r'服务'), '制动档位 Service {%}/{Service} 应译作“常用制动”，严禁译作“服务”'),
     (re.compile(r'\bTMD\b', re.I), re.compile(r'机车维修车库'), '英国铁路 TMD（Traction Maintenance Depot）请统一译作“机务检修段”，勿译作“机车维修车库”'),
     (re.compile(r'\bpantographs?\b', re.I), re.compile(r'集电弓'), 'Pantograph 请与大陆铁路规范一致统一译作“受电弓”，禁用“集电弓”'),
-    (re.compile(r'.+'), re.compile(r'制动[—\-/]?制动|站台站台|站车站|手柄手柄|执行操纵操作|进行操纵操作|尽量尽可能|发现[^，。；！？\n]{0,12}知识|厕所盥洗室|列车列车长|总风管风管|调车车辆|尽在在'), '译文出现重复词根或明显中文病句（如“站车站/手柄手柄/厕所盥洗室/总风管风管/尽在在”），请改写为自然通顺的简体中文'),
+    (re.compile(r'.+'), re.compile(r'制动[—\-/]?制动|站台站台|站车站|站站|手柄手柄|执行操纵操作|进行操纵操作|尽量尽可能|发现[^，。；！？\n]{0,12}知识|厕所盥洗室|列车列车长|总风管风管|调车车辆|尽在在'), '译文出现重复词根或明显中文病句（如“站站/站车站/手柄手柄/厕所盥洗室/总风管风管/尽在在”），请改写为自然通顺的简体中文'),
 ]
 
 _REASON_HINTS = {
@@ -1406,10 +1406,10 @@ _REGION_CH_RE = re.compile(r'(?:arosa|bernina|luzern|lucerne|sursee|gotthard|alb
 _REGION_NL_RE = re.compile(r'(?:zwolle|groningen|koploper|icmm|prorail|nederland|ns_(?:icmm|sng|slt|virm|ddz|ddm|flirt|1700|1800)|(?<![A-Za-z])nl(?![A-Za-z]))', re.I)
 _REGION_FR_RE = re.compile(r'(?:lgv|mediterranee|marseille|avignon|(?<![A-Za-z])sncf(?![A-Za-z])|(?<![A-Za-z])tgv(?![A-Za-z])|(?<![A-Za-z])fr(?![A-Za-z]))', re.I)
 _REGION_JP_RE = re.compile(r'(?:tadami|shinkansen|kiha\s*\d+|aizu|wakamatsu|(?<![A-Za-z])jr(?![A-Za-z])|(?<![A-Za-z])jp(?![A-Za-z]))', re.I)
-_REGION_CA_RE = re.compile(r'(?:oakville|canadian\s*national|canadian\s*pacific|via\s*rail|(?<![A-Za-z])cn_?gp|(?<![A-Za-z])ca(?![A-Za-z]))', re.I)
+_REGION_CA_RE = re.compile(r'(?:oakville|canadian\s*national|canadian\s*pacific|via\s*rail|(?<![A-Za-z])(?:cn|cp)_|(?<![A-Za-z])cn_?gp|(?<![A-Za-z])ca(?![A-Za-z]))', re.I)
 _REGION_US_RE = re.compile(r'(?:santafe|cajon|bnsf|sandpatch|horseshoe|clinchfield|sherman|harlem|peninsula|norfolk|ns_heritage|dash8|dash9|sd70|sd40|gp38|gp40|es44|c40|ac4400|amtrak|csx|metrolink|caltrain|lirr|mbta|njt|(?<![A-Za-z])us(?![A-Za-z]))', re.I)
-_REGION_DE_RE = re.compile(r'(?:neckartal|nek_dbb|nurnberg|nuremberg|kassel|koln|aachen|spessart|almtal|austria|oebb|öbb|eurofima|westbahn|(?<![A-Za-z])dbb?(?![A-Za-z])|(?<![A-Za-z])br(?:23|101|110|111|112|114|140|143|145|146|155|182|185|187|193|194|204|218|363|401|403|406|411|412|422|423|425|442|612|628|642|766)(?![0-9])|(?<![A-Za-z])e94(?![0-9])|sbn|srm|vbrg|dresden|flirt)', re.I)
-_REGION_UK_RE = re.compile(r'(?:wcml|crewe|preston|manchester|birmingham|cross.?city|medway|faversham|paddington|thames|ecw|london|southeastern|great.?western|south.?yorkshire|severn.?valley|ukgb|branded.?fca|gwr|tpe|tfw|emr|colas|freightliner|class\s*\d{2,3}|(?<![A-Za-z])cl-|(?<![A-Za-z])hst(?![A-Za-z]))', re.I)
+_REGION_DE_RE = re.compile(r'(?:neckartal|nek_dbb|nurnberg|nuremberg|kassel|koln|aachen|spessart|almtal|austria|semmering|vorarlberg|frankfurt|munich|münchen|hamburg|bremen|stuttgart|leipzig|ruhr|oebb|öbb|eurofima|westbahn|(?<![A-Za-z])(?:dbb?|at)(?![A-Za-z])|(?<![A-Za-z])br(?:23|101|110|111|112|114|140|143|145|146|155|182|185|187|193|194|204|218|363|401|403|406|411|412|422|423|425|442|612|628|642|766)(?![0-9])|(?<![A-Za-z])e94(?![0-9])|sbn|srm|vbrg|dresden|flirt)', re.I)
+_REGION_UK_RE = re.compile(r'(?:wcml|crewe|preston|manchester|birmingham|cross.?city|medway|faversham|paddington|thames|ecw|london|southeastern|great.?western|south.?yorkshire|severn.?valley|ukgb|branded.?fca|gwr|tpe|tfw|emr|colas|freightliner|class\s*\d{2,3}|(?<![A-Za-z])cl-|(?<![A-Za-z])(?:hst|uk)(?![A-Za-z]))', re.I)
 _REGION_BADGE = {
     'uk': 'UK', 'de_at': 'DE-AT', 'us': 'US', 'cz': 'CZ',
     'ch': 'CH', 'nl': 'NL', 'fr': 'FR', 'jp': 'JP', 'ca': 'CA', 'global': 'GLOBAL',

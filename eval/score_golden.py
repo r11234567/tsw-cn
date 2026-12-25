@@ -133,6 +133,9 @@ def build_prod_matcher_for(region: str, pak: str = '', helpers: dict | None = No
     if curated_path.is_file():
         merged.update(ns['_clean_dict_kv'](json.loads(curated_path.read_text(encoding='utf-8'))))
     merged.update(tiered.get('L1', {}))
+    parent_region = {'ca': 'us', 'ch': 'de_at'}.get(region)
+    if parent_region:
+        merged.update((tiered.get('L2') or {}).get(parent_region, {}))
     merged.update((tiered.get('L2') or {}).get(region, {}))
     if pak and pak in (tiered.get('L3') or {}):
         merged.update(tiered['L3'][pak])
@@ -146,29 +149,66 @@ def build_prod_matcher_for(region: str, pak: str = '', helpers: dict | None = No
 
 
 def translate_online(items: list[dict], endpoint: str, model: str, api_key: str = '') -> dict[str, str]:
+    import reference_pass
+
     url = endpoint.rstrip('/') + '/v1/chat/completions'
     helpers = load_prod_runtime_helpers()
     core_prompt = helpers['_ROLE_PROMPT_CORE']
     role_suffixes = helpers['ROLE_PROMPT_SUFFIXES']
     matcher_cache: dict[tuple[str, str], object] = {}
-    grouped: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    dossier_cache: dict[tuple[str, str], str] = {}
+    grouped: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
     for it in items:
-        grouped[(it['region'], it['role'])].append(it)
+        grouped[(it['region'], it.get('pak', ''), it['role'])].append(it)
+
+    response_schema = {
+        'type': 'object',
+        'properties': {
+            'rows': {
+                'type': 'array',
+                'items': {
+                    'type': 'object',
+                    'properties': {'id': {'type': 'integer'}, 'zh': {'type': 'string'}},
+                    'required': ['id', 'zh'],
+                    'additionalProperties': False,
+                },
+            }
+        },
+        'required': ['rows'],
+        'additionalProperties': False,
+    }
 
     preds: dict[str, str] = {}
     batch_size = 12
-    for (region, role), group_items in sorted(grouped.items()):
-        sys_prompt = core_prompt + role_suffixes.get(role, role_suffixes.get('general', ''))
+    for (region, pak, role), group_items in sorted(grouped.items()):
+        mkey = (region, pak)
+        if mkey not in matcher_cache:
+            matcher_cache[mkey] = build_prod_matcher_for(region, pak, helpers)
+        if mkey not in dossier_cache:
+            tiered = helpers['load_tiered_dictionaries'](zip_dicts={}, drive_dir=ROOT / 'dictionaries')
+            locked: dict[str, str] = dict(tiered.get('L1', {}))
+            parent_reg = {'ca': 'us', 'ch': 'de_at'}.get(region)
+            if parent_reg:
+                locked.update((tiered.get('L2') or {}).get(parent_reg, {}))
+            locked.update((tiered.get('L2') or {}).get(region, {}))
+            if pak and pak in (tiered.get('L3') or {}):
+                locked.update(tiered['L3'][pak])
+            dos = reference_pass.build_pak_dossier(
+                pak or region, region, [x['src'] for x in group_items],
+                locked_terms=locked, online=False, save_cache=False,
+            )
+            dossier_cache[mkey] = reference_pass.format_pak_dossier_prompt(dos, include_wiki=False)
+        dossier_block = dossier_cache[mkey]
+        sys_prompt = core_prompt + (f'\n{dossier_block}' if dossier_block else '') + role_suffixes.get(role, role_suffixes.get('general', ''))
         for i in range(0, len(group_items), batch_size):
             chunk = group_items[i:i + batch_size]
             user_rows = []
+            saved_tokens = []
             for j, it in enumerate(chunk):
-                pak = it.get('pak', '')
-                mkey = (region, pak)
-                if mkey not in matcher_cache:
-                    matcher_cache[mkey] = build_prod_matcher_for(region, pak, helpers)
+                masked_src, saved = text_ops.mask_protected(it['src'])
+                saved_tokens.append(saved)
                 _, _, ctx_label = text_ops.infer_pak_region_context([pak])
-                row_obj: dict = {'id': j, 'role': role, 'ctx': ctx_label, 'src': it['src']}
+                row_obj: dict = {'id': j, 'role': role, 'ctx': ctx_label, 'src': masked_src}
                 terms = matcher_cache[mkey](it['src'])
                 if terms:
                     row_obj['terms'] = terms
@@ -176,6 +216,8 @@ def translate_online(items: list[dict], endpoint: str, model: str, api_key: str 
             payload = {
                 'model': model,
                 'temperature': 0.1,
+                'chat_template_kwargs': {'enable_thinking': False},
+                'response_format': {'type': 'json_schema', 'schema': response_schema},
                 'messages': [
                     {'role': 'system', 'content': sys_prompt},
                     {'role': 'user', 'content': json.dumps(user_rows, ensure_ascii=False)},
@@ -194,7 +236,9 @@ def translate_online(items: list[dict], endpoint: str, model: str, api_key: str 
             for row in parsed.get('rows', []):
                 idx = int(row['id'])
                 if 0 <= idx < len(chunk):
-                    preds[chunk[idx]['id']] = str(row.get('zh', '')).strip()
+                    raw_zh = str(row.get('zh', '')).strip()
+                    restored = text_ops.unmask_protected(raw_zh, saved_tokens[idx]) or raw_zh
+                    preds[chunk[idx]['id']] = text_ops.restore_line_endings(chunk[idx]['src'], restored)
     return preds
 
 

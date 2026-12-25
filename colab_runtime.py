@@ -1019,7 +1019,7 @@ _PROMPT_TERM_STOPWORDS = {
     'northern', 'neutral', 'couple',
     'jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec',
     'bright', 'lap', 'junction', 'proceed', 'approach', 'clearance',
-    'guard', 'possession', 'portal', 'summit', 'helper', 'manifest',
+    'guard', 'summit',
 }
 
 
@@ -1496,6 +1496,20 @@ def compute_work_plan(
                 pak_sid_modules[(pak_n, sid_e)] = (str(km[key_s][0]), int(km[key_s][1]))
             else:
                 pak_sid_modules[(pak_n, sid_e)] = (f'Slot:{slot_stem}', seq_i)
+    for mod_name, mod_data in (mod_tables.get('mods') or {}).items():
+        mod_km = mod_data.get('key_modules') or {}
+        for slot, rows in (mod_data.get('native_tables') or {}).items():
+            slot_stem = Path(slot).stem
+            for seq_i, entry in enumerate(rows):
+                if len(entry) < 4 or not entry[3]:
+                    continue
+                key_s, sid_e = entry[0], entry[3]
+                if (mod_name, sid_e) in pak_sid_modules:
+                    continue
+                if key_s in mod_km and isinstance(mod_km[key_s], (list, tuple)) and len(mod_km[key_s]) >= 2:
+                    pak_sid_modules[(mod_name, sid_e)] = (str(mod_km[key_s][0]), int(mod_km[key_s][1]))
+                else:
+                    pak_sid_modules[(mod_name, sid_e)] = (f'Slot:{slot_stem}', seq_i)
 
     forced_set = {p.strip().lower() for p in force_retranslate_paks if p.strip()}
     force_all = 'all' in forced_set
@@ -1619,6 +1633,9 @@ def compute_work_plan(
             return hit
         scoped_ovr: dict[str, str] = {}
         scoped_ovr.update(tiered_dicts['L1'])
+        _parent_region = {'ca': 'us', 'ch': 'de_at'}.get(region)
+        if _parent_region:
+            scoped_ovr.update(tiered_dicts['L2'].get(_parent_region, {}))
         scoped_ovr.update(tiered_dicts['L2'].get(region, {}))
         scoped_ovr.update(_PAK_PHRASES.get(pak, {}))
         scoped_ovr.update(tiered_dicts['L3'].get(pak, {}))
@@ -2867,7 +2884,7 @@ def execute_translation_plan(
             if not unmasked:
                 _request_state.reject = 'marker_restore'
                 return None
-            unmasked = normalize_zh_punctuation(ep, unmasked)
+            unmasked = restore_line_endings(ep, normalize_zh_punctuation(ep, unmasked))
             if _gate(ep, unmasked, 'station'):
                 return unmasked
             _request_state.reject = '|'.join(hard_rejection_reasons(ep, unmasked, mode='station')) or 'blocked_pair'
@@ -3009,7 +3026,7 @@ def execute_translation_plan(
             if not unmasked:
                 _request_state.reject = 'marker_restore'
                 return None
-            unmasked = normalize_zh_punctuation(src, unmasked)
+            unmasked = restore_line_endings(src, normalize_zh_punctuation(src, unmasked))
             if _gate(src, unmasked, 'general'):
                 return unmasked
             _request_state.reject = '|'.join(hard_rejection_reasons(src, unmasked, mode='general')) or 'blocked_pair'
@@ -3155,6 +3172,8 @@ def execute_translation_plan(
                         # Coalesce tiny <=2-row prose fragments into adjacent compatible prose batches within the same module
                         _PROSE_ROLES = ('objective', 'dialogue', 'lore', 'general')
                         if len(mod_batches) > 1:
+                            def _batch_chars(wids_list):
+                                return sum(len(json.dumps(_ind_row(w, 0)[0], ensure_ascii=False)) for w in wids_list)
                             merged_batches: list[tuple[str, list[str]]] = []
                             for r_role, b_wids in mod_batches:
                                 b_has_card = any(is_vehicle_card(strings[item_meta[w][0]]['s']) for w in b_wids)
@@ -3166,6 +3185,7 @@ def execute_translation_plan(
                                     and merged_batches[-1][0] in _PROSE_ROLES
                                     and not any(is_vehicle_card(strings[item_meta[w][0]]['s']) for w in merged_batches[-1][1])
                                     and len(merged_batches[-1][1]) + len(b_wids) <= ctx_rows
+                                    and _batch_chars(merged_batches[-1][1]) + _batch_chars(b_wids) <= _eff_ctx_chars
                                 ):
                                     merged_batches[-1][1].extend(b_wids)
                                 else:
@@ -3246,7 +3266,13 @@ def execute_translation_plan(
                             if mod_sta_block:
                                 u_parts.append(mod_sta_block)
                             if wiki_ctx_block:
-                                u_parts.append(wiki_ctx_block)
+                                batch_srcs = [strings[item_meta[w][0]]['s'] for w in batch]
+                                try:
+                                    batch_wiki = fmt_wiki_fn(dossier, batch_sources=batch_srcs) if callable(fmt_wiki_fn) else wiki_ctx_block
+                                except TypeError:
+                                    batch_wiki = wiki_ctx_block
+                                if batch_wiki:
+                                    u_parts.append(batch_wiki)
                             if rolling_pairs:
                                 recent = [{'en': en[:120], 'zh': zh[:120]} for en, zh in rolling_pairs[-10:]]
                                 u_parts.append(
@@ -3570,7 +3596,7 @@ def llm_review_batch(
         chat_kwargs = {'enable_thinking': True} if 'gemma' in model_name.lower() else {'enable_thinking': True, 'reasoning_effort': effort}
         temp = float(globals().get('AI_REVIEW_TEMPERATURE', 0.25)) if temperature is None else temperature
         tp = float(globals().get('AI_REVIEW_TOP_P', 0.95)) if top_p is None else top_p
-        max_toks = min(1800, max(768, 560 + 120 * len(items))) if compact else 3200
+        max_toks = min(2400, max(768, 640 + 160 * len(items))) if compact else 3200
     else:
         chat_kwargs = {'enable_thinking': False}
         temp = 0.15 if temperature is None else temperature
@@ -3954,7 +3980,7 @@ def run_ai_review(
             if not fixed:
                 _request_state.reject = 'marker_restore'
                 return None
-            fixed = normalize_zh_punctuation(src, fixed)
+            fixed = restore_line_endings(src, normalize_zh_punctuation(src, fixed))
             if fixed.strip() == cur_raw.strip() or re.sub(r'\s+', '', fixed) == re.sub(r'\s+', '', cur_raw):
                 return {'ok': True, 'zh': cur_raw, 'note': ''}
             _, pak_n, reg_n, *_ = item_meta[wid]
@@ -4458,6 +4484,7 @@ def start_llama_server(
             cmd = [
                 str(binary[0]), '--host', '127.0.0.1', '--port', str(port),
                 '--no-webui', '--device', 'CUDA0', '--fit', 'off', '-ngl', '999',
+                '--slot-prompt-similarity', '0.2',
                 '--jinja', *reasoning_args, '--alias', chosen, '-m', weight_path,
             ] + extra_args
             print(f'正在启动 {gpu_name} [{tier}] | {free_mib:,} MiB | 配置 {prof_name} ({chosen})...', flush=True)
@@ -4607,7 +4634,7 @@ if sample_ids:
         unmasked = unmask_protected(zh, saved)
         if not unmasked:
             return None
-        unmasked = normalize_zh_punctuation(src, unmasked)
+        unmasked = restore_line_endings(src, normalize_zh_punctuation(src, unmasked))
         return unmasked if not _blocked_pair(src, unmasked) and is_acceptable_translation(src, unmasked, mode='general') else None
 
     preview_repair = [wid for wid in sample_ids if ('ai', wid) in plan['rejected_by_key']]
