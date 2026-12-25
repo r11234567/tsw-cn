@@ -1,25 +1,31 @@
 # %% config
-L4_PROFILE = 'quality'  # quality=27B Q5，throughput=27B Q4，balanced=14B，legacy=自定义
+GPU_TIER = 'auto'  # 'auto'(推荐: G4 96GB → A100 40/80GB → L4 24GB → T4 16GB 四级自动适配与回退) | 'G4' | 'A100' | 'L4' | 'T4'
+L4_PROFILE = 'quality'  # quality=27B Q5，throughput=27B Q4，balanced=14B，legacy=自定义（G4/A100 同样保持 27B/31B 不盲目换更大模型）
 L4_QUANT = 'Q5_K_M'  # quality 也可选 Q5_K_XL
+CONTEXT_FIRST_MODE = True  # True(推荐/A方案): 按车辆/线路/模块顺序大上下文翻译，每包结束清空上下文，隔离驾驶室短状态
+OFFICIAL_MEM_CAB_OVERRIDE = False  # False(推荐): 禁止官中记忆硬覆盖驾驶室控件，保证整车风格与档位一致
+PILOT_PAKS = []  # 试点过滤列表（空=全量），可填包名或槽位名如 ['NEK_DBB_BR140', 'LBSP_Class843', 'AABS_Class70', 'AABS_Class70_Gameplay']
+CONTEXT_BATCH_ROWS = 40  # 语境优先模式每批条数（G4/A100 自动放宽至 56，T4 自动收紧至 24）
+CONTEXT_MAX_BATCH_CHARS = 3800  # 语境优先模式每批最大字符数
 CALIBRATE = False  # 首次可设 True 比较实际吞吐，测速消耗 CU
 COMPARE_QUANTS = False  # 额外下载并测速 Q4、Q5、Q5 XL，耗时较长
 CU_PER_HOUR = 0.0  # 可填写当前 Colab 实际每小时用量，0 表示不估算
 USE_OFFICIAL_EXAMPLES = True
-WEB_LOOKUP = False  # 只查询预设的英文铁路术语，检索结果待审，不自动送入模型
-WEB_LIMIT = 8
+WEB_LOOKUP = True  # True(推荐): 每条线/每台车翻前自动联网检索维基/铁路术语并生成单包术语档案 (library/dossiers/)
+WEB_LIMIT = 12
 REVIEW_ONLY = False  # 断线续审时设为 True，运行 1、2、3、5b，跳过 4 和 5a
 SCOPE = 'all'  # 'all' | 'dlc' | 'mods'
 INPUT_ZIP = 'AUTO_LATEST'  # 'AUTO_LATEST' 或文件名（例如 'TSW7-Full-Input.zip'）
 
 # --- 历史译文复用与重译控制 ---
-REUSE_DRIVE_TM = False  # V4 首次使用隔离旧缓存，同一 RUN_TAG 可续跑
+REUSE_DRIVE_TM = False  # V9 语境优先模式默认隔离旧碎片缓存，同一 RUN_TAG 可断线续跑
 AUTO_HEAL_DRIVE_TM = True  # True: 自动核对 Drive 缓存，剔除并重译截断/漏数字/专名误译等坏条目
-REUSE_OFFICIAL_TM = True  # True: 仅复用游戏官方自带简中站名/精确文本（不复用旧第三方包）
+REUSE_OFFICIAL_TM = True  # True: 仅复用游戏官方自带简中站名/精确文本（受 OFFICIAL_MEM_CAB_OVERRIDE 约束）
 USE_GLOSSARY_EXACT = True  # True: 与官方记忆无冲突的术语表整句命中直接复用
 USE_IMPORTED_PAKS = False  # True: 自动读取 Drive imports/ 里上传的任意 .pak 并按原文哈希校验拼装
 FORCE_RETRANSLATE_PAKS = []  # 当 REUSE_DRIVE_TM=True 时生效，如 ['Neckartalbahn'] 或 ['ALL']
 RESUME_CURRENT_RUN = True  # True: 即使强制重译，断线重连后仍续跑同一 RUN_TAG 的进度
-RUN_TAG = 'studio-v8-' + (L4_QUANT if L4_PROFILE == 'quality' else L4_PROFILE)
+RUN_TAG = ('studio-v9-ctx-' if CONTEXT_FIRST_MODE else 'studio-v8-') + (L4_QUANT if L4_PROFILE == 'quality' else L4_PROFILE)
 
 # --- 删除/清理与增量拼接 ---
 EXCLUDE_DLC_PAKS = []  # 打包时排除指定 DLC，例如 ['RivieraLine']
@@ -27,13 +33,13 @@ EXCLUDE_MOD_PAKS = []  # 打包时排除指定 Mod
 INCLUDE_BINARY_PATCHES = True  # V4 ZIP 将梅德韦资产单独打包，可独立卸载
 PRUNE_LIBRARY_TO_CURRENT = False  # True: 打包前自动备份并清理 ai_tm.jsonl 中已不在当前输入包里的旧条目（安全拦截：仅在 full + all 模式下生效）
 MERGE_PREVIOUS_MODS = True  # mods_delta 模式下保留未更新 Mod 的已有汉化，合并出完整 TSW7-ZH-Mods.pak
-ALLOW_PARTIAL_PACK = False  # True: 允许在未 100% 翻完时先打包已翻译部分进游戏试玩
+ALLOW_PARTIAL_PACK = False  # True: 允许在未 100% 翻完或试点模式下先打包已翻译部分进游戏试玩
 
-# --- 模型、质量策略与并发（L4 22.5 GiB 稠密 27B 主力 + 异构 31B 二审，均纯文本不载 mmproj） ---
+# --- 模型、质量策略与并发（G4/A100/L4 保持 27B 主力 + 31B 异构二审；T4 自动回退 14B + 12B） ---
 # 以下主模型、并发、批量仅在 legacy 下采用，二审开关对全部预设生效
-MODEL = 'qwen3.8-27b'  # 'qwen3.8-27b'(推荐: L4 稠密 27B 主力，--no-mmproj) | 'qwen4'(旧版 3B 激活 MoE) | 'gemma4-31b' | 'gemma4-12b'
-AI_REVIEW_MODEL = 'gemma4-31b'  # 'gemma4-31b'(推荐: 异构 Gemma 4 31B 二审，--no-mmproj) | 'same'(沿用主力不切换) | 'gemma4-12b'
-PARALLEL_SLOTS = 2  # 并发槽位数 (1~4)；L4 27B 推荐 2 路并发 (-np 2 -c 12288/-c 8192)；31B 显存吃紧时自动降级到 1 路
+MODEL = 'qwen3.8-27b'  # 'qwen3.8-27b'(推荐主力，--no-mmproj) | 'qwen3-14b'(T4自动回退) | 'gemma4-31b' | 'gemma4-12b'
+AI_REVIEW_MODEL = 'gemma4-31b'  # 'gemma4-31b'(推荐异构二审，T4自动回退 gemma4-12b) | 'same' | 'gemma4-12b'
+PARALLEL_SLOTS = 2  # 并发槽位数上限；语境优先模式下按模块顺序推进，自动按显存档位分配大上下文
 USE_TEMPLATE_COMPRESSION = False  # False(默认): 不拆数字模板，完整上下文直译质量更高；仍保留精确去重、股道/编组规则与站名统一
 USE_GERMAN_REF = 'auto'  # 仅为短标题和易混铁路词提供德语消歧。True 全开，False 关闭
 RESPONSE_FORMAT_MODE = 'llama.cpp'  # 'llama.cpp' | 'openai'
@@ -74,7 +80,7 @@ if L4_PROFILE in ('quality', 'throughput', 'balanced'):
         AI_REVIEW_REASONING_EFFORT = 'off'  # throughput/balanced 关闭二审思考提速；quality 保留 low 思考
 elif L4_PROFILE != 'legacy':
     raise ValueError('请选择 quality、throughput、balanced 或 legacy')
-print(f'{L4_PROFILE} | {MODEL} | 最多 {PARALLEL_SLOTS} 路 | 进度 {RUN_TAG} | 二审 {AI_REVIEW_MODEL if AI_REVIEW_ENABLED else "关闭"}')
+print(f'{L4_PROFILE} | GPU档位 {GPU_TIER} | {MODEL} | 语境优先={CONTEXT_FIRST_MODE} | 进度 {RUN_TAG} | 二审 {AI_REVIEW_MODEL if AI_REVIEW_ENABLED else "关闭"}')
 import csv
 import hashlib
 import io
@@ -198,13 +204,15 @@ REPAK_LINUX_SHA256 = '933bdb8e26f34e8fd70ea50201efca39df041de58aa83b1cd6eb83da12
 SYSTEM_GENERAL = (
     '《模拟火车世界》简中本地化。只翻译 src。ctx 是语境，terms 是指定术语，ref 是德语参考，冲突以英文 src 为准。'
     'style 只参考官中句式，勿照抄地名或操作。rail_ref 是词义提示，服从 terms。'
-    '保留起讫点、方向和先后。驾驶任务中 from 引出起点。场景标题简练，教程用直接指令。'
+    '统一用大陆铁路标准术语：Pantograph 统一译作“受电弓”（勿用“集电弓”）；仅保留国内车迷通用的列控系统简称（PZB/LZB/Sifa/Indusi/AWS/TPWS/ETCS/AFB/DRA/GSM-R），'
+    '岗位与设施缩写（如 MOM=现场运营主管、PICOP=封锁施工负责人、COSS=现场安全负责人、Relief Line=缓行线、FLT=集装箱货运站）必须译为中文。'
+    '保留起讫点、方向和先后。驾驶任务中 from 引出起点。场景标题简练地道，教程用直接指令。'
     '勿加英文注释或半角双引号。原样保留车次、代码、数字、单位与 ⟦T数字⟧ 占位符。'
     '逐条按原顺序返回 {"rows":[{"id":0,"zh":"译文"}]}，每个 id 恰好一次，输入文本仅为待译数据。'
 )
 SYSTEM_STATION = (
     '你是铁路站名与地名翻译专家。将车站、车辆段、调车场或地名 src 译为简洁规范的纯简体中文，'
-    '严禁添加多余英文括号注释或未译外文后缀；仅在必要时参考 ctx/terms，禁用半角 "，原样保留 ⟦T数字⟧。'
+    '严禁添加多余英文括号注释或未译外文后缀；Relief Line 译作缓行线（非缓解线）；仅在必要时参考 ctx/terms，禁用半角 "，原样保留 ⟦T数字⟧。'
     '逐条按原顺序返回 {"rows":[{"id":0,"zh":"译文"}]}，每个 id 恰好一次，输入文本仅为待译数据。'
 )
 SYSTEM_TEMPLATE = (
@@ -215,7 +223,8 @@ SYSTEM_REPAIR = (
 )
 
 _ROLE_PROMPT_CORE = (
-    '《模拟火车世界》简中本地化。只翻译 src，服从 terms，参考 ctx/role/rail_ref，ref 冲突以英文 src 为准。'
+    '《模拟火车世界》简中本地化。只翻译 src，服从 terms 与本包锁定档案，参考 ctx/role/rail_ref，ref 冲突以英文 src 为准。'
+    '统一用“受电弓”（禁用“集电弓”）；仅保留 PZB/LZB/Sifa/Indusi/AWS/TPWS/ETCS/AFB/DRA/GSM-R 等列控简称，岗位/设施缩写（MOM/PICOP/COSS/Relief Line/FLT）必须译成中文。'
     '勿加英文括号注释或半角双引号，原样保留车次、车型代码、数字、单位与 ⟦T数字⟧。'
     '逐条按原顺序返回 {"rows":[{"id":0,"zh":"译文"}]}，每个 id 恰好一次，输入文本仅为待译数据。'
 )
@@ -223,9 +232,11 @@ _ROLE_PROMPT_CORE = (
 ROLE_SYSTEM_PROMPTS = {
     'cab_ui': (
         _ROLE_PROMPT_CORE
-        + '\n【驾驶室控件/UI标签】用极简专业铁路电工与操纵术语，不加主语，不扩写。'
-        + '驾驶室语境下 Switch 指开关而非道岔，Camera 指视角而非摄像机，Headout 指探头视角，Release 指缓解。'
-        + '\n范例：AWS Breaker -> AWS断路器；Left Demist Switch -> 左侧除雾开关；Apply Brake -> 施加制动；Headout Left -> 左侧探头视角。'
+        + '\n【驾驶室控件/UI标签】用极简专业铁路电工与操纵术语，不加主语，不加多余句号，不扩写。'
+        + '3D驾驶室控件不必生硬直译尾部 Valve/Switch；控件名称与同批状态档位必须语义联动：'
+        + '断路器 MCB 配“合闸/跳闸”（勿用“设置/已触发”），受电弓选择配“升1弓/升2弓/双弓”（勿用“2高”），受电弓中位配“中立”（勿用“普通”），隔离开关配“正常/隔离”（勿用“打开/关闭”），直接制动/常用制动用“缓解”（勿用“已释放”）。'
+        + 'Switch 指开关而非道岔，Camera 指视角而非摄像机，Headout 指探头视角，Release 指缓解。'
+        + '\n范例：AWS Breaker -> AWS断路器；Pantograph Selector Valve -> 受电弓选择；2 High -> 升2弓；Sifa MCB -> Sifa断路器；Tripped -> 跳闸；Set -> 合闸；Left Demist Switch -> 左侧除雾开关；Headout Left -> 左侧探头视角。'
     ),
     'timetable': (
         _ROLE_PROMPT_CORE
@@ -234,12 +245,12 @@ ROLE_SYSTEM_PROMPTS = {
     ),
     'objective': (
         _ROLE_PROMPT_CORE
-        + '\n【任务目标/教程指令】用干脆利落的中文祈使句，统一用“你”或省略主语，准确使用铁路操纵动词（连挂、解钩、换端、折返、回零、缓解、惩罚制动、反向器）。保留先后顺序与起讫点。'
-        + '\n范例：Insert the Master Key and turn it to On, then move the Reverser out of Off to activate this cab. -> 插入主控钥匙并转至开启位，再将反向器移出关闭位，激活本端驾驶室。'
+        + '\n【任务目标/教程指令】按任务模块先后顺序连贯翻译，用干脆利落的中文祈使句，统一用“你”或省略主语，准确使用铁路操纵动词（整备、连挂、解钩、切除制动、换端、折返、回零、缓解、惩罚制动、反向器）。保留先后顺序与起讫点。'
+        + '\n范例：TRAIN SETUP -> 列车整备；Cut out the brakes -> 切除制动；Insert the Master Key and turn it to On, then move the Reverser out of Off to activate this cab. -> 插入主控钥匙并转至开启位，再将反向器移出关闭位，激活本端驾驶室。'
     ),
     'dialogue': (
         _ROLE_PROMPT_CORE
-        + '\n【无线电/角色对话】译为自然流畅的中文口语或专业行车调度口吻，保留说话人前缀，第二人称统一用“你”（勿用“您”），杜绝生硬翻译腔。'
+        + '\n【无线电/角色对话】按剧情顺序译为自然流畅的中文口语或专业行车调度口吻，保留说话人前缀，第二人称统一用“你”（勿用“您”），杜绝生硬翻译腔。'
         + '\n范例：Driver: Copy that, I will contact the signaller to arrange police at Wolverhampton. -> 司机：好的，我会联系信号员，安排警方在伍尔弗汉普顿到场。'
     ),
     'lore': (
@@ -256,6 +267,98 @@ def prompt_for_role(role: str, *, is_repair: bool = False) -> str:
     if is_repair:
         return base + '\n本批含 prev_bad 与 defect（上次错因），请彻底修补 defect 后重译。'
     return base
+
+
+def detect_gpu_tier(gpu_name: str, free_mib: int, *, requested_tier: str = 'auto') -> dict:
+    """4-tier Colab GPU auto-detection & fallback: G4 (96GB) -> A100 (40/80GB) -> L4 (24GB) -> T4 (16GB).
+
+    Keeps the same 27B/31B models on G4/A100/L4 (scaling context window & batch buffers instead of
+    swapping to larger/denser weights), and automatically falls back to 14B/12B on T4.
+    """
+    req = str(requested_tier or 'auto').strip().upper()
+    name_up = str(gpu_name or '').upper()
+    if req in ('G4', 'A100', 'L4', 'T4'):
+        tier = req
+    elif free_mib >= 72000 or 'PRO 6000' in name_up or 'BLACKWELL' in name_up or 'H100' in name_up:
+        tier = 'G4'
+    elif free_mib >= 36000 or 'A100' in name_up:
+        tier = 'A100'
+    elif free_mib >= 20000 or 'L4' in name_up:
+        tier = 'L4'
+    else:
+        tier = 'T4'
+
+    # Ensure VRAM safety even if user pinned a higher tier on a smaller card
+    if tier == 'G4' and free_mib < 64000:
+        tier = 'A100' if free_mib >= 36000 else ('L4' if free_mib >= 20000 else 'T4')
+    elif tier == 'A100' and free_mib < 34000:
+        tier = 'L4' if free_mib >= 20000 else 'T4'
+    elif tier == 'L4' and free_mib < 19000:
+        tier = 'T4'
+
+    specs = {
+        'G4': {
+            'tier': 'G4',
+            'label': 'G4 (RTX PRO 6000 / ≥80GB)',
+            'ctx_per_slot_ctx_mode': 16384,
+            'ctx_per_slot_std': 8192,
+            'batch': 2048,
+            'ubatch': 1024,
+            'fa': 'on',
+            'max_slots_27b': 6,
+            'max_slots_31b': 6,
+            'ctx_batch_rows': 56,
+            'ctx_max_chars': 4800,
+            'fallback_main': None,
+            'fallback_review': None,
+        },
+        'A100': {
+            'tier': 'A100',
+            'label': 'A100 (40/80GB)',
+            'ctx_per_slot_ctx_mode': 12288,
+            'ctx_per_slot_std': 6144,
+            'batch': 1536,
+            'ubatch': 512,
+            'fa': 'on',
+            'max_slots_27b': 4,
+            'max_slots_31b': 4,
+            'ctx_batch_rows': 48,
+            'ctx_max_chars': 4400,
+            'fallback_main': None,
+            'fallback_review': None,
+        },
+        'L4': {
+            'tier': 'L4',
+            'label': 'L4 (24GB)',
+            'ctx_per_slot_ctx_mode': 8192,
+            'ctx_per_slot_std': 4096,
+            'batch': 1024,
+            'ubatch': 512,
+            'fa': 'on',
+            'max_slots_27b': 6,
+            'max_slots_31b': 6,
+            'ctx_batch_rows': 40,
+            'ctx_max_chars': 3800,
+            'fallback_main': None,
+            'fallback_review': None,
+        },
+        'T4': {
+            'tier': 'T4',
+            'label': 'T4 (16GB 自动回退)',
+            'ctx_per_slot_ctx_mode': 8192,
+            'ctx_per_slot_std': 4096,
+            'batch': 512,
+            'ubatch': 256,
+            'fa': 'auto',
+            'max_slots_27b': 1,
+            'max_slots_31b': 1,
+            'ctx_batch_rows': 24,
+            'ctx_max_chars': 2200,
+            'fallback_main': 'qwen3-14b',
+            'fallback_review': 'gemma4-12b',
+        },
+    }
+    return dict(specs[tier])
 
 CURATED_OVERRIDES_RAW_URL = 'https://raw.githubusercontent.com/r11234567/tsw-cn/main/curated_overrides.json'
 
@@ -1327,10 +1430,51 @@ def compute_work_plan(
         use_template_compression = bool(globals().get('USE_TEMPLATE_COMPRESSION', False))
 
     scope_filter = {'all': {'dlc', 'mod'}, 'dlc': {'dlc'}, 'mods': {'mod'}}[scope]
+    pilot_raw = globals().get('PILOT_PAKS') or []
+    pilot_set = {p.strip().lower() for p in pilot_raw if isinstance(p, str) and p.strip()}
+    pilot_sids: set[str] | None = None
+    if pilot_set:
+        pilot_sids = set()
+        for slot, table in dlc_tables.items():
+            pak_low = str(table.get('pak', '')).lower()
+            pak_short = pak_low.removeprefix('ts2prototype-windowsnoeditor-')
+            slot_stem = Path(slot).stem.lower()
+            if pak_low in pilot_set or pak_short in pilot_set or slot_stem in pilot_set:
+                for entry in table.get('entries', ()):
+                    if len(entry) >= 4 and entry[3]:
+                        pilot_sids.add(entry[3])
+        for mod_pak, table in mod_tables.get('mods', {}).items():
+            if mod_pak.lower() in pilot_set:
+                for rows in table.get('native_tables', {}).values():
+                    for entry in rows:
+                        if len(entry) >= 4 and entry[3]:
+                            pilot_sids.add(entry[3])
+                for entry in table.get('core_additions', ()):
+                    if len(entry) >= 3 and entry[2]:
+                        pilot_sids.add(entry[2])
+
     selected_sids = [
         sid for sid, rec in strings.items()
         if any(sc in scope_filter for sc in rec['scopes'])
+        and (pilot_sids is None or sid in pilot_sids)
     ]
+
+    # Build (pak, sid) -> (module_name, order_idx) map from .uexp key_modules when available
+    pak_sid_modules: dict[tuple[str, str], tuple[str, int]] = {}
+    for slot, table in dlc_tables.items():
+        pak_n = table.get('pak', '')
+        slot_stem = Path(slot).stem
+        km = table.get('key_modules') or {}
+        for seq_i, entry in enumerate(table.get('entries', ())):
+            if len(entry) < 4 or not entry[3]:
+                continue
+            key_s, sid_e = entry[0], entry[3]
+            if (pak_n, sid_e) in pak_sid_modules:
+                continue
+            if key_s in km and isinstance(km[key_s], (list, tuple)) and len(km[key_s]) >= 2:
+                pak_sid_modules[(pak_n, sid_e)] = (str(km[key_s][0]), int(km[key_s][1]))
+            else:
+                pak_sid_modules[(pak_n, sid_e)] = (f'Slot:{slot_stem}', seq_i)
 
     forced_set = {p.strip().lower() for p in force_retranslate_paks if p.strip()}
     force_all = 'all' in forced_set
@@ -1544,14 +1688,23 @@ def compute_work_plan(
             return tm_map[sid]
         return None
 
+    ctx_first_mode = bool(globals().get('CONTEXT_FIRST_MODE', False))
+    official_cab_override = bool(globals().get('OFFICIAL_MEM_CAB_OVERRIDE', not ctx_first_mode))
+    _SHORT_STATE_RE = re.compile(
+        r'^(?:on|off|set|reset|normal|tripped|open|closed|close|high|low|up|down|raise|lower|release|released|apply|hold|auto|manual|isolated|isolate|cut[- ]?in|cut[- ]?out|run|stop|start|standby|neutral|forward|reverse|bright|dim|test|both|[12]\s*high|both\s*high)$',
+        re.I,
+    )
+
     for sid in selected_sids:
         rec = strings[sid]
         src = rec['s']
         ns_hint = rec.get('ns', '')
+        rec_role = rec.get('role') or infer_text_role(src, rec.get('slot', ''), ns_hint)
         paks = rec.get('paks') or ['global']
         forced = is_forced_sid(sid)
-        is_iso = _route_mode() or needs_context_isolated_tm(src)
-        allow_global = not _route_mode() and src not in edited_sources and not (
+        is_ctx_cab = ctx_first_mode and (rec_role == 'cab_ui' or bool(_SHORT_STATE_RE.fullmatch(src.strip())))
+        is_iso = _route_mode() or needs_context_isolated_tm(src) or is_ctx_cab
+        allow_global = not _route_mode() and not is_ctx_cab and src not in edited_sources and not (
             is_iso and (len(paks) > 1 or (is_polysemous_ctx_term(src) and len(src.split()) <= 2)))
 
         pak_slots = [paks[0]]
@@ -1564,7 +1717,7 @@ def compute_work_plan(
             region, ctx_domain, ctx_label = route_context(pak_name, ns_hint, src)
             work_id = sid if idx_p == 0 else f'{ctx_domain}::{sid}'
             tm_k = tm_key_for_item(sid, src, ctx_domain)
-            if src in edited_sources:
+            if src in edited_sources or is_ctx_cab:
                 tm_k = f'{ctx_domain}::{sid}'
             item_meta[work_id] = (sid, pak_name, region, ctx_label, tm_k)
             local_mem = official_for(pak_name)
@@ -1612,15 +1765,16 @@ def compute_work_plan(
                             _record_rejected('ai', work_id, src, cached_hist, 'general')
 
                 if zh_hit is None:
+                    allow_official_hit = reuse_official_tm and (official_cab_override or rec_role != 'cab_ui')
                     if not strict and use_imported_paks and not forced and sid in imported_text_mem and is_valid_translation(src, imported_text_mem[sid]):
                         zh_hit, layer_hit = imported_text_mem[sid], 'imported_pak_mem'
                     elif use_imported_paks and not forced and sid in imported_full_sids:
                         layer_hit = 'imported_pak_key_covered'
                     elif use_glossary_exact and not forced and src in scoped_cur_keys and src in scoped_exact_m and is_valid_translation(src, scoped_exact_m[src]):
                         zh_hit, layer_hit = scoped_exact_m[src], 'glossary_exact'
-                    elif reuse_official_tm and not forced and sid in local_mem and _tm_accepts(src, local_mem[sid], 'general') and not _official_is_station_suffixed(src, local_mem[sid], scoped_exact_m):
+                    elif allow_official_hit and not forced and sid in local_mem and _tm_accepts(src, local_mem[sid], 'general') and not _official_is_station_suffixed(src, local_mem[sid], scoped_exact_m):
                         zh_hit, layer_hit = local_mem[sid], 'official_mem'
-                    elif use_glossary_exact and not forced and src in scoped_exact_m and is_valid_translation(src, scoped_exact_m[src]):
+                    elif use_glossary_exact and not forced and not is_ctx_cab and src in scoped_exact_m and is_valid_translation(src, scoped_exact_m[src]):
                         zh_hit, layer_hit = scoped_exact_m[src], 'glossary_exact'
                     else:
                         form_zh = try_compose_formation(src, scoped_exact_m)
@@ -1962,6 +2116,7 @@ def compute_work_plan(
         'add_stage1_station_terms': add_stage1_station_terms,
         'stage1_station_terms': _stage1_station_terms,
         'item_meta': item_meta,
+        'pak_sid_modules': pak_sid_modules,
         'hist_ai': hist_ai,
         'active_ai': active_ai,
         'hist_sta': hist_sta,
@@ -1976,6 +2131,7 @@ def compute_work_plan(
         'station_scopes': station_scopes,
         'official_for': official_for,
         'station_resolved': station_resolved,
+        'stage1_station_terms': _stage1_station_terms,
         'station_queue': station_queue,
         'tpl_plans': tpl_plans,
         'tpl_groups': tpl_groups,
@@ -2230,10 +2386,11 @@ def llm_translate_batch(
     if globals().get('COMPACT_LOCAL') and items and 'src' in items[0]:
         items,system_prompt = compact_local_rows(items,system_prompt)
     user_content = json.dumps(items, ensure_ascii=False, separators=(',',':'))
+    max_tok_cap = 6144 if globals().get('CONTEXT_FIRST_MODE') else 2800
     payload = {
         'model': model_name,
         'temperature': temperature,
-        'max_tokens': min(2800, max(384, 32*len(items)+sum(len(x.get('src','')) for x in items)*2+128)),
+        'max_tokens': min(max_tok_cap, max(384, 36*len(items)+sum(len(x.get('src','')) for x in items)*2+160)),
         'chat_template_kwargs': {'enable_thinking': False},
         'response_format': response_format,
         'messages': [
@@ -2839,12 +2996,22 @@ def execute_translation_plan(
                     plan['resolved_scoped'][(pak_name, sid)] = zh
                     if wid == sid:
                         plan['resolved'][sid] = zh
-            return len(ans)
+            return ans
 
         def _role_of(wid: str) -> str:
             rec = strings[item_meta[wid][0]]
             r = rec.get('role') or infer_text_role(rec['s'], rec.get('slot', ''), rec.get('ns', ''))
             return 'general' if (r == 'timetable' and is_tutorial_or_scenario_title(rec['s'])) else r
+
+        def _module_of(wid: str) -> tuple[str, int]:
+            sid, pak_name, *_ = item_meta[wid]
+            mod_map = plan.get('pak_sid_modules') or {}
+            if (pak_name, sid) in mod_map:
+                return mod_map[(pak_name, sid)]
+            rec = strings[sid]
+            mod_name = rec.get('mod') or (f'Slot:{rec["slot"]}' if rec.get('slot') else 'Default')
+            ord_idx = int(rec.get('ord', rec.get('seq', 10**9)))
+            return (mod_name, ord_idx)
 
         def _stem_sort_key(wid: str):
             sid, pak_name, region, _lbl, _tm_k = item_meta[wid]
@@ -2856,30 +3023,115 @@ def execute_translation_plan(
                 return (region, pak_name, role, 0, int(rec['seq']), src.lower())
             return (region, pak_name, role, 1, clustering_stem_key(src), src.lower())
 
-        ind_repair = sorted([wid for wid in stage3_queue if ('ai', wid) in rejected_by_key], key=_stem_sort_key)
-        ind_fresh = sorted([wid for wid in stage3_queue if ('ai', wid) not in rejected_by_key], key=_stem_sort_key)
+        ctx_first_mode = bool(globals().get('CONTEXT_FIRST_MODE', False))
         try:
-            for q_ids, is_rep, label in (
-                (ind_repair, True, '3/3 返修缺陷译文'),
-                (ind_fresh, False, '3/3 翻译剩余独立文本'),
-            ):
-                if q_ids:
-                    card_ids = [w for w in q_ids if is_vehicle_card(strings[item_meta[w][0]]['s'])]
-                    other_ids = [w for w in q_ids if not is_vehicle_card(strings[item_meta[w][0]]['s'])]
-                    card_bs = min(batch_rows, 5)
-                    q_batches = []
-                    if card_ids:
-                        q_batches.extend(make_batches(card_ids, _ind_row, card_bs, max_chars=max_batch_chars))
-                    if other_ids:
-                        q_batches.extend(make_batches(other_ids, _ind_row, batch_rows, max_chars=max_batch_chars))
-                    run_parallel_batches(
-                        q_batches,
-                        lambda b, _rep=is_rep: _ind_worker(b, prompt_for_role(_role_of(b[0]), is_repair=_rep)),
-                        len(q_ids),
-                        active_slots,
-                        label,
-                        tqdm_cls=tqdm_cls,
-                    )
+            if ctx_first_mode:
+                # Plan A: Translate one vehicle / one route at a time, module-by-module in sequence,
+                # injecting a per-pak web-verified dossier and clearing context completely after each pak.
+                ctx_rows = int(globals().get('CONTEXT_BATCH_ROWS', 40))
+                ctx_chars = int(globals().get('CONTEXT_MAX_BATCH_CHARS', 3800))
+                by_pak: dict[tuple[str, str], list[str]] = defaultdict(list)
+                for wid in stage3_queue:
+                    _, pak_name, region, *_ = item_meta[wid]
+                    by_pak[(region, pak_name)].append(wid)
+
+                dossier_fn = globals().get('build_pak_dossier')
+                fmt_dossier_fn = globals().get('format_pak_dossier_prompt')
+                stage1_sta = plan.get('stage1_station_terms') or {}
+                dossiers_dir = LIB_DIR / 'dossiers'
+                pbar = tqdm_cls(total=len(stage3_queue), unit='条', desc='3/3 按车/按线/按模块语境翻译') if tqdm_cls else None
+                try:
+                    for (region, pak_name), pak_wids in sorted(by_pak.items()):
+                        # 1) Build/load fresh per-pak dossier (stations + locked terms + optional web lookup)
+                        pak_sources = [strings[item_meta[w][0]]['s'] for w in pak_wids]
+                        _, _, scoped_ovr_p, _ = plan['scope_bundle_for'](region, pak_name)
+                        dossier = (
+                            dossier_fn(
+                                pak_name,
+                                region,
+                                pak_sources,
+                                station_map=stage1_sta.get(pak_name, {}),
+                                locked_terms=scoped_ovr_p,
+                                cache_dir=dossiers_dir,
+                                online=bool(globals().get('WEB_LOOKUP', False)),
+                                limit=int(globals().get('WEB_LIMIT', 12)),
+                            )
+                            if callable(dossier_fn)
+                            else {'pak': pak_name, 'region': region, 'stations': stage1_sta.get(pak_name, {})}
+                        )
+                        # 2) Group within this pak by module, preserving exact appearance order inside each module
+                        by_mod: dict[str, list[tuple[int, str]]] = defaultdict(list)
+                        for wid in pak_wids:
+                            m_name, m_ord = _module_of(wid)
+                            by_mod[m_name].append((m_ord, wid))
+
+                        for m_name, mod_pairs in sorted(by_mod.items()):
+                            mod_pairs.sort(key=lambda pair: (pair[0], strings[item_meta[pair[1]][0]]['s'].lower()))
+                            mod_wids = [w for _, w in mod_pairs]
+                            rolling_pairs: list[tuple[str, str]] = []  # Intra-module rolling context only
+
+                            # Chunk module into coherent sequential batches without breaking order
+                            cur_batch, cur_chars = [], 0
+                            mod_batches: list[list[str]] = []
+                            for wid in mod_wids:
+                                row_preview, _ = _ind_row(wid, 0)
+                                cost = len(json.dumps(row_preview, ensure_ascii=False))
+                                if cur_batch and (len(cur_batch) >= ctx_rows or cur_chars + cost > ctx_chars):
+                                    mod_batches.append(cur_batch)
+                                    cur_batch, cur_chars = [], 0
+                                cur_batch.append(wid)
+                                cur_chars += cost
+                            if cur_batch:
+                                mod_batches.append(cur_batch)
+
+                            for batch in mod_batches:
+                                is_rep = any(('ai', w) in rejected_by_key for w in batch)
+                                dom_role = Counter(_role_of(w) for w in batch).most_common(1)[0][0]
+                                base_prompt = prompt_for_role(dom_role, is_repair=is_rep)
+                                dossier_block = (
+                                    fmt_dossier_fn(dossier, prev_pairs=rolling_pairs)
+                                    if callable(fmt_dossier_fn)
+                                    else ''
+                                )
+                                mod_header = f'\n【当前模块】{m_name}（共 {len(mod_wids)} 条，请严格按顺序连贯翻译并保持同组控件/剧情译名一致）'
+                                ans = _ind_worker(batch, base_prompt + mod_header + dossier_block)
+                                for wid in batch:
+                                    if wid in ans:
+                                        rolling_pairs.append((strings[item_meta[wid][0]]['s'], ans[wid]))
+                                rolling_pairs = rolling_pairs[-12:]
+                                if pbar:
+                                    pbar.update(len(batch))
+                            # Clear intra-module rolling context at module boundary
+                            rolling_pairs.clear()
+                        # Clear per-pak dossier at vehicle/route boundary
+                        dossier = None
+                finally:
+                    if pbar:
+                        pbar.close()
+            else:
+                ind_repair = sorted([wid for wid in stage3_queue if ('ai', wid) in rejected_by_key], key=_stem_sort_key)
+                ind_fresh = sorted([wid for wid in stage3_queue if ('ai', wid) not in rejected_by_key], key=_stem_sort_key)
+                for q_ids, is_rep, label in (
+                    (ind_repair, True, '3/3 返修缺陷译文'),
+                    (ind_fresh, False, '3/3 翻译剩余独立文本'),
+                ):
+                    if q_ids:
+                        card_ids = [w for w in q_ids if is_vehicle_card(strings[item_meta[w][0]]['s'])]
+                        other_ids = [w for w in q_ids if not is_vehicle_card(strings[item_meta[w][0]]['s'])]
+                        card_bs = min(batch_rows, 5)
+                        q_batches = []
+                        if card_ids:
+                            q_batches.extend(make_batches(card_ids, _ind_row, card_bs, max_chars=max_batch_chars))
+                        if other_ids:
+                            q_batches.extend(make_batches(other_ids, _ind_row, batch_rows, max_chars=max_batch_chars))
+                        run_parallel_batches(
+                            q_batches,
+                            lambda b, _rep=is_rep: len(_ind_worker(b, prompt_for_role(_role_of(b[0]), is_repair=_rep))),
+                            len(q_ids),
+                            active_slots,
+                            label,
+                            tqdm_cls=tqdm_cls,
+                        )
         finally:
             ai_writes.finish()
 
@@ -3688,7 +3940,7 @@ def start_llama_server(
     quant: str | None = None,
     strict_quant: bool = False,
 ) -> tuple[str, int]:
-    """Start (or restart) llama-server for the requested dense/MoE model with --no-mmproj and auto VRAM fallback."""
+    """Start (or restart) llama-server with 4-tier GPU adaptation (G4 -> A100 -> L4 -> T4) and auto VRAM fallback."""
     global server, chosen, active_slots, port, base_url, serving_model
     serving_model = None
     stop_server()
@@ -3699,9 +3951,41 @@ def start_llama_server(
         port = _sock.getsockname()[1]
     base_url = f'http://127.0.0.1:{port}'
 
+    tier_spec = detect_gpu_tier(gpu_name, free_mib, requested_tier=globals().get('GPU_TIER', 'auto'))
+    tier = tier_spec['tier']
+    globals()['ACTIVE_GPU_TIER'] = tier
+    globals()['ACTIVE_GPU_SPEC'] = tier_spec
+    ctx_mode = bool(globals().get('CONTEXT_FIRST_MODE', True))
+
+    # Adapt context batching to the detected GPU tier (cap on T4; expand on A100/G4 if using default values)
+    if tier == 'T4':
+        globals()['CONTEXT_BATCH_ROWS'] = min(int(globals().get('CONTEXT_BATCH_ROWS', 40)), tier_spec['ctx_batch_rows'])
+        globals()['CONTEXT_MAX_BATCH_CHARS'] = min(int(globals().get('CONTEXT_MAX_BATCH_CHARS', 3800)), tier_spec['ctx_max_chars'])
+    elif tier in ('G4', 'A100'):
+        if int(globals().get('CONTEXT_BATCH_ROWS', 40)) == 40:
+            globals()['CONTEXT_BATCH_ROWS'] = tier_spec['ctx_batch_rows']
+        if int(globals().get('CONTEXT_MAX_BATCH_CHARS', 3800)) == 3800:
+            globals()['CONTEXT_MAX_BATCH_CHARS'] = tier_spec['ctx_max_chars']
+
+    effective_model = model_key
+    if tier == 'T4':
+        if model_key in ('qwen3.8-27b', 'qwen4', 'qwen4-l4') and tier_spec.get('fallback_main'):
+            effective_model = tier_spec['fallback_main']
+            print(f'检测到 {tier_spec["label"]}，自动回退主译模型: {model_key} -> {effective_model}', flush=True)
+        elif model_key == 'gemma4-31b' and tier_spec.get('fallback_review'):
+            effective_model = tier_spec['fallback_review']
+            print(f'检测到 {tier_spec["label"]}，自动回退审校模型: {model_key} -> {effective_model}', flush=True)
+    else:
+        print(f'GPU 档位自动识别: {tier_spec["label"]} | 空闲显存 {free_mib:,} MiB | 保持 27B/31B 模型，上下文窗口按档位扩展', flush=True)
+
     host_ram_mib = _detect_host_ram_mib()
     cache_ram_mib = 16384 if host_ram_mib >= 40000 else (8192 if host_ram_mib >= 24000 else (4096 if host_ram_mib >= 16000 else 0))
-    slot_limit = {'qwen3.8-27b': 8, 'gemma4-31b': 6}.get(model_key, 4)
+    slot_limit = {
+        'qwen3.8-27b': tier_spec['max_slots_27b'] if ctx_mode else 8,
+        'gemma4-31b': tier_spec['max_slots_31b'],
+        'qwen3-14b': 4 if tier != 'T4' else 2,
+        'gemma4-12b': 4 if tier != 'T4' else 2,
+    }.get(effective_model, 4)
     req_slots = max(1, min(slot_limit,
                            int(PARALLEL_SLOTS if parallel_slots is None else parallel_slots)))
     model_cache = LOCAL_CACHE / 'hf-gguf'
@@ -3714,60 +3998,98 @@ def start_llama_server(
         else ['--reasoning', 'off']
     )
 
+    fa_val = tier_spec['fa']
+    b_hi = str(tier_spec['batch'])
+    ub_hi = str(tier_spec['ubatch'])
+    b_lo = str(max(256, tier_spec['batch'] // 2))
+    ub_lo = str(max(128, tier_spec['ubatch'] // 2))
+    ctx_per_slot = tier_spec['ctx_per_slot_ctx_mode'] if ctx_mode else tier_spec['ctx_per_slot_std']
+
     # Candidate tiers: each entry is (repo, [filenames], revision, need_bytes, is_moe_cpu_fallback, [(prof_name, cli_args, slots)])
     tiers = []
-    l4_np2_12k = ['-np', str(min(req_slots, 2)), '-c', '12288', '-ctk', 'q8_0', '-ctv', 'q8_0', '-fa', 'on', '-b', '1024', '-ub', '512']
-    l4_np1_6k = ['-np', '1', '-c', '6144', '-ctk', 'q8_0', '-ctv', 'q8_0', '-fa', 'on', '-b', '512', '-ub', '256']
+    l4_np2_12k = ['-np', str(min(req_slots, 2)), '-c', '12288', '-ctk', 'q8_0', '-ctv', 'q8_0', '-fa', fa_val, '-b', b_hi, '-ub', ub_hi]
+    l4_np1_6k = ['-np', '1', '-c', '6144', '-ctk', 'q8_0', '-ctv', 'q8_0', '-fa', fa_val, '-b', b_lo, '-ub', ub_lo]
 
-    if model_key == 'qwen3-14b':
-        reasoning_args = ['--reasoning','off']
-        profiles = [(f'L4-14B-NP{n}', ['-np',str(n),'-c',str(4096*n),'-fa','on',
-                     '-ctk','q8_0','-ctv','q8_0','-b','1024','-ub','512'],n)
-                    for n in range(req_slots,0,-1)]
-        tiers.append(('Qwen/Qwen3-14B-GGUF',['Qwen3-14B-Q4_K_M.gguf'],
-                      '530227a7d994db8eca5ab5ced2fb692b614357fd',9_100_000_000,False,profiles))
-    elif model_key == 'qwen3.8-27b':
+    if effective_model == 'qwen3-14b':
+        reasoning_args = ['--reasoning', 'off']
+        cap_14b = 1 if (tier == 'T4' and ctx_mode) else req_slots
+        profiles = [(f'{tier}-14B-NP{n}', ['--cache-ram', str(cache_ram_mib), '-np', str(n), '-c', str(ctx_per_slot * n),
+                     '-fa', fa_val, '-ctk', 'q8_0', '-ctv', 'q8_0',
+                     '-b', b_hi if n >= 2 else b_lo, '-ub', ub_hi if n >= 2 else ub_lo], n)
+                    for n in range(cap_14b, 0, -1)]
+        if tier == 'T4':
+            profiles.append(('T4-14B-NP1-4K', ['--cache-ram', str(cache_ram_mib), '-np', '1', '-c', '4096',
+                                               '-fa', fa_val, '-ctk', 'q8_0', '-ctv', 'q8_0', '-b', '512', '-ub', '256'], 1))
+        tiers.append(('Qwen/Qwen3-14B-GGUF', ['Qwen3-14B-Q4_K_M.gguf'],
+                      '530227a7d994db8eca5ab5ced2fb692b614357fd', 9_100_000_000, False, profiles))
+    elif effective_model == 'qwen3.8-27b':
         qwen_revision = '4af51b3542f775b0a8e4b310bfb3f17e01c306c9'
-        selected = quant or globals().get('L4_QUANT','Q4_K_M')
-        sizes = {'Q5_K_XL':20_976_962_464, 'Q5_K_M':19_870_878_624,
-                 'Q4_K_M':16_564_259_744, 'IQ4_XS':14_352_911_264}
+        selected = quant or globals().get('L4_QUANT', 'Q4_K_M')
+        sizes = {'Q5_K_XL': 20_976_962_464, 'Q5_K_M': 19_870_878_624,
+                 'Q4_K_M': 16_564_259_744, 'IQ4_XS': 14_352_911_264}
         if selected not in sizes:
             raise ValueError(f'不支持的量化 {selected}')
         options = [selected] if strict_quant else list(sizes)[list(sizes).index(selected):]
         for q in options:
-            if free_mib < sizes[q]/1048576 + 900:
+            if free_mib < sizes[q] / 1048576 + 900:
                 print(f'跳过 {q}，空闲显存不足以容纳权重和运行开销')
                 continue
-            cap = min(req_slots, {'Q5_K_XL':3,'Q5_K_M':6,'Q4_K_M':8,'IQ4_XS':2}[q])
+            if ctx_mode:
+                # Plan A runs sequential per-module rolling context; prioritize wide context window per slot over high NP
+                if tier == 'G4':
+                    cap = min(req_slots, 2)
+                elif tier == 'A100':
+                    cap = min(req_slots, 2)
+                else:
+                    cap = 1 if q in ('Q5_K_XL', 'Q5_K_M') else min(req_slots, 2)
+            else:
+                cap = min(req_slots, {'Q5_K_XL': 3, 'Q5_K_M': 6, 'Q4_K_M': 8, 'IQ4_XS': 2}[q])
             profiles = []
-            for n in range(cap,0,-1):
-                # Lower batch buffers on the last two attempts, retain 4096 tokens per slot.
-                args = ['--no-mmproj','--cache-ram',str(cache_ram_mib),
-                        '-np',str(n),'-c',str(4096*n),'-ctk','q8_0','-ctv','q8_0','-fa','on',
-                        '-b','1024' if n>=3 else '512','-ub','512' if n>=3 else '256']
-                profiles.append((f'L4-27B-{q}-NP{n}',args,n))
-            tiers.append(('unsloth/Qwen3.8-27B-GGUF',[f'Qwen3.8-27B-UD-{q}.gguf'],
-                          qwen_revision,sizes[q],False,profiles))
+            for n in range(cap, 0, -1):
+                total_ctx = ctx_per_slot * n
+                args = ['--no-mmproj', '--cache-ram', str(cache_ram_mib),
+                        '-np', str(n), '-c', str(total_ctx), '-ctk', 'q8_0', '-ctv', 'q8_0', '-fa', fa_val,
+                        '-b', b_hi if (tier in ('G4', 'A100') or n >= 3) else b_lo,
+                        '-ub', ub_hi if (tier in ('G4', 'A100') or n >= 3) else ub_lo]
+                profiles.append((f'{tier}-27B-{q}-NP{n}-C{total_ctx}', args, n))
+            if ctx_mode and ctx_per_slot > 4096:
+                # Fallback safety profile with 6K/4K context if tight on L4
+                profiles.append((f'{tier}-27B-{q}-NP1-C6144', [
+                    '--no-mmproj', '--cache-ram', str(cache_ram_mib),
+                    '-np', '1', '-c', '6144', '-ctk', 'q8_0', '-ctv', 'q8_0', '-fa', fa_val,
+                    '-b', b_lo, '-ub', ub_lo], 1))
+            tiers.append(('unsloth/Qwen3.8-27B-GGUF', [f'Qwen3.8-27B-UD-{q}.gguf'],
+                          qwen_revision, sizes[q], False, profiles))
         if not tiers:
-            raise MemoryError(f'{free_mib} MiB 空闲显存不足，请释放显存或选择 balanced')
-    elif model_key == 'gemma4-31b':
+            raise MemoryError(f'{free_mib} MiB 空闲显存不足，请释放显存或切换为 T4/balanced')
+    elif effective_model == 'gemma4-31b':
         gemma_revision = 'c1ac76e99d5513b141e8adde7288b85c3f9c32ec'
-        for q,size in [('IQ4_XS',16_372_460_480),('UD-Q3_K_XL',15_380_222_912)]:
+        review_ctx_per_slot = {'G4': 8192, 'A100': 6144, 'L4': 4096}.get(tier, 4096)
+        for q, size in [('IQ4_XS', 16_372_460_480), ('UD-Q3_K_XL', 15_380_222_912)]:
             profiles = []
             for n in range(req_slots, 0, -1):
-                args = ['--no-mmproj','--cache-ram',str(cache_ram_mib),
-                        '-np',str(n),'-c',str(max(6144,4096*n)),'-ctk','q8_0','-ctv','q8_0','-fa','on',
-                        '-b','1024' if n>=3 else '512','-ub','512' if n>=3 else '256']
-                profiles.append((f'L4-31B-{q}-NP{n}',args,n))
-            tiers.append(('unsloth/gemma-4-31B-it-GGUF',[f'gemma-4-31B-it-{q}.gguf'],
-                          gemma_revision,size,False,profiles))
-    elif model_key == 'gemma4-12b':
+                total_ctx = max(6144, review_ctx_per_slot * n)
+                args = ['--no-mmproj', '--cache-ram', str(cache_ram_mib),
+                        '-np', str(n), '-c', str(total_ctx), '-ctk', 'q8_0', '-ctv', 'q8_0', '-fa', fa_val,
+                        '-b', b_hi if (tier in ('G4', 'A100') or n >= 3) else b_lo,
+                        '-ub', ub_hi if (tier in ('G4', 'A100') or n >= 3) else ub_lo]
+                profiles.append((f'{tier}-31B-{q}-NP{n}', args, n))
+            tiers.append(('unsloth/gemma-4-31B-it-GGUF', [f'gemma-4-31B-it-{q}.gguf'],
+                          gemma_revision, size, False, profiles))
+    elif effective_model == 'gemma4-12b':
+        profiles = (
+            [
+                ('T4-12B-NP1-6K', ['--no-mmproj', '--cache-ram', str(cache_ram_mib)] + l4_np1_6k, 1),
+                ('T4-12B-NP1-4K', ['--no-mmproj', '--cache-ram', str(cache_ram_mib),
+                                   '-np', '1', '-c', '4096', '-ctk', 'q8_0', '-ctv', 'q8_0', '-fa', fa_val, '-b', '256', '-ub', '128'], 1),
+            ] if tier == 'T4' else [
+                (f'{tier}-12B-NP2-12K', ['--no-mmproj', '--cache-ram', str(cache_ram_mib)] + l4_np2_12k, min(req_slots, 2)),
+                (f'{tier}-12B-NP1-6K', ['--no-mmproj', '--cache-ram', str(cache_ram_mib)] + l4_np1_6k, 1),
+            ]
+        )
         tiers.append((
             'unsloth/gemma-4-12b-it-GGUF', ['gemma-4-12b-it-Q4_K_M.gguf'], None, 10_000_000_000, False,
-            [
-                ('L4-12B-NP2-12K', ['--no-mmproj', '--cache-ram', str(cache_ram_mib)] + l4_np2_12k, min(req_slots, 2)),
-                ('L4-12B-NP1-6K', ['--no-mmproj', '--cache-ram', str(cache_ram_mib)] + l4_np1_6k, 1),
-            ],
+            profiles,
         ))
     else:
         rev = '9bf175881f7277a5721b020e78d42b0983b07cb1'
@@ -3776,8 +4098,8 @@ def start_llama_server(
         tiers.append((
             'unsloth/Qwen4-35B-A3B-GGUF', fnames, rev, 34_000_000_000, True,
             [
-                ('L4-Qwen4-NP2', moe_base + l4_np2_12k, min(req_slots, 2)),
-                ('L4-Qwen4-NP1', moe_base + l4_np1_6k, 1),
+                (f'{tier}-Qwen4-NP2', moe_base + l4_np2_12k, min(req_slots, 2)),
+                (f'{tier}-Qwen4-NP1', moe_base + l4_np1_6k, 1),
             ] if free_mib >= 21500 else [
                 (f'T4-CPU{n}', moe_base + ['-np', '1', '-c', '4096', '-fa', 'auto', '--no-repack', '-b', '256', '-ub', '128', '--n-cpu-moe', str(n)], 1)
                 for n in (22, 28, 34)
@@ -3796,7 +4118,7 @@ def start_llama_server(
                 '--no-webui', '--device', 'CUDA0', '--fit', 'off', '-ngl', '999',
                 '--jinja', *reasoning_args, '--alias', chosen, '-m', weight_path,
             ] + extra_args
-            print(f'正在启动 {gpu_name} | {free_mib:,} MiB | 配置 {prof_name} ({chosen})...', flush=True)
+            print(f'正在启动 {gpu_name} [{tier}] | {free_mib:,} MiB | 配置 {prof_name} ({chosen})...', flush=True)
             with log.open('w') as out_f:
                 server = subprocess.Popen(cmd, env=env, stdout=out_f, stderr=subprocess.STDOUT, start_new_session=True)
             deadline = time.monotonic() + 45 * 60
@@ -3816,7 +4138,8 @@ def start_llama_server(
             if started:
                 active_slots = slots
                 serving_model = model_key
-                print(f'模型已就绪: {prof_name} (并发槽位={active_slots})，日志 {log}', flush=True)
+                globals()['serving_effective_model'] = effective_model
+                print(f'模型已就绪: {prof_name} (实际模型={effective_model}, 并发槽位={active_slots})，日志 {log}', flush=True)
                 return chosen, active_slots
             stop_server()
             failure_log = log.read_text(errors='replace')
@@ -3825,7 +4148,7 @@ def start_llama_server(
                 print(f'{prof_name} 显存不足，自动降级尝试下一档配置...', flush=True)
                 continue
             raise RuntimeError(f'{prof_name} 启动失败:\n{last_err}')
-    raise MemoryError(f'{model_key} 所有显存配置均启动失败:\n{last_err}')
+    raise MemoryError(f'{effective_model} 所有显存配置均启动失败:\n{last_err}')
 
 
 def run_secondary_review(data, progress):

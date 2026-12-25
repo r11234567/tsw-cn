@@ -61,26 +61,34 @@ VERIFIED = {
     'down fast': ('下行快线', NETWORK_RAIL+'wp-content/uploads/2025/02/Anglia-Sectional-Appendix-December-2024.pdf#page=57'),
     'up fast': ('上行快线', NETWORK_RAIL+'wp-content/uploads/2025/02/Anglia-Sectional-Appendix-December-2024.pdf#page=57'),
     'down slow': ('下行慢线', NETWORK_RAIL+'wp-content/uploads/2025/02/Anglia-Sectional-Appendix-December-2024.pdf#page=57'),
+    'Relief Line': ('缓行线（英国四线铁路慢线，非制动缓解）', NETWORK_RAIL+'wp-content/uploads/2025/02/Anglia-Sectional-Appendix-December-2024.pdf#page=57'),
+    'Up Relief': ('上行缓行线（英国慢线，非制动缓解）', NETWORK_RAIL+'wp-content/uploads/2025/02/Anglia-Sectional-Appendix-December-2024.pdf#page=57'),
+    'Down Relief': ('下行缓行线（英国慢线，非制动缓解）', NETWORK_RAIL+'wp-content/uploads/2025/02/Anglia-Sectional-Appendix-December-2024.pdf#page=57'),
     'DSD': ('司机安全装置，保留 DSD','https://assets.publishing.service.gov.uk/media/69415e1c1d8a56d23b7f0aec/R092025_251217_London_Bridge_v2.pdf#page=35'),
     'TPWS': ('列车防护与警告系统，保留 TPWS',NETWORK_RAIL+'wp-content/uploads/2022/01/Network-Statement-2023.pdf#page=34'),
+    'AWS Plunger': ('AWS 确认按钮（非塞钉）', NETWORK_RAIL+'running-the-railway/looking-after-the-railway/signalling/'),
+    'AWS Ramp': ('AWS 地面感应磁铁（非斜坡）', NETWORK_RAIL+'running-the-railway/looking-after-the-railway/signalling/'),
     'turnback': ('折返', NETWORK_RAIL+'wp-content/uploads/2019/05/2003-annual-return.pdf#page=171'),
     'stabling': ('停放列车', NETWORK_RAIL+'wp-content/uploads/2025/02/Anglia-Sectional-Appendix-December-2024.pdf#page=53'),
     'ECS': ('空车回送，保留 ECS', NETWORK_RAIL+'wp-content/uploads/2026/05/Congested-Infrastructure-Report-Willenhall.pdf#page=5'),
-    'OLE': ('架空接触网设备，保留 OLE', NETWORK_RAIL+'rail-travel/delays-explained/overhead-line-equipment-failures/'),
-    'RHTT': ('轨面处理列车，保留 RHTT', NETWORK_RAIL+'wp-content/uploads/2019/05/Western-Route-WRCCA-Plan.pdf#page=34'),
+    'OLE': ('架空接触网设备（译为中文）', NETWORK_RAIL+'rail-travel/delays-explained/overhead-line-equipment-failures/'),
+    'RHTT': ('轨面处理列车（译为中文）', NETWORK_RAIL+'wp-content/uploads/2019/05/Western-Route-WRCCA-Plan.pdf#page=34'),
     'Right Away': ('准许发车/发车信号', NETWORK_RAIL+'running-the-railway/looking-after-the-railway/signalling/'),
-    'TRTS': ('列车准备发车按钮，保留 TRTS', NETWORK_RAIL+'running-the-railway/looking-after-the-railway/signalling/'),
-    'TDEU': ('列车发车设备单元，保留 TDEU', NETWORK_RAIL+'running-the-railway/looking-after-the-railway/signalling/'),
-    'PICOP': ('封锁区施工负责人，保留 PICOP', NETWORK_RAIL+'running-the-railway/looking-after-the-railway/'),
-    'MOM': ('移动运营经理，保留 MOM', NETWORK_RAIL+'running-the-railway/'),
+    'TRTS': ('列车准备发车按钮', NETWORK_RAIL+'running-the-railway/looking-after-the-railway/signalling/'),
+    'TDEU': ('列车发车设备单元', NETWORK_RAIL+'running-the-railway/looking-after-the-railway/signalling/'),
+    'PICOP': ('封锁施工负责人（译为中文，不留英文缩写）', NETWORK_RAIL+'running-the-railway/looking-after-the-railway/'),
+    'MOM': ('现场运营主管（译为中文，不留英文缩写）', NETWORK_RAIL+'running-the-railway/'),
+    'COSS': ('现场安全负责人（译为中文，不留英文缩写）', NETWORK_RAIL+'running-the-railway/'),
     'Feather': ('羽状进路表示器', NETWORK_RAIL+'running-the-railway/looking-after-the-railway/signalling/'),
+    'The Flying Scotsman': ('“苏格兰飞人”号', NETWORK_RAIL+'running-the-railway/'),
+    'Pantograph': ('受电弓（统一用受电弓，勿用集电弓）', NETWORK_RAIL+'running-the-railway/'),
 }
 # Curated research allowlist for lookup_terms().
 RESEARCH = ('AWS','DRA','ETCS','TMD','CSD','PIS','DOO','TASS','PZB',
             'LZB','SIFA','GSM-R','HST','shunting','headshunt','run round',
             'permissive working','rail replacement','stop marker',
             'guard panel','master controller','vacuum brake','pantograph','reverser',
-            'Sperrfahrt','Vlečka','Datacord','FLINER','NBÜ','TDEU','TRTS','PICOP','MOM','Right Away')
+            'Sperrfahrt','Vlečka','Datacord','FLINER','NBÜ','TDEU','TRTS','PICOP','MOM','COSS','Right Away')
 _TERM = re.compile(r'(?<!\w)(?:'+'|'.join(re.escape(t) if t.isupper() else '(?i:'+re.escape(t)+')'
                    for t in (*VERIFIED,*RESEARCH))+r')(?!\w)')
 _WORDS = re.compile('[a-z]{3,}')
@@ -439,3 +447,127 @@ def research_route_unknowns(
             w.writerow(('pak', 'region', 'kind', 'term', 'count', 'zh_suggested', 'url', 'snippet'))
             w.writerows(csv_rows)
     return draft_files
+
+
+def build_pak_dossier(
+    pak: str,
+    region: str,
+    sources: list[str],
+    *,
+    station_map: dict[str, str] | None = None,
+    locked_terms: dict[str, str] | None = None,
+    cache_dir: Path | None = None,
+    online: bool = False,
+    limit: int = 12,
+    get=None,
+) -> dict:
+    """Build or load a per-pak terminology & background dossier (with optional Wikipedia lookup)."""
+    import requests
+    get = get or requests.get
+    safe_pak = re.sub(r'[^A-Za-z0-9._-]+', '_', pak).strip('_') or 'global'
+    dossier_path = (cache_dir / f'{safe_pak}.json') if cache_dir is not None else None
+    cached: dict = {}
+    if dossier_path is not None and dossier_path.is_file():
+        try:
+            loaded = json.loads(dossier_path.read_text(encoding='utf8'))
+            if isinstance(loaded, dict):
+                cached = loaded
+        except (OSError, ValueError):
+            cached = {}
+
+    wiki_notes: dict[str, dict] = dict(cached.get('wiki_notes') or {})
+    terms_out: dict[str, str] = dict(cached.get('terms') or {})
+    if locked_terms:
+        for k, v in locked_terms.items():
+            if k and v:
+                terms_out[k] = v
+
+    # Extract candidate terms/entities appearing in this pak's texts
+    known_verified = {k.casefold(): (k, v[0]) for k, v in VERIFIED.items()}
+    cand_counts: Counter = Counter()
+    for src in sources:
+        if not src:
+            continue
+        low_src = src.casefold()
+        for k_cf, (orig_k, meaning) in known_verified.items():
+            if k_cf in low_src:
+                terms_out.setdefault(orig_k, meaning)
+        for tok in set(_ACRONYM_CAND_RE.findall(src)):
+            if tok not in _ACRONYM_STOP and not tok.isdigit() and not re.fullmatch(r'\d[A-Z]\d{2}', tok):
+                cand_counts[tok] += 1
+        for phrase in set(_PLACE_PHRASE_RE.findall(src)):
+            cand_counts[phrase] += 1
+
+    budget = max(0, min(20, int(limit))) if online else 0
+    if budget > 0:
+        # Also look up the pak/route name itself once for route/loco background
+        pak_query = re.sub(r'([a-z])([A-Z])', r'\1 \2', pak).replace('_', ' ').strip()
+        queries = [pak_query] + [t for t, _ in cand_counts.most_common(budget) if t not in terms_out]
+        for q in queries:
+            if not q or q in wiki_notes or budget <= 0:
+                continue
+            budget -= 1
+            try:
+                info = _wiki_lookup_with_zh(q, region, get)
+                if info.get('zh_wiki') or info.get('snippet'):
+                    wiki_notes[q] = info
+                    if info.get('zh_wiki') and q != pak_query and q not in terms_out:
+                        terms_out[q] = info['zh_wiki']
+            except (requests.RequestException, ValueError, KeyError, TypeError, OSError):
+                break
+            if get is requests.get:
+                time.sleep(0.35)
+
+    stations_out = dict(cached.get('stations') or {})
+    if station_map:
+        for k, v in station_map.items():
+            if k and v:
+                stations_out[k] = v
+
+    dossier = {
+        'pak': pak,
+        'region': region,
+        'stations': dict(sorted(stations_out.items())[:80]),
+        'terms': dict(sorted(terms_out.items())[:60]),
+        'wiki_notes': {k: v for k, v in list(wiki_notes.items())[:15]},
+    }
+    if dossier_path is not None:
+        try:
+            dossier_path.parent.mkdir(parents=True, exist_ok=True)
+            dossier_path.write_text(json.dumps(dossier, ensure_ascii=False, indent=2) + '\n', encoding='utf8')
+        except OSError:
+            pass
+    return dossier
+
+
+def format_pak_dossier_prompt(dossier: dict | None, *, prev_pairs: list[tuple[str, str]] | None = None) -> str:
+    """Render a compact per-pak dossier + recent module context block for System Prompt injection."""
+    if not dossier and not prev_pairs:
+        return ''
+    parts: list[str] = []
+    if dossier:
+        pak = dossier.get('pak', '')
+        region = dossier.get('region', '')
+        if pak:
+            parts.append(f'【当前独立包】{pak}（区域：{region or "global"}）。本包内译名必须前后完全一致，跨包不沿用。')
+        stations = dossier.get('stations') or {}
+        if stations:
+            st_items = [f'{k}={v}' for k, v in list(stations.items())[:45]]
+            parts.append('【本线锁定站名/地点】' + '；'.join(st_items))
+        terms = dossier.get('terms') or {}
+        if terms:
+            tm_items = [f'{k}={v}' for k, v in list(terms.items())[:35]]
+            parts.append('【本包锁定术语】' + '；'.join(tm_items))
+        wiki_notes = dossier.get('wiki_notes') or {}
+        brief_notes = []
+        for q, info in list(wiki_notes.items())[:5]:
+            zh_w = (info.get('zh_wiki') or '').strip()
+            snip = (info.get('snippet') or '').strip()[:90]
+            if zh_w or snip:
+                brief_notes.append(f'{q}: {zh_w or snip}')
+        if brief_notes:
+            parts.append('【联网查证参考】' + ' | '.join(brief_notes))
+    if prev_pairs:
+        recent = [f'{en[:48]} -> {zh[:48]}' for en, zh in prev_pairs[-10:]]
+        parts.append('【同模块前文已定译文（请保持控件名、称谓与术语完全一致）】\n' + '\n'.join(recent))
+    return ('\n' + '\n'.join(parts)) if parts else ''

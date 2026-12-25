@@ -27,6 +27,7 @@ if not all(k in globals() for k in ('_TM_LOCK', '_DRIVE_SYNC_LOCK', 'RUN_TAG', '
 if AI_REVIEW_MODEL != 'gemma4-31b' or AI_REVIEW_REASONING_EFFORT != 'off':
     raise RuntimeError('此补丁适用于 Gemma 4 31B 非思考审校。')
 ''',
+        engine[engine.index('def detect_gpu_tier('):engine.index('CURATED_OVERRIDES_RAW_URL =')],
         engine[engine.index('def _iter_jsonl_tm_records'):engine.index('def prune_library_to_current')],
         engine[engine.index('def load_jsonl_tm'):engine.index('def load_imported_paks')],
         engine[engine.index('def _route_mode('):engine.index('def tm_key_for_item(')],
@@ -79,24 +80,26 @@ if (CALIBRATE or COMPARE_QUANTS) and not REVIEW_ONLY:
         cells.append(cell)
 
     add('markdown', '''
-    # TSW7 简体中文工作台 · L4 / V8 分线路输入
+    # TSW7 简体中文工作台 · V9 上下文优先 / 四级 GPU 自适应 (G4 / A100 / L4 / T4)
 
-    1. 将带官中来源和线路信息的 V8 输入 ZIP 放到 MyDrive/TSW7-LocStudio/inputs/，有多个包时在第 1 节设置 INPUT_ZIP。第 2 节按 L4_PROFILE 载入参数。
-    2. 默认 quality 使用 Qwen3.8-27B Q5_K_M，最多六路。throughput 是 Q4_K_M，最多八路，默认与旧缓存隔离。balanced 为 14B。切换模式后从第 1 节重新执行。
-    3. 第 2 节离线预审，输出官中例句和待查术语。WEB_LOOKUP=True 时额外检索有限个公开术语，候选链接只写入 outputs/term_research.csv。已核实的新术语可放到 library/reviewed_terms.csv 再运行第 2 节。
-    4. 第一次保持 CALIBRATE=False 和 COMPARE_QUANTS=False，先试译到第 4 节。校准使用相同的 192 个站名、96 条普通文本，跨量化比较额外下载多个模型并消耗 CU。第 5a 节正式翻译，第 5b 节由 Gemma 4 31B 审核高风险项。续审可保持 RUN_TAG 不变，设 REVIEW_ONLY=True 后运行 1、2、3、5b。
-    5. 第 6 节生成 DLC 和 Mods 包，梅德韦资产单独打包。检查 outputs/fallback.csv 与 review_report.csv。失败尝试见 outputs/failure_events.jsonl。游戏版本更新后重新提取。
-    6. Windows 和付费 API 模式见仓库中的 studio.py。跨设备续跑需指定相同的 --run-tag，使用同一份输入并同步 library 下的记忆文件，避免两端同时写入。
-    7. 发现缓存坏行会报告行号，5a 在 Drive 挂载目录回读本批译文并尝试补写缺失记录。旧版 5a 回读出错时保留原会话，按仓库 README 使用 recover_colab.py 核对待补数。
-    8. 第 5b 节 Gemma 31B 非思考模式默认最多 6 路，每批最多 8 条。合格项逐条确认，改译项输出完整译文和原因。可独立调整 GEMMA_REVIEW_SLOTS 和 GEMMA_REVIEW_BATCH_ROWS。比较审校速度请看通过条数/秒。
+    1. **提取与输入**：本地运行 `extract_pack.py` 生成带 `.uexp` 模块顺序与官中记忆的 V9 输入 ZIP，上传到 `MyDrive/TSW7-LocStudio/inputs/`。有多个包时在第 1 节指定 `INPUT_ZIP`。
+    2. **四级 GPU 自动适配 (`GPU_TIER = 'auto'`)**：开机自动识别 `G4 (RTX PRO 6000 96GB) → A100 (40/80GB) → L4 (24GB) → T4 (16GB)`。
+       - **G4 / A100 / L4**：保持 **Qwen3.8-27B** 主译 + **Gemma 4 31B** 二审（不换更大/更稠密模型），多余显存全部投入更大的上下文窗口（G4 16K / A100 12K / L4 8K）与批量缓存。
+       - **T4 (16GB)**：自动回退为 **Qwen3-14B** 主译 + **Gemma 4 12B** 二审，上下文窗口 8K，低显存稳跑。
+    3. **V9 上下文优先模式 (`CONTEXT_FIRST_MODE = True`)**：
+       - **逐车/逐线/逐模块顺序翻译**：保留 `.uexp` 模块分组与步骤顺序，每条线路/车辆翻译前自动联网检索构建独立背景档案 (`library/dossiers/<pak>.json`)，每模块内携带滚动上下文，换模块清滚动上下文，换车/换线彻底清零档案，杜绝跨包串味。
+       - **驾驶室控件与短状态词隔离**：`cab_ui` 及 `Set / Normal / On / Off / Tripped / 2 High` 等短词按包独立翻译，禁止官中记忆盲目覆盖驾驶室控件 (`OFFICIAL_MEM_CAB_OVERRIDE = False`)。
+       - **试点模式**：在第 1 节填写 `PILOT_PAKS = ['NEK_DBB_BR140', 'LBSP_Class843', 'AABS_Class70', 'AABS_Class70_Gameplay']` 并设 `ALLOW_PARTIAL_PACK = True`，可先快速试跑几辆车进游戏验收，确认效果后再清空 `PILOT_PAKS` 全局重翻。
+    4. **术语规范**：统一使用大陆标准 **`受电弓`**（禁用 `集电弓`）；仅保留国内车迷通用列控/安全简称（`PZB / LZB / Sifa / Indusi / AWS / TPWS / ETCS / AFB / DRA / GSM-R`），运营与施工缩写（`PICOP / MOM / COSS / Relief Line` 等）全部自然译出。
+    5. **审校与打包**：第 5a 节正式翻译，第 5b 节由 Gemma 二审高风险项；续审可保持 `RUN_TAG` 不变，设 `REVIEW_ONLY = True` 后运行 1、2、3、5b。第 6 节导出 `TSW7-ZH-DLC.pak` 与 `TSW7-ZH-Mods.pak`。
     ''')
 
     cell_specs = [
-        ('1. 配置范围、模型切换与并发策略', rt['config']),
-        ('2. 读取输入、预审待译文本、集中查词与核验官中例句', '\n\n'.join([rt['load'],locres_core,text_ops_core,rt['engine'],refs,prepare])),
-        ('3. 启动 GPU 推理服务，按需校准并发和批量', rt['backend']+'\n\n'+bench+'\n'+calibrate),
-        ('4. 计算待译队列（规则前置拆解/编组直出/词干聚类）并试译预览', rt['preview']),
-        ('5a. 正式翻译并保存进度', rt['translate']),
+        ('1. 配置范围、GPU 档位、上下文模式与试点列表', rt['config']),
+        ('2. 读取输入、预审待译文本、构建术语档案与核验官中例句', '\n\n'.join([rt['load'],locres_core,text_ops_core,rt['engine'],refs,prepare])),
+        ('3. 启动 GPU 推理服务（G4 / A100 / L4 / T4 四级自动适配）', rt['backend']+'\n\n'+bench+'\n'+calibrate),
+        ('4. 计算待译队列（逐包模块分组 / 驾驶室隔离）并试译预览', rt['preview']),
+        ('5a. 正式翻译（逐车/逐线/逐模块顺序翻译）并保存进度', rt['translate']),
         ('5b. Gemma 审校，断线后可单独续审', rt['review']),
         ('6. 校验、合并并导出 TSW7-ZH-DLC.pak 与 TSW7-ZH-Mods.pak', rt['pack_lib'] + '\n\n' + rt['pack_run']),
     ]

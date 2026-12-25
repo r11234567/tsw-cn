@@ -2504,7 +2504,7 @@ class StudioTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             ns = load_colab_engine(root)
-            self.assertLessEqual(len(ns['SYSTEM_GENERAL']), 320)
+            self.assertLessEqual(len(ns['SYSTEM_GENERAL']), 480)
             ns['ZIP_DICTIONARIES'] = static_dicts
 
             s_afreight = 'AFREIGHT'
@@ -2879,7 +2879,7 @@ class StudioTests(unittest.TestCase):
         self.assertIn('TM_SYNC_INTERVAL_SEC = 15.0', rt_src)
         self.assertIn('TM_SYNC_BATCH_LINES = 20', rt_src)
         self.assertIn('cache_ram_mib = 16384', rt_src)
-        self.assertIn('L4-27B-{q}-NP{n}', rt_src)
+        self.assertIn('{tier}-27B-{q}-NP{n}', rt_src)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

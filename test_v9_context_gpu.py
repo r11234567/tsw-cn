@@ -1,0 +1,187 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import extract_pack
+import reference_pass
+from test_studio import ROOT, load_colab_engine
+
+
+class V9ContextAndGpuTests(unittest.TestCase):
+    def test_detect_gpu_tier_four_tiers_and_vram_safety(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = load_colab_engine(Path(tmp))
+            detect = ns['detect_gpu_tier']
+
+            # Tier 1: G4 (RTX PRO 6000 Blackwell, ~95.6 GiB)
+            g4 = detect('NVIDIA RTX PRO 6000 Blackwell Server Edition', 95000)
+            self.assertEqual(g4['tier'], 'G4')
+            self.assertEqual(g4['ctx_per_slot_ctx_mode'], 16384)
+            self.assertEqual(g4['ctx_batch_rows'], 56)
+            self.assertIsNone(g4['fallback_main'])
+            self.assertIsNone(g4['fallback_review'])
+
+            # Tier 2: A100 (40GB and 80GB)
+            a100_40 = detect('NVIDIA A100-SXM4-40GB', 39500)
+            self.assertEqual(a100_40['tier'], 'A100')
+            self.assertEqual(a100_40['ctx_per_slot_ctx_mode'], 12288)
+            self.assertIsNone(a100_40['fallback_main'])
+
+            a100_80 = detect('NVIDIA A100-SXM4-80GB', 79000)
+            self.assertEqual(a100_80['tier'], 'G4')  # >=72GB gets full 16K G4 tier
+            a100_pinned = detect('NVIDIA A100-SXM4-80GB', 79000, requested_tier='A100')
+            self.assertEqual(a100_pinned['tier'], 'A100')
+
+            # Tier 3: L4 (24GB)
+            l4 = detect('NVIDIA L4', 22500)
+            self.assertEqual(l4['tier'], 'L4')
+            self.assertEqual(l4['ctx_per_slot_ctx_mode'], 8192)
+            self.assertIsNone(l4['fallback_main'])
+
+            # Tier 4: T4 (16GB) -> automatic 14B / 12B fallback
+            t4 = detect('Tesla T4', 15000)
+            self.assertEqual(t4['tier'], 'T4')
+            self.assertEqual(t4['fallback_main'], 'qwen3-14b')
+            self.assertEqual(t4['fallback_review'], 'gemma4-12b')
+            self.assertEqual(t4['ctx_batch_rows'], 24)
+            self.assertEqual(t4['fa'], 'auto')
+
+            # Safety downgrade if user pins G4 on an L4 or T4
+            downgraded_l4 = detect('NVIDIA L4', 22500, requested_tier='G4')
+            self.assertEqual(downgraded_l4['tier'], 'L4')
+            downgraded_t4 = detect('Tesla T4', 15000, requested_tier='A100')
+            self.assertEqual(downgraded_t4['tier'], 'T4')
+
+    def test_context_first_isolation_cab_guard_and_pilot_paks(self):
+        import locres
+        import text_ops
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = load_colab_engine(Path(tmp))
+            ns['CONTEXT_FIRST_MODE'] = True
+            ns['OFFICIAL_MEM_CAB_OVERRIDE'] = False
+            ns['PILOT_PAKS'] = []
+
+            sid_set = text_ops.text_sha16('Set')
+            sid_2high = text_ops.text_sha16('2 High')
+            sid_gen = text_ops.text_sha16('Depart on time.')
+
+            strings = {
+                sid_set: {'s': 'Set', 'de': '', 'scopes': ['dlc'], 'paks': ['Neckartalbahn', 'LiberecStaraPaka'], 'role': 'cab_ui', 'slot': 'NEK_DBB_BR140'},
+                sid_2high: {'s': '2 High', 'de': '', 'scopes': ['dlc'], 'paks': ['Neckartalbahn'], 'role': 'cab_ui', 'slot': 'NEK_DBB_BR140'},
+                sid_gen: {'s': 'Depart on time.', 'de': '', 'scopes': ['dlc'], 'paks': ['FreightlinerBRClass70'], 'role': 'objective', 'slot': 'AABS_Class70_Gameplay'},
+            }
+            dlc_tables = {
+                'NEK_DBB_BR140.locres': {
+                    'pak': 'Neckartalbahn',
+                    'entries': [
+                        ['/k1', locres.native_hash('Set'), None, sid_set],
+                        ['/k2', locres.native_hash('2 High'), None, sid_2high],
+                    ],
+                    'key_modules': {'/k1': ['Vehicle:RVM_BR140', 0], '/k2': ['Vehicle:RVM_BR140', 1]},
+                },
+                'LBSP_Class843.locres': {
+                    'pak': 'LiberecStaraPaka',
+                    'entries': [
+                        ['/k1', locres.native_hash('Set'), None, sid_set],
+                    ],
+                    'key_modules': {'/k1': ['Vehicle:RVM_Class843', 0]},
+                },
+                'AABS_Class70_Gameplay.locres': {
+                    'pak': 'FreightlinerBRClass70',
+                    'entries': [
+                        ['/k3', locres.native_hash('Depart on time.'), None, sid_gen],
+                    ],
+                    'key_modules': {'/k3': ['Scenario:Intro', 0]},
+                },
+            }
+            mod_tables = {'core_path': 'CSXHeavyHaul.locres', 'stock_core': [], 'mods': {}}
+            official_mem = {
+                sid_set: '设置',
+                sid_gen: '准点发车。',
+            }
+
+            plan = ns['compute_work_plan'](
+                strings, dlc_tables, mod_tables, official_mem, {},
+                scope='dlc', reuse_drive_tm=False, run_tag='v9-test', session_id='s1',
+            )
+            # Official memory must NOT overwrite cab_ui 'Set' when OFFICIAL_MEM_CAB_OVERRIDE=False
+            self.assertNotIn(sid_set, plan['resolved_layers'])
+            # Non-cab_ui string still reuses official memory
+            self.assertEqual(plan['resolved'].get(sid_gen), '准点发车。')
+            # 'Set' appears in 2 different paks -> must be isolated into an extra work item for the 2nd pak
+            self.assertTrue(len(plan['isolated_extra_unresolved']) >= 1)
+            # Module index from key_modules is preserved
+            self.assertEqual(plan['pak_sid_modules'][('Neckartalbahn', sid_2high)], ('Vehicle:RVM_BR140', 1))
+            self.assertIn('stage1_station_terms', plan)
+
+            # Pilot filter by slot stem
+            ns['PILOT_PAKS'] = ['NEK_DBB_BR140']
+            pilot_plan = ns['compute_work_plan'](
+                strings, dlc_tables, mod_tables, official_mem, {},
+                scope='dlc', reuse_drive_tm=False, run_tag='v9-test', session_id='s2',
+            )
+            self.assertEqual(set(pilot_plan['selected_sids']), {sid_set, sid_2high})
+
+            # Pilot filter by pak name
+            ns['PILOT_PAKS'] = ['FreightlinerBRClass70']
+            pilot_plan2 = ns['compute_work_plan'](
+                strings, dlc_tables, mod_tables, official_mem, {},
+                scope='dlc', reuse_drive_tm=False, run_tag='v9-test', session_id='s3',
+            )
+            self.assertEqual(set(pilot_plan2['selected_sids']), {sid_gen})
+
+    def test_pak_dossier_offline_and_format(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / 'dossiers'
+            dossier = reference_pass.build_pak_dossier(
+                'FreightlinerBRClass70',
+                'UK',
+                ['Speak to the PICOP on the Up Relief Line', 'Reset the AWS Plunger'],
+                station_map={'Willesden Junction': '威尔斯登交汇站'},
+                locked_terms={'PICOP': '封锁施工负责人', 'Relief Line': '缓行线'},
+                cache_dir=cache_dir,
+                online=False,
+            )
+            self.assertEqual(dossier['pak'], 'FreightlinerBRClass70')
+            self.assertTrue((cache_dir / 'FreightlinerBRClass70.json').is_file())
+            block = reference_pass.format_pak_dossier_prompt(
+                dossier,
+                prev_pairs=[('Talk to the PICOP', '与封锁施工负责人交谈')],
+            )
+            self.assertIn('威尔斯登交汇站', block)
+            self.assertIn('封锁施工负责人', block)
+            self.assertIn('与封锁施工负责人交谈', block)
+
+    def test_uexp_module_classifier(self):
+        self.assertEqual(
+            extract_pack._module_from_uexp_path('TS2Prototype/Plugins/DLC/BR140/Content/RailVehicles/Electric/BR140/Cab/RVM_BR140.uexp'),
+            'Vehicle:RVM_BR140',
+        )
+        self.assertEqual(
+            extract_pack._module_from_uexp_path('TS2Prototype/Plugins/DLC/Class70/Content/Scenarios/SC_NightFreight.uexp'),
+            'Scenario:SC_NightFreight',
+        )
+        self.assertEqual(
+            extract_pack._module_from_uexp_path('TS2Prototype/Plugins/DLC/Class70/Content/Training/TR_Class70_Intro.uexp'),
+            'Training:TR_Class70_Intro',
+        )
+
+    def test_v9_terminology_fixes(self):
+        l1 = json.loads((ROOT / 'dictionaries' / 'L1_global.json').read_text(encoding='utf-8'))
+        terms = l1.get('terms', l1)
+        self.assertEqual(terms.get('Pantograph'), '受电弓')
+        self.assertEqual(terms.get('The Flying Scotsman'), '“苏格兰飞人”号')
+        self.assertEqual(terms.get('Relief Line'), '缓行线')
+        self.assertEqual(terms.get('PICOP'), '封锁施工负责人')
+        self.assertEqual(terms.get('MOM'), '现场运营主管')
+        self.assertEqual(terms.get('AWS Plunger'), 'AWS 确认按钮')
+
+        # Ensure reference_pass.VERIFIED no longer instructs keeping PICOP/MOM untranslated
+        self.assertNotIn('保留 PICOP', reference_pass.VERIFIED['PICOP'][0])
+        self.assertNotIn('保留 MOM', reference_pass.VERIFIED['MOM'][0])
+        self.assertIn('受电弓', reference_pass.VERIFIED['Pantograph'][0])
+
+
+if __name__ == '__main__':
+    unittest.main()

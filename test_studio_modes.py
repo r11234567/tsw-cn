@@ -183,6 +183,7 @@ class Modes(unittest.TestCase):
         ns = self.ns
         exec(rt['config'],ns)
         exec(rt['load'].split('import csv')[0],ns)
+        ns['CONTEXT_FIRST_MODE'] = False
         commands = []
         def launch(cmd, stdout, **kwargs):
             commands.append(cmd)

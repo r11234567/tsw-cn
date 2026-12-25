@@ -310,6 +310,29 @@ def csv_bytes(fields: list[str], rows: list[dict]) -> bytes:
     return buf.getvalue().encode('utf-8-sig')
 
 
+def _module_from_uexp_path(rel_str: str) -> str:
+    """Derive a clean logical module name (Scenario/Training/Timetable/Vehicle) from a .uexp asset path."""
+    parts = [p for p in rel_str.replace('\\', '/').split('/') if p]
+    stem = Path(rel_str).stem
+    for idx, seg in enumerate(parts):
+        low = seg.lower()
+        if low in ('scenarios', 'scenario') and idx + 1 < len(parts):
+            nxt = Path(parts[idx + 1]).stem
+            return f'Scenario:{nxt}'
+        if low in ('training', 'tutorials', 'tutorial') and idx + 1 < len(parts):
+            nxt = Path(parts[idx + 1]).stem
+            return f'Training:{nxt}'
+        if low in ('timetables', 'timetable', 'servicemode') and idx + 1 < len(parts):
+            nxt = Path(parts[idx + 1]).stem
+            return f'Timetable:{nxt}'
+        if low in ('journey', 'journeys') and idx + 1 < len(parts):
+            nxt = Path(parts[idx + 1]).stem
+            return f'Journey:{nxt}'
+    if re.search(r'/(?:RailVehicles|Vehicles|Cab|Controls|SimuGraph)/', rel_str, re.I) or re.match(r'^(?:RVM|RVD|RVV|BP)_', stem, re.I):
+        return f'Vehicle:{stem}'
+    return f'Asset:{stem}'
+
+
 def main(argv=None):
     discovered_dlc, discovered_core = discover_steam_tsw7()
     parser = argparse.ArgumentParser(description='Extract untranslated TSW7 DLC and Mod strings into a content-addressed Colab input ZIP.')
@@ -537,7 +560,7 @@ def main(argv=None):
             return ''
         return ns
 
-    def register_string(source: str, scope: str, pak_name: str, german: str = '', key_str: str = '', slot: str = '', seq: int | None = None) -> str:
+    def register_string(source: str, scope: str, pak_name: str, german: str = '', key_str: str = '', slot: str = '', seq: int | None = None, mod: str = '', mod_ord: int | None = None) -> str:
         sid = text_sha16(source)
         ns = _extract_ns(key_str, pak_name)
         slot_tag = Path(slot).stem if slot else ''
@@ -551,6 +574,10 @@ def main(argv=None):
                 rec['slot'] = slot_tag
             if seq is not None:
                 rec['seq'] = seq
+            if mod:
+                rec['mod'] = mod
+            if mod_ord is not None:
+                rec['ord'] = mod_ord
             strings_map[sid] = rec
         else:
             if not rec['de'] and german and german != source:
@@ -563,6 +590,10 @@ def main(argv=None):
                 rec['role'] = role
             if seq is not None and 'seq' not in rec:
                 rec['seq'] = seq
+            if mod and not rec.get('mod'):
+                rec['mod'] = mod
+            if mod_ord is not None and 'ord' not in rec:
+                rec['ord'] = mod_ord
             if scope not in rec['scopes']:
                 rec['scopes'].append(scope)
             if pak_name not in rec['paks']:
@@ -584,7 +615,15 @@ def main(argv=None):
             if slot_classification[slot][0]:
                 no_zh_paks.add(pak_stem)
 
+
+        DLC_MODULE_UEXP = re.compile(
+            r'/(?:Scenarios?|Tutorials?|Training|Journey|Gameplay|Timetables?|ServiceMode|RailVehicles|Vehicles|Cab|Controls|SimuGraph|RouteDefinitions?|FrontEnd)/.*\.uexp$'
+            r'|/(?:RVM|RVD|RVV|SC|TR|TT)_[^/]+\.uexp$',
+            re.I,
+        )
+
         unlisted_by_slot: dict[str, list[tuple[str, int, str]]] = defaultdict(list)
+        key_modules_by_pak: dict[str, dict[str, tuple[str, int]]] = defaultdict(dict)
         unlisted_tasks = []
         dlc_pak_by_stem = {p.stem: p for p in dlc_paks}
         for pak_stem in sorted(no_zh_paks):
@@ -594,7 +633,7 @@ def main(argv=None):
             broad_scan = pak_stem.removeprefix('TS2Prototype-WindowsNoEditor-') in {
                 'BRClass90Freight','BRClass805','ECWClass171','GWRHSTFarewellRailtour',
                 'BR145Expert','LiberecStaraPaka','WCMLTrentValleyCreweMiltonKeynes_2'}
-            uexps, menu_only = [], set()
+            uexps, menu_only, module_only = [], set(), set()
             for p in pak_paths_map[pak]:
                 if not p.endswith('.uexp') or EXCLUDE_ASSET.search(p):
                     continue
@@ -606,26 +645,41 @@ def main(argv=None):
                 elif VEHICLE_MENU.search(p):
                     menu_only.add(p)
                     uexps.append(p)
+                elif DLC_MODULE_UEXP.search(p) and '/Models/' not in p and 'DataTrack' not in p:
+                    module_only.add(p)
+                    uexps.append(p)
             if uexps:
-                unlisted_tasks.append((pak, uexps, menu_only))
+                unlisted_tasks.append((pak, uexps, menu_only, module_only))
 
         def scan_dlc_unlisted(task):
-            pak, uexps, menu_only = task
+            pak, uexps, menu_only, module_only = task
             root = unpack_selected(pak, 'DLC', uexps)
             found = []
-            for rel_str in uexps:
+            mod_index: dict[str, tuple[str, int]] = {}
+            mod_counters: dict[str, int] = defaultdict(int)
+            for rel_str in sorted(uexps):
                 data = (root / rel_str).read_bytes()
-                for key, source in sorted(set(asset_text(data))):
+                mod_name = _module_from_uexp_path(rel_str)
+                raw_pairs = asset_text(data)
+                for key, source in raw_pairs:
+                    if key not in mod_index:
+                        mod_index[key] = (mod_name, mod_counters[mod_name])
+                        mod_counters[mod_name] += 1
+                if rel_str in module_only:
+                    continue
+                for key, source in sorted(set(raw_pairs)):
                     if key not in official_keys and is_translatable(source):
                         found.append((rel_str, key, source))
             # Preserve existing recovery if both scans see the same FText.
             found.sort(key=lambda row: row[0] in menu_only)
-            return pak.stem, found, menu_only
+            return pak.stem, found, menu_only, mod_index
 
         if unlisted_tasks:
-            print(f'Scanning {len(unlisted_tasks)} no-zh DLC PAKs for unlisted timetable, scenario and vehicle menu keys...', flush=True)
+            print(f'Scanning {len(unlisted_tasks)} no-zh DLC PAKs for unlisted keys & .uexp module sequence...', flush=True)
             with ThreadPoolExecutor(max_workers=6) as pool:
-                for pak_stem, found, menu_only in pool.map(scan_dlc_unlisted, unlisted_tasks):
+                for pak_stem, found, menu_only, mod_index in pool.map(scan_dlc_unlisted, unlisted_tasks):
+                    if mod_index:
+                        key_modules_by_pak[pak_stem].update(mod_index)
                     slots = pak_to_slots.get(pak_stem, [])
                     if not slots or not found:
                         continue
@@ -658,23 +712,30 @@ def main(argv=None):
                         unlisted_by_slot[target_slot].append((key, native_hash(source), source))
 
         for slot, tables in sorted(dlc_catalog.items()):
-            pak_name = sorted(dlc_owners[slot])[-1].removeprefix('TS2Prototype-WindowsNoEditor-')
+            pak_stem = sorted(dlc_owners[slot])[-1]
+            pak_name = pak_stem.removeprefix('TS2Prototype-WindowsNoEditor-')
+            pak_mod_index = key_modules_by_pak.get(pak_stem, {})
             en = select_locales(tables, LOCALES[:3])
             zh = select_locales(tables, LOCALES[3:])
             de_tbl = tables.get('de', {})
             is_unlocalized, fix_keys = slot_classification[slot]
             counts = Counter()
             entries_out = []
+            slot_key_modules: dict[str, list] = {}
 
             for seq_idx, (key, (h, source)) in enumerate(en.items()):
                 oz = zh.get(key)
+                m_info = pak_mod_index.get(key)
+                m_name, m_ord = (m_info[0], m_info[1]) if m_info else ('', None)
                 if (slot, key) in exact_fixes:
                     entries_out.append([key, h, exact_fixes[slot,key], None])
                     counts['stock_corrected'] += 1
                 elif key in fix_keys:
                     german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
-                    sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx)
+                    sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord)
                     entries_out.append([key, h, None, sid])
+                    if m_info:
+                        slot_key_modules[key] = [m_name, m_ord]
                     counts['fix_keys'] += 1
                     counts['pending'] += 1
                 elif oz and oz[0] == h:
@@ -685,8 +746,10 @@ def main(argv=None):
                     counts['literal'] += 1
                 elif is_unlocalized or args.dlc_scope == 'all-gaps' or (oz is not None and oz[0] != h):
                     german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
-                    sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx)
+                    sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord)
                     entries_out.append([key, h, None, sid])
+                    if m_info:
+                        slot_key_modules[key] = [m_name, m_ord]
                     counts['pending'] += 1
                 else:
                     entries_out.append([key, h, source, None])
@@ -703,8 +766,12 @@ def main(argv=None):
                 if key in existing_slot_keys:
                     continue
                 existing_slot_keys.add(key)
-                sid = register_string(source, 'dlc', pak_name, '', key, slot=slot, seq=base_seq + u_idx)
+                m_info = pak_mod_index.get(key)
+                m_name, m_ord = (m_info[0], m_info[1]) if m_info else ('', None)
+                sid = register_string(source, 'dlc', pak_name, '', key, slot=slot, seq=base_seq + u_idx, mod=m_name, mod_ord=m_ord)
                 entries_out.append([key, h, None, sid])
+                if m_info:
+                    slot_key_modules[key] = [m_name, m_ord]
                 counts['unlisted_recovered'] += 1
                 counts['pending'] += 1
 
@@ -713,7 +780,10 @@ def main(argv=None):
                 entries_out = [[key, h, exact_fixes.get((slot, key), text), None]
                                for key, (h, text) in zh.items()]
             if counts['pending'] > 0 or counts['stock_corrected']:
-                dlc_tables_out[slot] = {'pak': pak_name, 'entries': entries_out}
+                tbl_obj = {'pak': pak_name, 'entries': entries_out}
+                if slot_key_modules:
+                    tbl_obj['key_modules'] = slot_key_modules
+                dlc_tables_out[slot] = tbl_obj
 
             table_type = (
                 'unlocalized' if is_unlocalized

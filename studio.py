@@ -62,7 +62,7 @@ def arguments(argv=None):
     if not args.run_tag:
         tag = args.quant if args.quant != 'Q4_K_M' else 'throughput'
         profile = tag if args.model == 'qwen3.8-27b' else 'balanced' if args.model == 'qwen3-14b' else args.model
-        args.run_tag = 'studio-v8-' + (profile if args.mode == 'l4' else args.mode + '-' + args.model)
+        args.run_tag = 'studio-v9-ctx-' + (profile if args.mode == 'l4' else args.mode + '-' + args.model)
     profile = {}
     winner = args.work/'bench'/'winner.json'
     if args.action=='run' and args.mode=='4060' and winner.is_file() and not args.endpoint:
