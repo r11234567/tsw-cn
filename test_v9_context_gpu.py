@@ -544,6 +544,11 @@ class V9ContextAndGpuTests(unittest.TestCase):
         self.assertEqual(failures, [], f'Golden eval failures: {failures[:5]}')
         self.assertEqual(summary['passed'], summary['total'])
 
+    def test_v921_mod_host_dlc_prefers_free_training_center(self):
+        src = (ROOT / 'extract_pack.py').read_text(encoding='utf-8')
+        self.assertIn("'/dlc/trainingcenter/' in low", src)
+        self.assertIn("host_candidates.sort(key=lambda item: (0 if _is_base_training_center(item[1]) else 1, item[0], item[1]))", src)
+
 
 if __name__ == '__main__':
     unittest.main()

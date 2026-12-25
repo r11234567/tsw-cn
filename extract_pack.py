@@ -891,7 +891,15 @@ def main(argv=None):
             host_candidates.append((len(zh), slot, zh))
 
         if host_candidates:
-            host_candidates.sort(key=lambda item: (item[0], item[1]))
+            def _is_base_training_center(slot_path: str) -> bool:
+                low = slot_path.lower()
+                return (
+                    '/dlc/trainingcenter/' in low
+                    or '/dlc/trainingcenter_' in low
+                    or '/dlc/tswtrainingcenter/' in low
+                )
+
+            host_candidates.sort(key=lambda item: (0 if _is_base_training_center(item[1]) else 1, item[0], item[1]))
             host_cache_path = CACHE_DIR / 'mod_host_dlc.json'
             chosen_candidate = None
             if not include_dlc and host_cache_path.is_file():
@@ -900,6 +908,8 @@ def main(argv=None):
                     chosen_candidate = next((c for c in host_candidates if c[1] == cached_slot), None)
                 except Exception:
                     chosen_candidate = None
+            if chosen_candidate and not _is_base_training_center(chosen_candidate[1]) and _is_base_training_center(host_candidates[0][1]):
+                chosen_candidate = host_candidates[0]
             _, best_slot, best_zh = chosen_candidate or host_candidates[0]
             host_pak = sorted(dlc_owners[best_slot])[-1].removeprefix('TS2Prototype-WindowsNoEditor-')
             mod_tables_out['host_dlc'] = {
@@ -907,7 +917,7 @@ def main(argv=None):
                 'pak': host_pak,
                 'base_entries': [[k, h, text] for k, (h, text) in best_zh.items()],
             }
-            if include_dlc:
+            if include_dlc or _is_base_training_center(best_slot):
                 host_cache_path.write_text(json.dumps({'slot': best_slot, 'pak': host_pak}, ensure_ascii=False), encoding='utf-8')
             print(f'Selected Mod carrier DLC slot: {best_slot} (pak={host_pak}, preserved={len(best_zh)})', flush=True)
 
