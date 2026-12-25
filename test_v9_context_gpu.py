@@ -530,6 +530,20 @@ class V9ContextAndGpuTests(unittest.TestCase):
         self.assertNotIn('Northern', uk)
         self.assertEqual(uk['Northern Trains'], '北方列车')
 
+    def test_v920_golden_eval_benchmark_clean_across_9_regions(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('score_golden', ROOT / 'eval' / 'score_golden.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        items = mod.load_golden()
+        self.assertGreaterEqual(len(items), 70)
+        regions = {it['region'] for it in items}
+        self.assertEqual(regions, {'uk', 'de_at', 'us', 'cz', 'ch', 'nl', 'fr', 'jp', 'ca'})
+        results, summary = mod.evaluate_dataset(items)
+        failures = [r for r in results if not r['passed']]
+        self.assertEqual(failures, [], f'Golden eval failures: {failures[:5]}')
+        self.assertEqual(summary['passed'], summary['total'])
+
 
 if __name__ == '__main__':
     unittest.main()

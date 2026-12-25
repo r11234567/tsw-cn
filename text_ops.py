@@ -660,7 +660,7 @@ _ALLOW_PROSE_LATIN_LOWER = {w.lower() for w in {
     'Indusi', 'Mirel', 'BoBo', 'CoCo', 'kN', 'Koploper', 'Allegra', 'Duplex', 'Shinkansen',
     'Hp', 'Vr', 'Zs', 'Ks', 'Sh', 'Ne', 'Lf', 'Ra', 'Zp', 'Gs',
     'BNSF', 'DRS', 'AI', 'JNA', 'DIRFT', 'Pn', 'Nex', 'ZMS', 'ZWS', 'MFA', 'DMSL', 'LVZ', 'TRS', 'GSM',
-    'Postz', 'PbZ', 'ZvB', 'Westcode', 'Speedlink',
+    'Postz', 'PbZ', 'ZvB', 'Westcode', 'Speedlink', 'ICMm', 'KiHa', 'Dash',
 }}
 _DE_UIC_COACH_CODE_RE = re.compile(r'^(?:AB|BD|WR|WL|AR|DA|DB|[ABDW])(?:[a-z]{1,6}(?:mz|dzf?|rz|pza?|mbz|mbdzf|nrz|imdzf|vmz|pmz|kimbz))$')
 _LONG_RAIL_CODE_RE = re.compile(r'^(?:[A-Z]{1,2}-[A-Z]{3,8}|[A-Z]{6,10})$')
@@ -1388,14 +1388,14 @@ def try_compose_formation(source: str, term_lookup: dict[str, str]) -> str | Non
     return result if is_valid_translation(source, result) else None
 
 
-_REGION_CZ_RE = re.compile(r'(?:liberec|stara\s*paka|vsim_cz|(?<![A-Za-z])cz(?![A-Za-z])|cd\d{3})', re.I)
+_REGION_CZ_RE = re.compile(r'(?:liberec|stara\s*paka|vsim_cz|lbsp|(?<![A-Za-z])cz(?![A-Za-z])|cd\d{3})', re.I)
 _REGION_CH_RE = re.compile(r'(?:arosa|bernina|luzern|lucerne|sursee|gotthard|albula|rhaetian|(?<![A-Za-z])rhb(?![A-Za-z])|(?<![A-Za-z])sbb(?![A-Za-z])|rabe\s*523|allegra|(?<![A-Za-z])ch(?![A-Za-z]))', re.I)
 _REGION_NL_RE = re.compile(r'(?:zwolle|groningen|koploper|icmm|prorail|nederland|ns_(?:icmm|sng|slt|virm|ddz|ddm|flirt|1700|1800)|(?<![A-Za-z])nl(?![A-Za-z]))', re.I)
 _REGION_FR_RE = re.compile(r'(?:lgv|mediterranee|marseille|avignon|(?<![A-Za-z])sncf(?![A-Za-z])|(?<![A-Za-z])tgv(?![A-Za-z])|(?<![A-Za-z])fr(?![A-Za-z]))', re.I)
 _REGION_JP_RE = re.compile(r'(?:tadami|shinkansen|kiha\s*\d+|aizu|wakamatsu|(?<![A-Za-z])jr(?![A-Za-z])|(?<![A-Za-z])jp(?![A-Za-z]))', re.I)
 _REGION_CA_RE = re.compile(r'(?:oakville|canadian\s*national|canadian\s*pacific|via\s*rail|(?<![A-Za-z])cn_?gp|(?<![A-Za-z])ca(?![A-Za-z]))', re.I)
 _REGION_US_RE = re.compile(r'(?:santafe|cajon|bnsf|sandpatch|horseshoe|clinchfield|sherman|harlem|peninsula|norfolk|ns_heritage|dash8|dash9|sd70|sd40|gp38|gp40|es44|c40|ac4400|amtrak|csx|metrolink|caltrain|lirr|mbta|njt|(?<![A-Za-z])us(?![A-Za-z]))', re.I)
-_REGION_DE_RE = re.compile(r'(?:neckartal|nurnberg|nuremberg|kassel|koln|aachen|spessart|almtal|austria|oebb|öbb|eurofima|westbahn|(?<![A-Za-z])db(?![A-Za-z])|(?<![A-Za-z])br(?:101|110|111|112|114|143|145|146|155|182|185|187|193|204|218|363|401|403|406|411|412|422|423|425|442|612|628|642|766)(?![0-9])|(?<![A-Za-z])e94(?![0-9])|sbn|srm|vbrg|dresden|flirt)', re.I)
+_REGION_DE_RE = re.compile(r'(?:neckartal|nek_dbb|nurnberg|nuremberg|kassel|koln|aachen|spessart|almtal|austria|oebb|öbb|eurofima|westbahn|(?<![A-Za-z])dbb?(?![A-Za-z])|(?<![A-Za-z])br(?:23|101|110|111|112|114|140|143|145|146|155|182|185|187|193|194|204|218|363|401|403|406|411|412|422|423|425|442|612|628|642|766)(?![0-9])|(?<![A-Za-z])e94(?![0-9])|sbn|srm|vbrg|dresden|flirt)', re.I)
 _REGION_UK_RE = re.compile(r'(?:wcml|crewe|preston|manchester|birmingham|cross.?city|medway|faversham|paddington|thames|ecw|london|southeastern|great.?western|south.?yorkshire|severn.?valley|ukgb|branded.?fca|gwr|tpe|tfw|emr|colas|freightliner|class\s*\d{2,3}|(?<![A-Za-z])cl-|(?<![A-Za-z])hst(?![A-Za-z]))', re.I)
 _REGION_BADGE = {
     'uk': 'UK', 'de_at': 'DE-AT', 'us': 'US', 'cz': 'CZ',

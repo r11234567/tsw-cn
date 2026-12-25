@@ -10,6 +10,7 @@ tools/repak.exe
 *.uexp
 *.uasset
 *.jsonl
+!eval/golden_eval.jsonl
 *.jsonl.bak
 *.log
 .DS_Store
