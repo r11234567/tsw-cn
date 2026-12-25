@@ -1627,7 +1627,15 @@ def compute_work_plan(
         limit = 16 if len(src_text) >= 120 else 12
         if len(found) <= limit:
             return found
-        return dict(sorted(found.items(), key=lambda pair: -len(pair[0]))[:limit])
+        def _term_prio(pair):
+            k = pair[0]
+            is_hi_abbr = (
+                2 <= len(k) <= 6
+                and ' ' not in k
+                and ((k.isupper() and k.replace('-', '').replace('.', '').isalnum()) or k in ('Rbf', 'Bbf', 'Hbf', 'Wye', 'Vlečka'))
+            )
+            return (0 if is_hi_abbr else 1, -len(k))
+        return dict(sorted(found.items(), key=_term_prio)[:limit])
 
     hist_ai, run_ai, sess_ai = load_jsonl_tm(AI_TM_PATH, run_tag, session_id)
     hist_sta, run_sta, sess_sta = load_jsonl_tm(STATION_TM_PATH, run_tag, session_id)

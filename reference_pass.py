@@ -306,6 +306,9 @@ _ACRONYM_STOP = {
     'PBC','AWS','TPWS','PZB','LZB','SIFA','ETCS','AFB','DRA','DSD','MCB','GSM','LED','LCD','GPS',
     'USB','RPM','PSI','BAR','TOC','FOC','DMU','EMU','HST','ECS','FKA','FCA','FNA','HOA','JNA','HKA',
     'FWD','REV','ENG','BRK','TRK','SIG','SW','PWR','BAT','FAN','AIR','OIL','EXT','INT','STD','PRO',
+    'BRAKE','CAMERA','HANDLE','COUPLE','DOORS','PAUSE','SPEED','STOPPED','LIGHTS','POWER','SWITCH',
+    'SIGNAL','ROUTE','TRACK','CHECK','READY','ENTER','PRESS','RELEASE','APPLY','CLOSE','RIGHT',
+    'FRONT','MOTOR','PANEL','RESET','ALERT','SOUND','AUDIO','VIDEO','SETUP','DRIVE','LEVEL','LIMIT','ALARM',
 }
 _WIKI_RAIL_RE = re.compile(
     r'\b(?:rail|railway|railroad|train|locomotive|station|depot|yard|siding|junction|signal|signalling|'
@@ -325,8 +328,12 @@ _WIKI_NOISE_RE = re.compile(
 )
 _REGION_WIKI = {
     'de_at': ('de', 'Eisenbahn'),
+    'ch': ('de', 'Eisenbahn Schweiz'),
     'cz': ('cs', 'železnice'),
+    'nl': ('nl', 'spoorweg'),
     'fr': ('fr', 'chemin de fer'),
+    'jp': ('ja', '鉄道'),
+    'ca': ('en', 'Canadian railway'),
     'uk': ('en', 'UK railway'),
     'us': ('en', 'railroad'),
 }
@@ -508,7 +515,7 @@ def research_route_unknowns(
     if csv_rows:
         with (out_dir / 'unknown_terms_draft.csv').open('w', encoding='utf-8-sig', newline='') as f:
             w = csv.writer(f)
-            w.writerow(('pak', 'region', 'kind', 'term', 'count', 'zh_suggested', 'url', 'snippet'))
+            w.writerow(('pak', 'region', 'kind', 'term', 'count', 'wiki_lang', 'url', 'snippet'))
             w.writerows(csv_rows)
     return draft_files
 

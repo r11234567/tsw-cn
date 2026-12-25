@@ -657,7 +657,8 @@ _ALLOW_PROSE_LATIN_LOWER = {w.lower() for w in {
     'Cemex', 'Crompton', 'Grampus', 'Buckeye', 'Oerlikon', 'Knorr', 'Westinghouse', 'Siemens', 'Alstom',
     'Bombardier', 'Hitachi', 'Stadler', 'Skoda', 'Škoda', 'Vossloh', 'Krauss-Maffei', 'BREL', 'Brush',
     'Dako', 'ČKD', 'CKD', 'Tatra', 'Cummins', 'Caterpillar', 'EMD', 'GEVO',
-    'Hp', 'Vr', 'Zs', 'Ks', 'Sh', 'Ne', 'Lf', 'Ra', 'Zp',
+    'Indusi', 'Mirel', 'BoBo', 'CoCo', 'kN', 'Koploper', 'Allegra', 'Duplex', 'Shinkansen',
+    'Hp', 'Vr', 'Zs', 'Ks', 'Sh', 'Ne', 'Lf', 'Ra', 'Zp', 'Gs',
 }}
 
 
@@ -1082,10 +1083,16 @@ def audit_translation(source: str, target: str) -> list[str]:
         'Esc', 'BP', 'DRA', 'DSD', 'AWS', 'TPWS', 'ETCS', 'GSM-R', 'GSMR', 'ERTMS',
         'SPAD', 'PBC', 'EASS', 'PTT', 'DPTS', 'MLA', 'PZB', 'LZB', 'Sifa', 'SIFA',
         'Indusi', 'MIREL', 'MCB', 'NBÜ', 'CSS', 'LSL', 'VZ', 'ATB', 'ZUB',
-        'AFB', 'KVB', 'TVM', 'ACSES', 'ATC', 'PTC', 'Wascosa', 'VTG', 'ERMEWA', 'GATX', 'Dako', 'Nacco', 'Touax',
+        'AFB', 'KVB', 'TVM', 'VACMA', 'ATS', 'ATS-P', 'ATS-S', 'ACSES', 'ATC', 'PTC',
+        'BoBo', 'CoCo', 'Wascosa', 'VTG', 'ERMEWA', 'GATX', 'Dako', 'Nacco', 'Touax',
     }
+    _unit_reading = bool(re.fullmatch(
+        r'[+-]?\d+(?:[.,]\d+)?\s*(?:bar|km/h|mph|kph|kN|kV|kW|MW|Hz|psi|rpm|mm|cm|m|t|%)',
+        t_stripped, re.I,
+    ))
     verbatim_exempt = same_temp or (unchanged and (
-        is_verbatim_exempt_vehicle_code(source)
+        _unit_reading
+        or is_verbatim_exempt_vehicle_code(source)
         or t_stripped in _VERBATIM_RAIL_TOKENS
         or all(tok in _VERBATIM_RAIL_TOKENS for tok in t_stripped.split())
         or re.fullmatch(r'(?:SJ|SO|SP)\s?\d{5,7} \d{5,7}', t_stripped)))
@@ -1349,10 +1356,18 @@ def try_compose_formation(source: str, term_lookup: dict[str, str]) -> str | Non
 
 
 _REGION_CZ_RE = re.compile(r'(?:liberec|stara\s*paka|vsim_cz|\bcz\b|cd\d{3})', re.I)
+_REGION_CH_RE = re.compile(r'(?:arosa|bernina|luzern|lucerne|sursee|gotthard|albula|rhaetian|\brhb\b|\bsbb\b|rabe\s*523|allegra|\bch\b)', re.I)
+_REGION_NL_RE = re.compile(r'(?:zwolle|groningen|koploper|icmm|prorail|\bns_|\bnl\b)', re.I)
+_REGION_FR_RE = re.compile(r'(?:lgv|mediterranee|marseille|avignon|\bsncf\b|\btgv\b|\bfr\b)', re.I)
+_REGION_JP_RE = re.compile(r'(?:tadami|shinkansen|kiha\s*\d+|aizu|wakamatsu|\bjr\b|\bjp\b)', re.I)
+_REGION_CA_RE = re.compile(r'(?:oakville|canadian\s*national|canadian\s*pacific|via\s*rail|\bcn_?gp|\bca\b)', re.I)
 _REGION_US_RE = re.compile(r'(?:santafe|cajon|bnsf|sandpatch|horseshoe|clinchfield|sherman|harlem|peninsula|\bus\b)', re.I)
 _REGION_DE_RE = re.compile(r'(?:neckartal|nurnberg|nuremberg|kassel|koln|aachen|spessart|almtal|austria|oebb|öbb|eurofima|westbahn|\bdb\b|\bbr101\b|\bbr145\b|\bbr193\b|\bbr204\b|\bbr412\b|\be94\b|sbn|srm|vbrg|dresden|flirt)', re.I)
 _REGION_UK_RE = re.compile(r'(?:wcml|crewe|preston|manchester|birmingham|cross.?city|medway|faversham|paddington|thames|ecw|london|southeastern|great.?western|gwr|tpe|tfw|emr|colas|freightliner|class\s*\d{2,3}|\bcl-|\bhst\b)', re.I)
-_REGION_BADGE = {'uk': 'UK', 'de_at': 'DE-AT', 'us': 'US', 'cz': 'CZ', 'global': 'GLOBAL'}
+_REGION_BADGE = {
+    'uk': 'UK', 'de_at': 'DE-AT', 'us': 'US', 'cz': 'CZ',
+    'ch': 'CH', 'nl': 'NL', 'fr': 'FR', 'jp': 'JP', 'ca': 'CA', 'global': 'GLOBAL',
+}
 
 
 def infer_pak_region_context(paks: list[str], namespace: str = '') -> tuple[str, str, str]:
@@ -1360,6 +1375,16 @@ def infer_pak_region_context(paks: list[str], namespace: str = '') -> tuple[str,
     joined = ' '.join(paks or ())
     if _REGION_CZ_RE.search(joined):
         region = 'cz'
+    elif _REGION_CH_RE.search(joined):
+        region = 'ch'
+    elif _REGION_NL_RE.search(joined):
+        region = 'nl'
+    elif _REGION_FR_RE.search(joined):
+        region = 'fr'
+    elif _REGION_JP_RE.search(joined):
+        region = 'jp'
+    elif _REGION_CA_RE.search(joined):
+        region = 'ca'
     elif _REGION_US_RE.search(joined):
         region = 'us'
     elif _REGION_DE_RE.search(joined):
@@ -1566,11 +1591,14 @@ def find_glossary_violations(source: str, target: str, terms: dict[str, str] | N
         zh_s = (zh or '').strip()
         if len(en_s) < 3 or len(zh_s) < 2 or not HAN.search(zh_s):
             continue
-        if any(sep in zh_s for sep in ('/', '或', '、', '，', '（')):
+        if any(sep in zh_s for sep in ('/', '或', '、', '，')):
+            continue
+        zh_base = re.split(r'[（(]', zh_s, maxsplit=1)[0].strip()
+        if len(zh_base) < 2 or not HAN.search(zh_base):
             continue
         if not re.search(r'(?<!\w)' + re.escape(en_s) + r'(?!\w)', source, re.I):
             continue
-        zh_core = zh_s[:-1] if zh_s.endswith('站') and len(zh_s) >= 3 else zh_s
+        zh_core = zh_base[:-1] if zh_base.endswith('站') and len(zh_base) >= 3 else zh_base
         if zh_core not in target:
             en_cf = en_s.casefold()
             # Allow '牵引' when Throttle is used as traction power in verb phrases (e.g. increase/decrease the Throttle)

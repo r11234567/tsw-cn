@@ -1,0 +1,20 @@
+{
+  "SNCF": "法国国家铁路",
+  "TGV": "TGV 高速列车",
+  "TGV Duplex": "TGV Duplex 双层高速列车",
+  "LGV": "法国高速铁路",
+  "LGV Méditerranée": "地中海高速铁路",
+  "LGV Mediterranee": "地中海高速铁路",
+  "KVB": "KVB",
+  "TVM": "TVM",
+  "TVM-430": "TVM-430",
+  "VACMA": "VACMA",
+  "Marseille Saint-Charles": "马赛圣夏尔站",
+  "Marseille-Saint-Charles": "马赛圣夏尔站",
+  "Avignon TGV": "阿维尼翁 TGV 站",
+  "Aix-en-Provence TGV": "普罗旺斯地区艾克斯 TGV 站",
+  "Valence TGV": "瓦朗斯 TGV 站",
+  "Gare": "车站",
+  "Voie": "股道",
+  "Quai": "站台"
+}

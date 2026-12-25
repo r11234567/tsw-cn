@@ -430,6 +430,34 @@ class V9ContextAndGpuTests(unittest.TestCase):
             self.assertIn('伍尔弗汉普顿', prompt_blk)
             self.assertIn('沃特福德枢纽', prompt_blk)
 
+    def test_v917_p2_l2_regions_acronym_priority_and_audit_units(self):
+        import text_ops
+        # 1) All 5 new L2_region dicts load cleanly and infer_pak_region_context detects them
+        for code in ('ch', 'nl', 'fr', 'jp', 'ca'):
+            data = json.loads((ROOT / 'dictionaries' / 'L2_region' / f'{code}.json').read_text(encoding='utf-8'))
+            self.assertTrue(len(data) >= 15, code)
+            self.assertIn(code, reference_pass._REGION_WIKI)
+        self.assertEqual(text_ops.infer_pak_region_context(['ArosaLine'])[0], 'ch')
+        self.assertEqual(text_ops.infer_pak_region_context(['ZwolleGroningen'])[0], 'nl')
+        self.assertEqual(text_ops.infer_pak_region_context(['LGVMediterranee'])[0], 'fr')
+        self.assertEqual(text_ops.infer_pak_region_context(['TadamiLine'])[0], 'jp')
+        self.assertEqual(text_ops.infer_pak_region_context(['OakvilleSubdivision'])[0], 'ca')
+        # 2) Parenthetical glossary entry still validates its core Chinese term
+        self.assertEqual(
+            text_ops.find_glossary_violations('Drive the Goggles locomotive', '驾驶眼镜机车', {'Goggles': '护目镜（750 型）'}),
+            ['Goggles->护目镜（750 型）'],
+        )
+        self.assertEqual(
+            text_ops.find_glossary_violations('Drive the Goggles locomotive', '驾驶护目镜机车', {'Goggles': '护目镜（750 型）'}),
+            [],
+        )
+        # 3) Physical units & DE/CZ rail equipment tokens pass audit_translation cleanly
+        for u in ('5.4 bar', '+5 km/h', '120 kN', '25 kV', 'BoBo'):
+            self.assertEqual(text_ops.audit_translation(u, u), [], u)
+        self.assertEqual(text_ops.audit_translation('Indusi Ack', 'Indusi 确认'), [])
+        self.assertEqual(text_ops.audit_translation('Dako LTR - Brake Mode', 'Dako LTR - 制动模式'), [])
+        self.assertEqual(text_ops.audit_translation('Gs 216 Empty', 'Gs 216 空车'), [])
+
 
 if __name__ == '__main__':
     unittest.main()
