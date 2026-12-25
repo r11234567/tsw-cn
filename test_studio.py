@@ -2383,7 +2383,7 @@ class StudioTests(unittest.TestCase):
                 self.assertEqual(review_reqs[0]['chat_template_kwargs'], {'enable_thinking': True, 'reasoning_effort': 'low'})
                 self.assertEqual(review_reqs[0]['temperature'], 0.6)
                 self.assertEqual(review_reqs[0]['top_p'], 0.95)
-                self.assertEqual(review_reqs[0]['max_tokens'], 2800)
+                self.assertEqual(review_reqs[0]['max_tokens'], 3200)
                 self.assertIn('response_format', review_reqs[0])
                 self.assertNotIn('response_format', review_reqs[1])
 

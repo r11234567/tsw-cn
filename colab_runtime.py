@@ -55,9 +55,9 @@ AI_REVIEW_MIN_CHARS = 55       # 'prose' 模式下进入二审的最短英文字
 AI_REVIEW_MIN_WORDS = 8        # 'prose' 模式下进入二审的最少英文词数
 AI_REVIEW_BATCH_ROWS = 4       # 二审每批条数（配合 low 思考防止长思考截断）
 GEMMA_REVIEW_SLOTS = 6         # 31B 二审独立并发上限，启动显存不足逐路回退
-GEMMA_FAST_REVIEW = True       # 非思考 31B 逐项明确确认，只有修订才返回完整译文
-GEMMA_REVIEW_BATCH_ROWS = 8    # 快速审校每批上限，长句会提前分批
-AI_REVIEW_REASONING_EFFORT = 'low'  # 'low'(推荐) | 'off'(关闭思考二审)
+GEMMA_FAST_REVIEW = True       # 31B 紧凑输出（与 low 思考兼容）：合格项只返 ["OK"]，仅修订项返完整译文，省 70% 输出 token
+GEMMA_REVIEW_BATCH_ROWS = 8    # 紧凑审校每批上限（8条摊薄思考预算且长句自动提前分批）
+AI_REVIEW_REASONING_EFFORT = 'low'  # 'low'(推荐: 保留思考+紧凑输出) | 'off'(关闭思考二审)
 AI_REVIEW_REASONING_BUDGET = 512    # llama-server 原生思考硬上限（防个别条目死循环，仅二审会开启思考）
 AI_REVIEW_TEMPERATURE = 0.6    # 二审低思考推荐温度
 AI_REVIEW_TOP_P = 0.95         # 二审推荐 top_p
@@ -3363,7 +3363,7 @@ def llm_review_batch(
         chat_kwargs = {'enable_thinking': True} if 'gemma' in model_name.lower() else {'enable_thinking': True, 'reasoning_effort': effort}
         temp = float(globals().get('AI_REVIEW_TEMPERATURE', 0.6)) if temperature is None else temperature
         tp = float(globals().get('AI_REVIEW_TOP_P', 0.95)) if top_p is None else top_p
-        max_toks = 2800
+        max_toks = 3200
     else:
         chat_kwargs = {'enable_thinking': False}
         temp = 0.15 if temperature is None else temperature
@@ -3429,7 +3429,10 @@ def llm_review_batch(
     if compact:
         if choice.get('finish_reason') == 'length':
             return {}
-        return _compact_review_results(content, len(items))
+        res_compact = _compact_review_results(content, len(items))
+        if not res_compact and items and thinking_on and use_json_schema:
+            raise _GrammarThinkingConflict('compact json_schema + thinking returned non-structured output')
+        return res_compact
     rows = _parse_json_rows(content, choice.get('finish_reason'))
     out = {}
     for row in unique_rows(rows, len(items)):
@@ -3675,7 +3678,7 @@ def run_ai_review(
         reasoning_effort if reasoning_effort is not None else str(globals().get('AI_REVIEW_REASONING_EFFORT', 'low'))
     ).strip().lower()
     r_thinking_on = r_effort not in ('off', '', 'none', 'false')
-    compact = (globals().get('GEMMA_FAST_REVIEW', False) and not r_thinking_on
+    compact = (globals().get('GEMMA_FAST_REVIEW', False)
                and globals().get('RESPONSE_FORMAT_MODE', 'llama.cpp') == 'llama.cpp'
                and 'gemma-4-31b' in model_name.lower())
     if compact and batch_rows is None:
