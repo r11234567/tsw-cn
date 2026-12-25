@@ -543,6 +543,7 @@ def build_pak_dossier(
     *,
     station_map: dict[str, str] | None = None,
     locked_terms: dict[str, str] | None = None,
+    bypass_stopwords: set[str] | None = None,
     cache_dir: Path | None = None,
     online: bool = False,
     limit: int = 12,
@@ -583,9 +584,11 @@ def build_pak_dossier(
             clean_val = re.sub(r'[（(][^（）()]*[）)]$', '', val[0]).strip()
             if clean_val:
                 term_pool[orig_k.casefold()] = (orig_k, clean_val)
+    _bypass_cf = {str(x).strip().casefold() for x in (bypass_stopwords or ()) if str(x).strip()}
     if locked_terms:
         for k, v in locked_terms.items():
-            if k and v and k.strip().casefold() not in _DOSSIER_TERM_STOPWORDS:
+            k_cf = k.strip().casefold() if isinstance(k, str) else ''
+            if k and v and (k_cf not in _DOSSIER_TERM_STOPWORDS or k_cf in _bypass_cf):
                 term_pool[k.casefold()] = (k, v)
     term_pats = [
         (orig_k, meaning, re.compile(r'(?<!\w)' + re.escape(orig_k) + r'(?!\w)', re.I))

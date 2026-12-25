@@ -804,12 +804,25 @@ class V9ContextAndGpuTests(unittest.TestCase):
         self.assertEqual(salvaged[0]['zh'], '保留"1":[123]原样')
         self.assertEqual(salvaged[1], {'ok': True, 'zh': '', 'note': ''})
 
-        # 5) CANCEL filtered in DE acronym lookup; residual no_han codes exempted
+        # 5) CANCEL filtered in DE acronym lookup; residual no_han codes exempted while common English+num rejected
         plan_de = {'individual_queue': ['w1'], 'item_meta': {'w1': ('s1', 'Neckartalbahn', 'de_at')}}
         res_de = reference_pass.extract_unknown_route_terms(plan_de, {'s1': {'s': 'CANCEL XYZZ'}}, min_freq=1)
         self.assertNotIn('CANCEL', {r['term'] for r in res_de.get('Neckartalbahn', [])})
         for code in ('Zg102', 'Gs 216', 'Kbs 442', 'ČKD', '21 C', '!DOB'):
             self.assertNotIn('no_han', text_ops.audit_translation(code, code), code)
+        for eng in ('Car 10', 'Cab 12', 'Bus 42', 'Day 15', 'Set 100'):
+            self.assertIn('no_han', text_ops.audit_translation(eng, eng), eng)
+
+        # 6) Explicit user override bypasses dossier stopword filter; leading prose with '{' still salvages JSON
+        dos_ovr = reference_pass.build_pak_dossier(
+            'CajonPass', 'us', ['In May we proceed.'],
+            locked_terms={'May': '五月测试'}, bypass_stopwords={'May'}, online=False, save_cache=False,
+        )
+        self.assertEqual((dos_ovr.get('terms') or {}).get('May'), '五月测试')
+        noisy = '说明：输出格式 {id: [...]} 如下：\n{"0":["OK"],"1":["新译文","修正"],"2":["截断'
+        salvaged_noisy = exec_ns['_compact_review_results'](noisy, 3, allow_truncated=True)
+        self.assertEqual(salvaged_noisy[0], {'ok': True, 'zh': '', 'note': ''})
+        self.assertEqual(salvaged_noisy[1], {'ok': False, 'zh': '新译文', 'note': '修正'})
 
 
 if __name__ == '__main__':

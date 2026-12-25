@@ -1137,7 +1137,10 @@ def audit_translation(source: str, target: str) -> list[str]:
         or all(tok in _VERBATIM_RAIL_TOKENS for tok in t_stripped.split())
         or (any(tok in _VERBATIM_RAIL_TOKENS for tok in t_stripped.split())
             and all(tok in _VERBATIM_RAIL_TOKENS or re.fullmatch(r'(?:\d+(?:[.,]\d+)?(?:k?V|m?A|k?Hz|km/h|mph|bar|psi|kW|MW|m|km|%|°C)?|V[=<>]\d+|km/h|mph|kV|Hz|bar|psi)', tok, re.I) for tok in t_stripped.split()))
-        or re.fullmatch(r'(?:[A-Z][a-z]{1,2}\s?\d{2,4}|![A-Z]{2,5})', t_stripped)
+        or re.fullmatch(
+            r'(?:[A-Z][a-z]{1,2}\d{2,4}|(?!(?:Car|Cab|Bus|Day|Set|Run|Box|Map|Leg|End|Row|Act|Way|Key|Tip|Log|Pin|Fan|Air|Oil|Bar|Tap|Arm|Cap)\b)[A-Z][a-z]{1,2}\s\d{3,4}|![A-Z]{2,5})',
+            t_stripped,
+        )
         or re.fullmatch(r'(?:SJ|SO|SP)\s?\d{5,7} \d{5,7}', t_stripped)))
     if t_stripped == source.strip() and is_translatable(source) and not verbatim_exempt:
         issues.append('untranslated')

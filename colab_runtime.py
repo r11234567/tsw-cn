@@ -3100,6 +3100,7 @@ def execute_translation_plan(
                             pak_sources,
                             station_map=stage1_sta.get(pak_name, {}),
                             locked_terms=_dossier_locked,
+                            bypass_stopwords=_user_ovr_k,
                             cache_dir=dossiers_dir,
                             online=bool(globals().get('WEB_LOOKUP', False)),
                             limit=int(globals().get('WEB_LIMIT', 12)),
@@ -3463,7 +3464,8 @@ def _compact_review_results(content, size, *, allow_truncated: bool = False):
         recovered = []
         dec = json.JSONDecoder()
         n_cl = len(cleaned)
-        pos = cleaned.find('{')
+        m0 = re.search(r'\{\s*"\d+"\s*:', cleaned)
+        pos = m0.start() if m0 else -1
         if pos != -1:
             pos += 1
             while pos < n_cl:
@@ -4004,6 +4006,7 @@ def run_ai_review(
                     pak_n, reg_n, pak_sources,
                     station_map=stage1_sta.get(pak_n, {}),
                     locked_terms=_dossier_locked,
+                    bypass_stopwords=_user_ovr_k,
                     cache_dir=dossiers_dir,
                     online=False,
                     save_cache=False,
