@@ -136,7 +136,7 @@ def load_colab_engine(work_root: Path):
         'AI_REVIEW_BATCH_ROWS': 4,
         'AI_REVIEW_REASONING_EFFORT': 'low',
         'AI_REVIEW_REASONING_BUDGET': 512,
-        'AI_REVIEW_TEMPERATURE': 0.6,
+        'AI_REVIEW_TEMPERATURE': 0.25,
         'AI_REVIEW_TOP_P': 0.95,
         'AI_REVIEW_SKIP_DONE': True,
         'RESPONSE_FORMAT_MODE': 'llama.cpp',
@@ -2381,7 +2381,7 @@ class StudioTests(unittest.TestCase):
                 review_reqs = [r for r in req_log[4:] if r.get('chat_template_kwargs', {}).get('enable_thinking')]
                 self.assertGreaterEqual(len(review_reqs), 2)
                 self.assertEqual(review_reqs[0]['chat_template_kwargs'], {'enable_thinking': True, 'reasoning_effort': 'low'})
-                self.assertEqual(review_reqs[0]['temperature'], 0.6)
+                self.assertEqual(review_reqs[0]['temperature'], 0.25)
                 self.assertEqual(review_reqs[0]['top_p'], 0.95)
                 self.assertEqual(review_reqs[0]['max_tokens'], 3200)
                 self.assertIn('response_format', review_reqs[0])

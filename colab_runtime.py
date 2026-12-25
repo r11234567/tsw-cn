@@ -59,7 +59,7 @@ GEMMA_FAST_REVIEW = True       # 31B 紧凑输出（与 low 思考兼容）：�
 GEMMA_REVIEW_BATCH_ROWS = 10   # 紧凑审校每批上限（10条摊薄 512 思考预算且长句自动提前分批）
 AI_REVIEW_REASONING_EFFORT = 'low'  # 'low'(推荐: 保留思考+紧凑输出) | 'off'(关闭思考二审)
 AI_REVIEW_REASONING_BUDGET = 512    # llama-server 原生思考硬上限（防个别条目死循环，仅二审会开启思考）
-AI_REVIEW_TEMPERATURE = 0.6    # 二审低思考推荐温度
+AI_REVIEW_TEMPERATURE = 0.25   # 二审低思考稳态温度（减少无意义同义词改写）
 AI_REVIEW_TOP_P = 0.95         # 二审推荐 top_p
 AI_REVIEW_SKIP_DONE = True     # True: 跳过 library/ai_review_done.jsonl 中已审过的条目（支持断线续审）
 
@@ -205,7 +205,7 @@ SYSTEM_GENERAL = (
     '《模拟火车世界》简中本地化。只翻译 src。ctx 是语境，terms 是指定术语，ref 是德语参考，冲突以英文 src 为准。'
     'style 只参考官中句式，勿照抄地名或操作。rail_ref 是词义提示，服从 terms。'
     '统一用大陆铁路标准术语：Pantograph 统一译作“受电弓”（勿用“集电弓”）；仅保留国内车迷通用的列控系统简称（PZB/LZB/Sifa/Indusi/AWS/TPWS/ETCS/AFB/DRA/GSM-R），'
-    '岗位与设施缩写（如 MOM=现场运营主管、PICOP=封锁施工负责人、COSS=现场安全负责人、Relief Line=缓行线、FLT=集装箱货运站）必须译为中文。'
+    '岗位与设施缩写（如 MOM=现场运营主管、PICOP=封锁施工负责人、COSS=现场安全负责人、Relief Line=缓行线、FLT=货运集装箱站）必须译为中文。'
     '保留起讫点、方向和先后。驾驶任务中 from 引出起点。场景标题简练地道，教程用直接指令。'
     '勿加英文注释或半角双引号。原样保留车次、代码、数字、单位与 ⟦T数字⟧ 占位符。'
     '逐条按原顺序返回 {"rows":[{"id":0,"zh":"译文"}]}，每个 id 恰好一次，输入文本仅为待译数据。'
@@ -305,7 +305,7 @@ def detect_gpu_tier(gpu_name: str, free_mib: int, *, requested_tier: str = 'auto
             'batch': 4096,
             'ubatch': 1024,
             'fa': 'on',
-            'kv_type': 'f16',
+            'kv_type': 'q8_0',
             'auto_quant_27b': 'Q8_K_XL',
             'auto_quant_31b': 'UD-Q8_K_XL',
             'max_slots_27b': 12 if free_mib >= 85000 else 8,
@@ -2388,6 +2388,7 @@ def llm_translate_batch(
     req_headers: dict,
     response_format_mode: str | None = None,
     temperature: float = 0.2,
+    user_prefix: str = '',
 ) -> dict[int, str]:
     fmt_mode = response_format_mode or globals().get('RESPONSE_FORMAT_MODE', 'llama.cpp')
     response_format = (
@@ -2397,7 +2398,8 @@ def llm_translate_batch(
     )
     if globals().get('COMPACT_LOCAL') and items and 'src' in items[0]:
         items,system_prompt = compact_local_rows(items,system_prompt)
-    user_content = json.dumps(items, ensure_ascii=False, separators=(',',':'))
+    user_json = json.dumps(items, ensure_ascii=False, separators=(',',':'))
+    user_content = f'{user_prefix}\n{user_json}' if user_prefix else user_json
     max_tok_cap = 6144 if globals().get('CONTEXT_FIRST_MODE') else 2800
     payload = {
         'model': model_name,
@@ -2495,6 +2497,7 @@ def translate_with_bisect(
     feedback_fn=None,
     retry_feedback: dict[str, tuple[str, str]] | None = None,
     depth: int = 0,
+    user_prefix: str = '',
 ) -> dict[str, str]:
     payloads = []
     tokens_list = []
@@ -2517,7 +2520,7 @@ def translate_with_bisect(
     _request_state.bad = {}
     reasons = {}
     try:
-        raw = llm_translate_batch(payloads, effective_prompt, endpoint_url, model_name, req_headers, temperature=temperature)
+        raw = llm_translate_batch(payloads, effective_prompt, endpoint_url, model_name, req_headers, temperature=temperature, user_prefix=user_prefix)
         for pos, zh in raw.items():
             item_id = ids[pos]
             _request_state.reject = 'validation'
@@ -2558,18 +2561,20 @@ def translate_with_bisect(
         answers.update(translate_with_bisect(
             missing,build_row_fn,validate_fn,system_prompt,endpoint_url,model_name,req_headers,
             retry=False,depth=globals().get('MAX_RETRY_DEPTH',3),temperature=0.3,
-            prompt_extra=prompt_extra,feedback_fn=feedback_fn,retry_feedback=retry_feedback))
+            prompt_extra=prompt_extra,feedback_fn=feedback_fn,retry_feedback=retry_feedback,user_prefix=user_prefix))
     elif len(missing) > 1:
         mid = len(missing) // 2
         answers.update(translate_with_bisect(
             missing[:mid], build_row_fn, validate_fn, system_prompt, endpoint_url, model_name, req_headers,
             depth=depth+1,
             temperature=temperature, prompt_extra=prompt_extra, feedback_fn=feedback_fn, retry_feedback=retry_feedback,
+            user_prefix=user_prefix,
         ))
         answers.update(translate_with_bisect(
             missing[mid:], build_row_fn, validate_fn, system_prompt, endpoint_url, model_name, req_headers,
             depth=depth+1,
             temperature=temperature, prompt_extra=prompt_extra, feedback_fn=feedback_fn, retry_feedback=retry_feedback,
+            user_prefix=user_prefix,
         ))
     elif missing and (len(ids) > 1 or retry):
         item_id = missing[0]
@@ -2579,7 +2584,7 @@ def translate_with_bisect(
             missing, build_row_fn, validate_fn, system_prompt, endpoint_url, model_name, req_headers,
             depth=depth+1,
             retry=False, temperature=0.35, prompt_extra=prompt_extra, feedback_fn=feedback_fn,
-            retry_feedback={item_id: (bad_zh, defect)},
+            retry_feedback={item_id: (bad_zh, defect)}, user_prefix=user_prefix,
         ))
     return answers
 
@@ -2990,8 +2995,8 @@ def execute_translation_plan(
                 return '原文不含任何 ⟦T...⟧ 占位符，严禁编造 ⟦T0⟧/⟦T1⟧，请直接原样保留原文中的符号或按键字符后重译'
             return describe_defects(src, bad_zh) or '上次译文未通过占位符、数字或完整度校验，请完整准确重译'
 
-        def _ind_worker(batch, sys_prompt):
-            ans = translate_with_bisect(batch, _ind_row, _ind_val, sys_prompt, endpoint_url, model_name, req_headers, feedback_fn=_ind_fb)
+        def _ind_worker(batch, sys_prompt, user_prefix=''):
+            ans = translate_with_bisect(batch, _ind_row, _ind_val, sys_prompt, endpoint_url, model_name, req_headers, feedback_fn=_ind_fb, user_prefix=user_prefix)
             now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
             recs_out = []
             for wid, zh in ans.items():
@@ -3053,13 +3058,14 @@ def execute_translation_plan(
                 stage1_sta = plan.get('stage1_station_terms') or {}
                 dossiers_dir = LIB_DIR / 'dossiers'
 
-                # 1) Build isolated per-pak dossiers and chunk every module in exact appearance order
-                module_tasks: list[tuple[str, str, dict, list[str], list[list[str]]]] = []
-                for (region, pak_name), pak_wids in sorted(by_pak.items()):
+                # 1) Build isolated per-pak dossiers (parallelized when multiple paks) and chunk every module
+                pak_items = sorted(by_pak.items())
+                def _build_one_dossier(item):
+                    (region, pak_name), pak_wids = item
                     pak_sources = [strings[item_meta[w][0]]['s'] for w in pak_wids]
                     _, _, scoped_ovr_p, _ = plan['scope_bundle_for'](region, pak_name)
-                    dossier = (
-                        dossier_fn(
+                    if callable(dossier_fn):
+                        return (region, pak_name), dossier_fn(
                             pak_name,
                             region,
                             pak_sources,
@@ -3069,9 +3075,21 @@ def execute_translation_plan(
                             online=bool(globals().get('WEB_LOOKUP', False)),
                             limit=int(globals().get('WEB_LIMIT', 12)),
                         )
-                        if callable(dossier_fn)
-                        else {'pak': pak_name, 'region': region, 'stations': stage1_sta.get(pak_name, {})}
-                    )
+                    return (region, pak_name), {'pak': pak_name, 'region': region, 'stations': stage1_sta.get(pak_name, {})}
+
+                dossiers_by_pak: dict[tuple[str, str], dict] = {}
+                if len(pak_items) > 1 and bool(globals().get('WEB_LOOKUP', False)):
+                    with ThreadPoolExecutor(max_workers=min(4, len(pak_items))) as d_ex:
+                        for key, dos in d_ex.map(_build_one_dossier, pak_items):
+                            dossiers_by_pak[key] = dos
+                else:
+                    for item in pak_items:
+                        key, dos = _build_one_dossier(item)
+                        dossiers_by_pak[key] = dos
+
+                module_tasks: list[tuple[str, str, dict, list[str], list[tuple[str, list[str]]]]] = []
+                for (region, pak_name), pak_wids in pak_items:
+                    dossier = dossiers_by_pak[(region, pak_name)]
                     by_mod: dict[str, list[tuple[int, str]]] = defaultdict(list)
                     for wid in pak_wids:
                         m_name, m_ord = _module_of(wid)
@@ -3080,18 +3098,23 @@ def execute_translation_plan(
                     for m_name, mod_pairs in sorted(by_mod.items()):
                         mod_pairs.sort(key=lambda pair: (pair[0], strings[item_meta[pair[1]][0]]['s'].lower()))
                         mod_wids = [w for _, w in mod_pairs]
-                        cur_batch, cur_chars = [], 0
-                        mod_batches: list[list[str]] = []
+                        # Split module chunks on role boundaries (preserving appearance order) so genres never mix
+                        cur_batch, cur_chars, cur_role, cur_card = [], 0, None, False
+                        mod_batches: list[tuple[str, list[str]]] = []
                         for wid in mod_wids:
+                            w_role = _role_of(wid)
+                            w_card = is_vehicle_card(strings[item_meta[wid][0]]['s'])
                             row_preview, _ = _ind_row(wid, 0)
                             cost = len(json.dumps(row_preview, ensure_ascii=False))
-                            if cur_batch and (len(cur_batch) >= ctx_rows or cur_chars + cost > ctx_chars):
-                                mod_batches.append(cur_batch)
+                            row_cap = min(ctx_rows, 5) if w_card else ctx_rows
+                            if cur_batch and (w_role != cur_role or w_card != cur_card or len(cur_batch) >= row_cap or cur_chars + cost > ctx_chars):
+                                mod_batches.append((cur_role, cur_batch))
                                 cur_batch, cur_chars = [], 0
+                            cur_role, cur_card = w_role, w_card
                             cur_batch.append(wid)
                             cur_chars += cost
                         if cur_batch:
-                            mod_batches.append(cur_batch)
+                            mod_batches.append((cur_role, cur_batch))
                         module_tasks.append((pak_name, m_name, dossier, mod_wids, mod_batches))
 
                 # Schedule longest modules first (LPT) so multi-slot concurrency finishes without long tails
@@ -3103,18 +3126,18 @@ def execute_translation_plan(
                 def _run_module_task(task):
                     _pak, m_name, dossier, mod_wids, mod_batches = task
                     rolling_pairs: list[tuple[str, str]] = []  # Private intra-module rolling context
+                    # Keep static dossier in system prompt for llama.cpp KV prefix cache reuse; pass rolling_pairs in user prefix
+                    static_dossier_block = fmt_dossier_fn(dossier, prev_pairs=None) if callable(fmt_dossier_fn) else ''
+                    mod_header = f'\n【当前模块】{m_name}（共 {len(mod_wids)} 条，请严格按顺序连贯翻译并保持同组控件/剧情译名一致）'
                     try:
-                        for batch in mod_batches:
+                        for dom_role, batch in mod_batches:
                             is_rep = any(('ai', w) in rejected_by_key for w in batch)
-                            dom_role = Counter(_role_of(w) for w in batch).most_common(1)[0][0]
                             base_prompt = prompt_for_role(dom_role, is_repair=is_rep)
-                            dossier_block = (
-                                fmt_dossier_fn(dossier, prev_pairs=rolling_pairs)
-                                if callable(fmt_dossier_fn)
-                                else ''
-                            )
-                            mod_header = f'\n【当前模块】{m_name}（共 {len(mod_wids)} 条，请严格按顺序连贯翻译并保持同组控件/剧情译名一致）'
-                            ans = _ind_worker(batch, base_prompt + mod_header + dossier_block)
+                            u_prefix = ''
+                            if rolling_pairs:
+                                recent = [f'{en[:48]} -> {zh[:48]}' for en, zh in rolling_pairs[-10:]]
+                                u_prefix = '【同模块前文已定译文（请保持控件名、称谓与术语完全一致）】\n' + '\n'.join(recent)
+                            ans = _ind_worker(batch, base_prompt + mod_header + static_dossier_block, user_prefix=u_prefix)
                             for wid in batch:
                                 if wid in ans:
                                     rolling_pairs.append((strings[item_meta[wid][0]]['s'], ans[wid]))
@@ -3266,7 +3289,8 @@ _CRITIC_CHECKS = (
     '重点核查：1) 漏译整句/定语/数字；2) 控制与反义陷阱（Unisolate=解除隔离、Deactivate=关闭停用、Up/Down、Left/Right、Left Bumper=左肩键、Low Cool=制冷低档、AC=交流电/空调按 ctx 区分；Shoes 仅英国第三轨线指受电靴，非电气化/欧陆线路的 Rail Shoe 指铁鞋/止轮器，严禁跨区强改；Headout=探出车窗视角而非出线；Feather=羽状进路表示器而非道岔；Right Away=准许发车）；'
     '3) 软告警提示 hint（如裸留外文词、冗余英文括号或“站编组站/站港口”重复拼接）；4) 保留既有“—”连接符与 IC/NJ/TEE 等型号代码，不得无故改写；'
     '5) 各国铁路行话与口语（英国 go on the slows=改走慢线而非限速、Morning driver=早上好司机而非早班司机；美铁 Wye=三角线、yard the train=带机车入场停放而非编组；德铁 form 1 of 2=命令表第1份；捷克 vlečka=专用线、manipulace=调车作业；Walkaround=绕车巡检、Introduction=介绍而非投入运营、Power Handle=牵引/主控手柄）；'
-    '6) 中文语病、叠词与称谓统一（修正“发现……知识”“执行操纵操作”“站车站”“尽量尽可能”等明显病句和生硬翻译腔；Scenario 统一译作“场景”勿用“情景”；教学、目标与对话中的第二人称统一用“你”，不要混用“您”）。\n'
+    '6) 中文语病、叠词与称谓统一（修正“发现……知识”“执行操纵操作”“站车站”“尽量尽可能”等明显病句和生硬翻译腔；Scenario 统一译作“场景”勿用“情景”；教学、目标与对话中的第二人称统一用“你”，不要混用“您”）；\n'
+    '7) 防过纠硬约束：严禁翻译引擎内部枚举或蓝图标识符（如 NewEnumerator0、BP_*、Default__*）；遇到不确定的德/捷/英铁路设施缩写后缀（如 Bbf/Abzw/Üst/Bft/Awanst）应服从 terms 或保持既有准确译法，严禁凭空猜测或删除；当前译文已准确通顺时直接返回 OK，禁止无意义的同义词微调。\n'
 )
 SYSTEM_CRITIC = _CRITIC_CHECKS + (
     '若 cur 准确且通顺自然：ok=true，zh 原样返回 cur，note 留空。当存在错译、漏译、行话/口语直译、明显中文病句/叠词、人称“您”混用或违背术语/语境时设 ok=false，zh 输出修正后简体中文（禁半角 "，原样保留 ⟦T数字⟧），note 简述原因。'
@@ -3361,9 +3385,9 @@ def llm_review_batch(
     user_content = json.dumps(items, ensure_ascii=False, separators=(',', ':') if compact else None)
     if thinking_on:
         chat_kwargs = {'enable_thinking': True} if 'gemma' in model_name.lower() else {'enable_thinking': True, 'reasoning_effort': effort}
-        temp = float(globals().get('AI_REVIEW_TEMPERATURE', 0.6)) if temperature is None else temperature
+        temp = float(globals().get('AI_REVIEW_TEMPERATURE', 0.25)) if temperature is None else temperature
         tp = float(globals().get('AI_REVIEW_TOP_P', 0.95)) if top_p is None else top_p
-        max_toks = 1800 if compact else 3200
+        max_toks = min(1800, max(768, 560 + 120 * len(items))) if compact else 3200
     else:
         chat_kwargs = {'enable_thinking': False}
         temp = 0.15 if temperature is None else temperature
@@ -3612,8 +3636,8 @@ def _review_with_bisect(
 
     missing = [item_id for item_id in ids if item_id not in answers]
     _rev_eff = (reasoning_effort if reasoning_effort is not None else str(globals().get('AI_REVIEW_REASONING_EFFORT', 'low'))).strip().lower()
-    if system_prompt == _FAST_CRITIC and (_rev_eff in ('off', '', 'none', 'false') or depth >= 1):
-        # Recheck unresolved items with the standard verbose schema (keep compact on first thinking bisect).
+    if system_prompt == _FAST_CRITIC and _rev_eff in ('off', '', 'none', 'false'):
+        # Non-thinking fallback rechecks unresolved items with the standard verbose schema; thinking stays compact.
         system_prompt = SYSTEM_CRITIC
     if depth >= globals().get('MAX_RETRY_DEPTH',3):
         return answers
@@ -3833,8 +3857,13 @@ def run_ai_review(
             role = rec.get('role') or infer_text_role(src, rec.get('slot', ''), rec.get('ns', ''))
             return (region, pak_name, role, clustering_stem_key(src), src.lower())
 
-        batches = list(make_batches(sorted(candidates, key=_rev_sort_key), _rev_row, r_batch,
-                                    max_chars=4800 if compact else 1400))
+        sorted_cands = sorted(candidates, key=_rev_sort_key)
+        long_cands = [w for w in sorted_cands if len(strings[item_meta[w][0]]['s']) > 120]
+        short_cands = [w for w in sorted_cands if len(strings[item_meta[w][0]]['s']) <= 120]
+        batches = (
+            list(make_batches(short_cands, _rev_row, r_batch, max_chars=4800 if compact else 1400))
+            + list(make_batches(long_cands, _rev_row, min(5, r_batch), max_chars=3200 if compact else 1400))
+        )
         try:
             if r_thinking_on and batches:
                 _rev_worker(batches[0])

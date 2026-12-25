@@ -48,6 +48,8 @@ class V4Tests(unittest.TestCase):
         strings = {sid:dict(s=s,de='',scopes=['dlc'],paks=['A'])}
         d = {'A.locres':dict(pak='A',entries=[['N/K',h,None,sid]])}
         ns['MANUAL_CSV'].write_text('source,zh\n'+s+','+bad+'\n',encoding='utf-8')
+        if not qa_check.REPAK.is_file():
+            self.skipTest('tools/repak.exe not present')
         prior = ns['build_pak_from_resources']('old.pak',{'A.locres':{'N/K':(h,bad)}},qa_check.REPAK)
         prior.replace(self.root/'imports'/'old.pak')
         plan = ns['compute_work_plan'](strings,d,{'mods':{}},{sid:bad},{s:bad},

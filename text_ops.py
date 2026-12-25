@@ -649,6 +649,7 @@ _ALLOW_PROSE_LATIN_LOWER = {w.lower() for w in {
     'Dovetail', 'Rivet', 'Skyhook', 'JustTrains', 'TrainSim', 'TSW', 'UE4', 'Unreal', 'Google', 'RhB',
     'Cemex', 'Crompton', 'Grampus', 'Buckeye', 'Oerlikon', 'Knorr', 'Westinghouse', 'Siemens', 'Alstom',
     'Bombardier', 'Hitachi', 'Stadler', 'Skoda', 'Škoda', 'Vossloh', 'Krauss-Maffei', 'BREL', 'Brush',
+    'Dako', 'ČKD', 'CKD', 'Tatra', 'Cummins', 'Caterpillar', 'EMD', 'GEVO',
 }}
 
 
@@ -1465,14 +1466,23 @@ TEXT_ROLE_LABELS: dict[str, str] = {
 
 _DIALOGUE_ROLE_RE = re.compile(
     r'^(?:Driver|Guard|Signaller|Signalman|Dispatcher|Conductor|Controller|PICOP|Control|Station\s+Master|Instructor|Passenger)\s*[:：]|'
-    r'\b(?:I\s+read\s+back|Sperrfahrt|Over\.|Copy\s+that|Roger\b)\b',
+    r'^(?:Hello|Hi|Hey|Good\s+(?:morning|afternoon|evening)|Welcome\s+aboard|Attention\s+passengers|Ladies\s+and\s+gentlemen)\b|'
+    r'\b(?:I\s+read\s+back|Sperrfahrt|Over\.|Copy\s+that|Roger\b|'
+    r'here\s+[A-Za-zÀ-ÖØ-öø-ÿ\-\s]{0,24}(?:dispatcher|signaller|signalman|control)|'
+    r'this\s+is\s+(?:your\s+)?(?:driver|conductor|guard|dispatcher|signaller|control))\b',
     re.I,
 )
 _OBJECTIVE_VERB_RE = re.compile(
     r'^(?:Press|Set|Move|Open|Close|Turn|Insert|Apply|Release|Switch|Hold|Drive|Operate|Wait|Stop|'
     r'Couple|Uncouple|Walk|Sit|Climb|Enter|Exit|Check|Enable|Disable|Activate|Deactivate|Isolate|'
     r'Unisolate|Acknowledge|Reset|Start|Continue|Proceed|Follow|Change|Pull|Push|Raise|Lower|'
-    r'Select|Use|Take|Bring|Keep|Maintain|Ensure|Confirm|Contact|Board|Alight|Head|Go|Proceed|Leave|Load|Unload)\b',
+    r'Select|Use|Take|Bring|Keep|Maintain|Ensure|Confirm|Contact|Board|Alight|Head|Go|Leave|Load|Unload|'
+    r'Increase|Decrease|Reduce|Adjust|Engage|Disengage|Now|Next|Then|First|Finally|Remember|Make\s+sure|Be\s+sure|Once\s+(?:the|you)|Before\s+(?:you|departing|moving))\b',
+    re.I,
+)
+_GAMEPLAY_INSTRUCT_RE = re.compile(
+    r'\b(?:you\s+(?:can|will|need|should|must|have\s+to)|press|hold|move|release|increase|decrease|'
+    r'throttle|brake|reverser|master\s+key|pantograph|bumper|trigger)\b',
     re.I,
 )
 _CAB_UI_HINT_RE = re.compile(
@@ -1510,9 +1520,11 @@ def infer_text_role(source: str, slot: str = '', ns: str = '') -> str:
     n_words = len(words)
     sent_ends = len(re.findall(r'[.!?](?:\s|$)', s))
 
-    if _OBJECTIVE_VERB_RE.search(s) and n_words <= 36:
+    if _OBJECTIVE_VERB_RE.search(s) and n_words <= 65:
         return 'objective'
-    if is_gameplay and n_words <= 24 and (s.endswith(('.', '!')) or '{' in s or '[button]' in s.lower()):
+    if is_gameplay and ('{' in s or '[button]' in s.lower() or _GAMEPLAY_INSTRUCT_RE.search(s)):
+        return 'objective'
+    if is_gameplay and n_words <= 24 and s.endswith(('.', '!')):
         return 'objective'
 
     if sent_ends >= 2 or n_words >= 20 or len(s) >= 120:
@@ -1544,6 +1556,10 @@ def find_glossary_violations(source: str, target: str, terms: dict[str, str] | N
             continue
         zh_core = zh_s[:-1] if zh_s.endswith('站') and len(zh_s) >= 3 else zh_s
         if zh_core not in target:
+            # Allow '牵引' when Throttle is used as traction power in verb phrases (e.g. increase/decrease the Throttle)
+            if en_s.casefold() == 'throttle' and zh_s == '牵引手柄' and '牵引' in target:
+                if re.search(r'\b(?:increase|decrease|reduce|apply|cut|close|shut|advance|notch)\b[^.!?]{0,24}\bthrottle\b', source, re.I):
+                    continue
             violations.append(f'{en_s}->{zh_s}')
     return violations
 

@@ -294,9 +294,32 @@ _PLACE_PHRASE_RE = re.compile(
 )
 _ACRONYM_STOP = {
     'THE','AND','FOR','YOU','ARE','NOT','ALL','OUT','OFF','SET','RUN','USE','NOW','ONE','TWO',
-    'CAB','MAX','MIN','MPH','KPH','HUD','DLC','MOD','TSW','USA','UK','AI','OK','ON','TO','IN',
+    'CAB','MAX','MIN','MPH','KPH','KMH','HUD','DLC','MOD','TSW','USA','UK','AI','OK','ON','TO','IN',
     'BR','DB','GB','US','AT','DE','CZ','EU','AC','DC','HP','KW','KV','HZ','MM','KM','AM','PM',
+    'FULL','TAIL','SEAT','TRAIN','BACK','STOP','START','GET','MENU','OPEN','LOCK','LEFT','HIGH',
+    'LOW','AUTO','TEST','MAIN','AUX','PARK','IDLE','FAST','SLOW','SAFE','FREE','BUSY','LINE','YARD',
+    'PORT','EAST','WEST','PASS','FAIL','WAIT','HOLD','PUSH','PULL','MOVE','TURN','NEXT','PREV','DONE',
+    'PLAY','HELP','EXIT','QUIT','SAVE','LOAD','INFO','NOTE','WARN','LAMP','MODE','STEP','HORN','BELL',
+    'SAND','DOOR','GEAR','FUEL','TEMP','TIME','DATE','NAME','CODE','TYPE','SIZE','LIST','VIEW','SHOW',
+    'HIDE','EDIT','COPY','NONE','BOTH','EACH','MORE','LESS','ONLY','JUST','ALSO','THEN','WHEN','WITH',
+    'FROM','INTO','ONTO','OVER','DOWN','HERE','NEAR','SIDE','HEAD','REAR','LAST','NEXT','GOOD','BEST',
+    'PBC','AWS','TPWS','PZB','LZB','SIFA','ETCS','AFB','DRA','DSD','MCB','GSM','LED','LCD','GPS',
+    'USB','RPM','PSI','BAR','TOC','FOC','DMU','EMU','HST','ECS','FKA','FCA','FNA','HOA','JNA','HKA',
+    'FWD','REV','ENG','BRK','TRK','SIG','SW','PWR','BAT','FAN','AIR','OIL','EXT','INT','STD','PRO',
 }
+_WIKI_RAIL_RE = re.compile(
+    r'\b(?:rail|railway|railroad|train|locomotive|station|depot|yard|siding|junction|signal|signalling|'
+    r'freight|passenger|traction|pantograph|bogie|coupler|brake|tram|metro|underground|subway|'
+    r'british\s+rail|deutsche\s+bahn|ceske\s+drahy|české\s+dráhy|obb|öbb|amtrak|class\s+\d+|br\s+\d+)\b',
+    re.I,
+)
+_WIKI_NOISE_RE = re.compile(
+    r'\b(?:secondary\s+school|high\s+school|college|university|football|soccer|basketball|baseball|'
+    r'cricket|rugby|album|singer|musician|actor|actress|film|movie|television|novel|politician|'
+    r'bishop|genus\s+of|species\s+of|asteroid|video\s+game\s+character|fictional)\b',
+    re.I,
+)
+_TRAD_ONLY_RE = re.compile(r'[車鐵軌統開關號線點臺輛調動運電氣機燈門風壓頭尾發進過遠連雙單廣廠場站臺]')
 _REGION_QUERY_CTX = {
     'uk': 'UK railway',
     'de_at': 'Deutsche Bahn railway',
@@ -365,7 +388,19 @@ def _wiki_lookup_with_zh(term: str, region: str, get) -> dict:
     hits = resp.json().get('query', {}).get('search', [])
     if not hits:
         return {'zh_wiki': '', 'url': '', 'snippet': ''}
-    top = hits[0]
+    top = None
+    term_cf = term.strip().casefold()
+    for cand in hits:
+        title_s = (cand.get('title') or '').strip()
+        snip_s = re.sub(r'<[^>]+>', '', cand.get('snippet', '')).strip()
+        comb = f'{title_s} {snip_s}'
+        if _WIKI_NOISE_RE.search(comb) and not _WIKI_RAIL_RE.search(comb):
+            continue
+        if _WIKI_RAIL_RE.search(comb) or title_s.casefold() == term_cf:
+            top = cand
+            break
+    if top is None:
+        return {'zh_wiki': '', 'url': '', 'snippet': ''}
     pageid = int(top['pageid'])
     url = f'https://en.wikipedia.org/?curid={pageid}'
     snippet = re.sub(r'<[^>]+>', '', top.get('snippet', '')).strip()[:160]
@@ -383,6 +418,24 @@ def _wiki_lookup_with_zh(term: str, region: str, get) -> dict:
         ll = pages.get(str(pageid), {}).get('langlinks', [])
         if ll:
             zh_wiki = ll[0].get('*', '')
+            if zh_wiki:
+                try:
+                    r_cn = get(
+                        'https://' + 'zh.wikipedia.org/w/api.php',
+                        params=dict(action='query', titles=zh_wiki, converttitles='1', variant='zh-cn', format='json'),
+                        headers=headers,
+                        timeout=(3, 6),
+                        allow_redirects=False,
+                    )
+                    r_cn.raise_for_status()
+                    q_cn = r_cn.json().get('query', {})
+                    conv = q_cn.get('converted') or []
+                    if conv and conv[0].get('to'):
+                        zh_wiki = conv[0]['to']
+                except Exception:
+                    pass
+                if _TRAD_ONLY_RE.search(zh_wiki):
+                    zh_wiki = ''
     except Exception:
         pass
     return {'zh_wiki': zh_wiki, 'url': url, 'snippet': snippet}
@@ -480,34 +533,56 @@ def build_pak_dossier(
         except (OSError, ValueError):
             cached = {}
 
-    wiki_notes: dict[str, dict] = dict(cached.get('wiki_notes') or {})
-    terms_out: dict[str, str] = dict(cached.get('terms') or {})
+    # Keep cached wiki_notes only if they pass relevance/non-noise filter
+    wiki_notes: dict[str, dict] = {}
+    for k, v in (cached.get('wiki_notes') or {}).items():
+        if not isinstance(v, dict) or k in _ACRONYM_STOP:
+            continue
+        comb = f"{k} {v.get('snippet', '')}"
+        if _WIKI_NOISE_RE.search(comb) and not _WIKI_RAIL_RE.search(comb):
+            continue
+        zh_w = (v.get('zh_wiki') or '').strip()
+        if zh_w and _TRAD_ONLY_RE.search(zh_w):
+            v = dict(v, zh_wiki='')
+        if v.get('zh_wiki') or v.get('snippet'):
+            wiki_notes[k] = v
+
+    # Filter locked_terms + VERIFIED strictly to terms that actually hit this pak's texts, ranked by frequency
+    term_pool: dict[str, tuple[str, str]] = {}
+    for orig_k, val in VERIFIED.items():
+        term_pool[orig_k.casefold()] = (orig_k, val[0])
     if locked_terms:
         for k, v in locked_terms.items():
             if k and v:
-                terms_out[k] = v
-
-    # Extract candidate terms/entities appearing in this pak's texts
-    known_verified = {k.casefold(): (k, v[0]) for k, v in VERIFIED.items()}
+                term_pool[k.casefold()] = (k, v)
+    term_pats = [
+        (orig_k, meaning, re.compile(r'(?<!\w)' + re.escape(orig_k) + r'(?!\w)', re.I))
+        for orig_k, meaning in term_pool.values()
+    ]
+    term_hits: Counter = Counter()
+    term_val: dict[str, str] = {}
     cand_counts: Counter = Counter()
     for src in sources:
         if not src:
             continue
-        low_src = src.casefold()
-        for k_cf, (orig_k, meaning) in known_verified.items():
-            if k_cf in low_src:
-                terms_out.setdefault(orig_k, meaning)
+        for orig_k, meaning, pat in term_pats:
+            if pat.search(src):
+                term_hits[orig_k] += 1
+                term_val[orig_k] = meaning
         for tok in set(_ACRONYM_CAND_RE.findall(src)):
             if tok not in _ACRONYM_STOP and not tok.isdigit() and not re.fullmatch(r'\d[A-Z]\d{2}', tok):
                 cand_counts[tok] += 1
         for phrase in set(_PLACE_PHRASE_RE.findall(src)):
             cand_counts[phrase] += 1
 
+    terms_out: dict[str, str] = {k: term_val[k] for k, _ in term_hits.most_common(60)}
+    known_terms_cf = {k.casefold() for k in term_pool}
+
     budget = max(0, min(20, int(limit))) if online else 0
     if budget > 0:
-        # Also look up the pak/route name itself once for route/loco background
+        # Look up the pak/route name + top unknown railway candidates as read-only wiki_notes (NEVER into locked terms)
         pak_query = re.sub(r'([a-z])([A-Z])', r'\1 \2', pak).replace('_', ' ').strip()
-        queries = [pak_query] + [t for t, _ in cand_counts.most_common(budget) if t not in terms_out]
+        queries = [pak_query] + [t for t, _ in cand_counts.most_common(budget) if t.casefold() not in known_terms_cf]
         for q in queries:
             if not q or q in wiki_notes or budget <= 0:
                 continue
@@ -516,8 +591,6 @@ def build_pak_dossier(
                 info = _wiki_lookup_with_zh(q, region, get)
                 if info.get('zh_wiki') or info.get('snippet'):
                     wiki_notes[q] = info
-                    if info.get('zh_wiki') and q != pak_query and q not in terms_out:
-                        terms_out[q] = info['zh_wiki']
             except (requests.RequestException, ValueError, KeyError, TypeError, OSError):
                 break
             if get is requests.get:
@@ -533,7 +606,7 @@ def build_pak_dossier(
         'pak': pak,
         'region': region,
         'stations': dict(sorted(stations_out.items())[:80]),
-        'terms': dict(sorted(terms_out.items())[:60]),
+        'terms': terms_out,
         'wiki_notes': {k: v for k, v in list(wiki_notes.items())[:15]},
     }
     if dossier_path is not None:

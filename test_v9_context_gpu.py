@@ -56,7 +56,7 @@ class V9ContextAndGpuTests(unittest.TestCase):
             # Higher-tier GPUs auto-upgrade quantization & concurrency
             self.assertEqual(g4['auto_quant_27b'], 'Q8_K_XL')
             self.assertEqual(g4['auto_quant_31b'], 'UD-Q8_K_XL')
-            self.assertEqual(g4['kv_type'], 'f16')
+            self.assertEqual(g4['kv_type'], 'q8_0')
             self.assertEqual(g4['max_slots_27b'], 12)
             self.assertEqual(a100_40['auto_quant_27b'], 'Q8_0')
             self.assertEqual(a100_40['auto_quant_31b'], 'UD-Q6_K_XL')
@@ -192,6 +192,58 @@ class V9ContextAndGpuTests(unittest.TestCase):
         self.assertNotIn('保留 PICOP', reference_pass.VERIFIED['PICOP'][0])
         self.assertNotIn('保留 MOM', reference_pass.VERIFIED['MOM'][0])
         self.assertIn('受电弓', reference_pass.VERIFIED['Pantograph'][0])
+        self.assertEqual(terms.get('Portal'), '地图边界')
+        self.assertNotIn('Depot', terms)
+
+    def test_v91_dossier_frequency_filter_and_no_wiki_pollution(self):
+        class _Resp:
+            def __init__(self, payload):
+                self._payload = payload
+            def raise_for_status(self):
+                pass
+            def json(self):
+                return self._payload
+
+        def _fake_get(url, params=None, **kwargs):
+            if params and params.get('list') == 'search':
+                q = params.get('srsearch', '')
+                if 'PBC' in q:
+                    return _Resp({'query': {'search': [{'pageid': 1, 'title': 'Presentation Brothers College, Cork', 'snippet': 'secondary school in Cork'}]}})
+                return _Resp({'query': {'search': [{'pageid': 2, 'title': 'British Rail Class 805', 'snippet': 'bi-mode train operated on UK railway'}]}})
+            if params and params.get('prop') == 'langlinks':
+                return _Resp({'query': {'pages': {'2': {'langlinks': [{'*': '英國鐵路805型列車'}]}}}})
+            return _Resp({'query': {'converted': [{'from': '英國鐵路805型列車', 'to': '英国铁路805型列车'}]}})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dossier = reference_pass.build_pak_dossier(
+                'BRClass805',
+                'uk',
+                ['FULL throttle', 'TAIL lamp', 'Reset the AWS and check the ZZZX', 'Speak to the PICOP', 'Speak to the PICOP'],
+                locked_terms={'AlphaUnused': '未命中术语', 'PICOP': '封锁施工负责人', 'Tail': '尾部'},
+                cache_dir=Path(tmp),
+                online=True,
+                limit=5,
+                get=_fake_get,
+            )
+            # Unused alphabetical locked terms must NOT crowd out hit terms
+            self.assertNotIn('AlphaUnused', dossier['terms'])
+            self.assertIn('PICOP', dossier['terms'])
+            # Wikipedia results must NEVER pollute locked terms, and stop-words like FULL/TAIL/AWS/PBC must not be queried
+            self.assertNotIn('FULL', dossier['terms'])
+            self.assertNotIn('ZZZX', dossier['terms'])
+            self.assertNotIn('PBC', dossier['wiki_notes'])
+
+    def test_v91_infer_text_role_radio_and_tutorial(self):
+        import text_ops
+        radio = 'Hello 1272, here Jermanice dispatcher. Your path is clear up to Liberec platform 2, proceed when ready.'
+        tut = 'Now decrease the power back to 0 % and hold the Throttle and Brake lever until the brake pipe pressure stabilizes at 5 bar.'
+        self.assertEqual(text_ops.infer_text_role(radio, slot='LBSP_Gameplay'), 'dialogue')
+        self.assertEqual(text_ops.infer_text_role(tut, slot='LBSP_Gameplay'), 'objective')
+        # Throttle verb phrase allows '牵引' without false-positive glossary_regressed
+        self.assertEqual(
+            text_ops.find_glossary_violations('You can also use Right Bumper to decrease the Throttle', '你也可以使用右肩键降低牵引', {'Throttle': '牵引手柄'}),
+            [],
+        )
 
 
 if __name__ == '__main__':
