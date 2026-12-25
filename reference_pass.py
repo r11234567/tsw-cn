@@ -330,6 +330,17 @@ _REGION_WIKI = {
     'uk': ('en', 'UK railway'),
     'us': ('en', 'railroad'),
 }
+_UNTRUSTED_CTRL_RE = re.compile(
+    r'<\|[^|<>]{1,32}\|?>|\[/?INST\]|</?(?:think|thought|system|user|assistant|wiki_context|recent_module_translations|start_of_turn|end_of_turn)[^>]*>',
+    re.I,
+)
+
+
+def _sanitize_untrusted_text(text: str, max_len: int = 220) -> str:
+    """Strip LLM control tokens, XML/heading spoofing, and newlines from untrusted external text."""
+    s = _UNTRUSTED_CTRL_RE.sub(' ', str(text or ''))
+    s = re.sub(r'[【】<>\r\n\t]+', ' ', s)
+    return re.sub(r'\s+', ' ', s).strip()[:max_len]
 
 
 def extract_unknown_route_terms(plan, strings, *, min_freq: int = 1, max_per_route: int = 40) -> dict[str, list[dict]]:
@@ -407,9 +418,9 @@ def _wiki_lookup_local(term: str, region: str, get) -> dict:
     if top is None:
         return {'lang': lang, 'title': '', 'summary': '', 'url': '', 'snippet': ''}
     pageid = int(top['pageid'])
-    title = (top.get('title') or '').strip()
+    title = _sanitize_untrusted_text(top.get('title') or '', max_len=120)
     url = 'https://' + lang + '.wikipedia.org/?curid=' + str(pageid)
-    snippet = re.sub(r'<[^>]+>', '', top.get('snippet', '')).strip()[:180]
+    snippet = _sanitize_untrusted_text(re.sub(r'<[^>]+>', '', top.get('snippet', '')), max_len=180)
     summary = ''
     try:
         r_ex = get(
@@ -425,7 +436,7 @@ def _wiki_lookup_local(term: str, region: str, get) -> dict:
         r_ex.raise_for_status()
         pages = r_ex.json().get('query', {}).get('pages', {})
         raw_ex = (pages.get(str(pageid), {}).get('extract') or '').strip()
-        summary = re.sub(r'\s+', ' ', raw_ex)[:220]
+        summary = _sanitize_untrusted_text(raw_ex, max_len=220)
     except Exception:
         pass
     return {'lang': lang, 'title': title, 'summary': summary or snippet, 'url': url, 'snippet': summary or snippet}
@@ -533,10 +544,12 @@ def build_pak_dossier(
     for k, v in (cached.get('wiki_notes') or {}).items():
         if not isinstance(v, dict) or k in _ACRONYM_STOP or not v.get('lang') or not v.get('summary'):
             continue
-        comb = f"{k} {v.get('title', '')} {v.get('summary', '')}"
-        if _WIKI_NOISE_RE.search(comb) and not _WIKI_RAIL_RE.search(comb):
+        clean_sum = _sanitize_untrusted_text(v.get('summary', ''), max_len=220)
+        clean_title = _sanitize_untrusted_text(v.get('title', ''), max_len=120)
+        comb = f'{k} {clean_title} {clean_sum}'
+        if not clean_sum or (_WIKI_NOISE_RE.search(comb) and not _WIKI_RAIL_RE.search(comb)):
             continue
-        wiki_notes[k] = v
+        wiki_notes[k] = {**v, 'title': clean_title, 'summary': clean_sum, 'snippet': clean_sum}
 
     # Filter locked_terms + VERIFIED strictly to terms that actually hit this pak's texts, ranked by frequency
     term_pool: dict[str, tuple[str, str]] = {}
@@ -618,8 +631,33 @@ def build_pak_dossier(
     return dossier
 
 
-def format_pak_dossier_prompt(dossier: dict | None, *, prev_pairs: list[tuple[str, str]] | None = None) -> str:
-    """Render a compact per-pak dossier + recent module context block for System Prompt injection."""
+def format_pak_wiki_context(dossier: dict | None) -> str:
+    """Render untrusted local-language Wikipedia summaries fenced in <wiki_context> for user-side injection only."""
+    if not dossier:
+        return ''
+    wiki_notes = dossier.get('wiki_notes') or {}
+    lines: list[str] = []
+    for q, info in list(wiki_notes.items())[:5]:
+        if not isinstance(info, dict):
+            continue
+        summary = _sanitize_untrusted_text(info.get('summary') or info.get('snippet') or '', max_len=140)
+        lang = _sanitize_untrusted_text(info.get('lang') or '', max_len=8)
+        q_clean = _sanitize_untrusted_text(q, max_len=60)
+        if summary and q_clean:
+            tag = f'[{lang}] ' if lang else ''
+            lines.append(f'{q_clean}: {tag}{summary}')
+    if not lines:
+        return ''
+    return '<wiki_context>\n' + '\n'.join(lines) + '\n</wiki_context>'
+
+
+def format_pak_dossier_prompt(
+    dossier: dict | None,
+    *,
+    prev_pairs: list[tuple[str, str]] | None = None,
+    include_wiki: bool = False,
+) -> str:
+    """Render a compact trusted per-pak dossier block for System Prompt injection (excludes untrusted wiki by default)."""
     if not dossier and not prev_pairs:
         return ''
     parts: list[str] = []
@@ -636,17 +674,11 @@ def format_pak_dossier_prompt(dossier: dict | None, *, prev_pairs: list[tuple[st
         if terms:
             tm_items = [f'{k}={v}' for k, v in list(terms.items())[:35]]
             parts.append('【本包锁定术语】' + '；'.join(tm_items))
-        wiki_notes = dossier.get('wiki_notes') or {}
-        brief_notes = []
-        for q, info in list(wiki_notes.items())[:5]:
-            summary = (info.get('summary') or info.get('snippet') or '').strip()[:140]
-            lang = (info.get('lang') or '').strip()
-            if summary:
-                tag = f'[{lang}] ' if lang else ''
-                brief_notes.append(f'{q}: {tag}{summary}')
-        if brief_notes:
-            parts.append('【当地维基事实背景（仅供理解概念，勿直抄外文长句或港台译名；列控缩写与车型代号按主规则保留）】' + ' | '.join(brief_notes))
+        if include_wiki:
+            wiki_blk = format_pak_wiki_context(dossier)
+            if wiki_blk:
+                parts.append(wiki_blk)
     if prev_pairs:
-        recent = [f'{en[:48]} -> {zh[:48]}' for en, zh in prev_pairs[-10:]]
-        parts.append('【同模块前文已定译文（请保持控件名、称谓与术语完全一致）】\n' + '\n'.join(recent))
+        recent = [{'en': en[:48], 'zh': zh[:48]} for en, zh in prev_pairs[-10:]]
+        parts.append('<recent_module_translations>\n' + json.dumps(recent, ensure_ascii=False, separators=(',', ':')) + '\n</recent_module_translations>')
     return ('\n' + '\n'.join(parts)) if parts else ''
