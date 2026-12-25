@@ -539,10 +539,17 @@ class V9ContextAndGpuTests(unittest.TestCase):
         self.assertGreaterEqual(len(items), 70)
         regions = {it['region'] for it in items}
         self.assertEqual(regions, {'uk', 'de_at', 'us', 'cz', 'ch', 'nl', 'fr', 'jp', 'ca'})
-        results, summary = mod.evaluate_dataset(items)
+        results, summary = mod.evaluate_dataset(items, check_region_glossary=True)
         failures = [r for r in results if not r['passed']]
         self.assertEqual(failures, [], f'Golden eval failures: {failures[:5]}')
         self.assertEqual(summary['passed'], summary['total'])
+        # Production prompt loader extracts exact colab_runtime core + 6 role suffixes with full guardrails
+        core, suffixes = mod.load_prod_role_prompts()
+        self.assertIn('捷克 Class 750/843/043', core)
+        self.assertIn('Integra-Signum', core)
+        self.assertIn('<wiki_context>', core)
+        self.assertIn('<recent_module_translations>', core)
+        self.assertEqual(set(suffixes.keys()), {'cab_ui', 'timetable', 'objective', 'dialogue', 'lore', 'general'})
 
     def test_v921_mod_host_dlc_prefers_free_training_center(self):
         src = (ROOT / 'extract_pack.py').read_text(encoding='utf-8')

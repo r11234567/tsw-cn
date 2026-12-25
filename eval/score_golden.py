@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import json
+import re
 import sys
 import urllib.request
 from collections import Counter, defaultdict
@@ -96,40 +98,78 @@ def evaluate_dataset(
     return results, summary
 
 
+def load_prod_role_prompts() -> tuple[str, dict[str, str]]:
+    """Extract production _ROLE_PROMPT_CORE and ROLE_PROMPT_SUFFIXES directly from colab_runtime.py without executing it."""
+    tree = ast.parse((ROOT / 'colab_runtime.py').read_text(encoding='utf-8'))
+    core = ''
+    suffixes: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+            if name == '_ROLE_PROMPT_CORE':
+                core = ast.literal_eval(node.value)
+            elif name == 'ROLE_PROMPT_SUFFIXES':
+                suffixes = ast.literal_eval(node.value)
+    if not core or not suffixes:
+        raise RuntimeError('Failed to extract production role prompts from colab_runtime.py')
+    return core, suffixes
+
+
+def match_region_terms(src: str, region_glossary: dict[str, str]) -> dict[str, str]:
+    hits: dict[str, str] = {}
+    for en, zh in region_glossary.items():
+        if en and zh and re.search(r'(?<!\w)' + re.escape(en) + r'(?!\w)', src, re.I):
+            hits[en] = zh
+    return hits
+
+
 def translate_online(items: list[dict], endpoint: str, model: str, api_key: str = '') -> dict[str, str]:
     url = endpoint.rstrip('/') + '/v1/chat/completions'
-    sys_prompt = (
-        '《模拟火车世界》简中本地化。只翻译 src，统一用大陆铁路术语（受电弓、反向器、缓解制动、驾驶室）；'
-        '英铁保留 Class XX（勿译“XX型”），捷克 Class 750 译作 750 型；保留列控简称与占位符。'
-        '按序返回 {"rows":[{"id":0,"zh":"译文"}]}。'
-    )
+    core_prompt, role_suffixes = load_prod_role_prompts()
+    glossary_cache: dict[str, dict[str, str]] = {}
+    grouped: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for it in items:
+        grouped[(it['region'], it['role'])].append(it)
+
     preds: dict[str, str] = {}
     batch_size = 12
-    for i in range(0, len(items), batch_size):
-        chunk = items[i:i + batch_size]
-        user_rows = [{'id': j, 'region': it['region'], 'role': it['role'], 'src': it['src']} for j, it in enumerate(chunk)]
-        payload = {
-            'model': model,
-            'temperature': 0.1,
-            'messages': [
-                {'role': 'system', 'content': sys_prompt},
-                {'role': 'user', 'content': json.dumps(user_rows, ensure_ascii=False)},
-            ],
-        }
-        headers = {'Content-Type': 'application/json'}
-        if api_key:
-            headers['Authorization'] = f'Bearer {api_key}'
-        req = urllib.request.Request(url, data=json.dumps(payload).encode('utf-8'), headers=headers, method='POST')
-        with urllib.request.urlopen(req, timeout=180) as resp:
-            data = json.loads(resp.read().decode('utf-8'))
-        content = data['choices'][0]['message']['content']
-        start = content.find('{')
-        end = content.rfind('}')
-        parsed = json.loads(content[start:end + 1])
-        for row in parsed.get('rows', []):
-            idx = int(row['id'])
-            if 0 <= idx < len(chunk):
-                preds[chunk[idx]['id']] = str(row.get('zh', '')).strip()
+    for (region, role), group_items in sorted(grouped.items()):
+        if region not in glossary_cache:
+            glossary_cache[region] = load_region_glossary(region)
+        reg_gloss = glossary_cache[region]
+        sys_prompt = core_prompt + role_suffixes.get(role, role_suffixes.get('general', ''))
+        for i in range(0, len(group_items), batch_size):
+            chunk = group_items[i:i + batch_size]
+            user_rows = []
+            for j, it in enumerate(chunk):
+                _, _, ctx_label = text_ops.infer_pak_region_context([it['pak']])
+                row_obj: dict = {'id': j, 'role': role, 'ctx': ctx_label, 'src': it['src']}
+                terms = match_region_terms(it['src'], reg_gloss)
+                if terms:
+                    row_obj['terms'] = terms
+                user_rows.append(row_obj)
+            payload = {
+                'model': model,
+                'temperature': 0.1,
+                'messages': [
+                    {'role': 'system', 'content': sys_prompt},
+                    {'role': 'user', 'content': json.dumps(user_rows, ensure_ascii=False)},
+                ],
+            }
+            headers = {'Content-Type': 'application/json'}
+            if api_key:
+                headers['Authorization'] = f'Bearer {api_key}'
+            req = urllib.request.Request(url, data=json.dumps(payload).encode('utf-8'), headers=headers, method='POST')
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                data = json.loads(resp.read().decode('utf-8'))
+            content = data['choices'][0]['message']['content']
+            start = content.find('{')
+            end = content.rfind('}')
+            parsed = json.loads(content[start:end + 1])
+            for row in parsed.get('rows', []):
+                idx = int(row['id'])
+                if 0 <= idx < len(chunk):
+                    preds[chunk[idx]['id']] = str(row.get('zh', '')).strip()
     return preds
 
 
@@ -168,12 +208,12 @@ def main(argv: list[str] | None = None) -> int:
     results, summary = evaluate_dataset(items, preds, check_region_glossary=args.check_glossary)
     print(f"Golden Eval: {summary['passed']}/{summary['total']} passed ({summary['pass_rate'] * 100:.1f}%)")
     for reg, stat in summary['by_region'].items():
-        print(f"  {reg:6s}: {stat['passed']}/{stat['total']}")
+        print(f"  {reg:6s}: {stat.get('passed', 0)}/{stat.get('total', 0)}")
     failures = [r for r in results if not r['passed']]
     if failures:
         print(f"\nFailures ({len(failures)}):")
         for r in failures:
-            print(f"  [{r['id']}][{r['region']}] audit={r['audit_issues']} hard={r['hard_issues']} miss={r['missing_req']} forbid={r['hit_forbid']} reg_ok={r['region_ok']}")
+            print(f"  [{r['id']}][{r['region']}] audit={r['audit_issues']} hard={r['hard_issues']} miss={r['missing_req']} forbid={r['hit_forbid']} gloss={r['glossary_viol']} reg_ok={r['region_ok']}")
             print(f"    cand: {r['candidate_zh']}")
             print(f"    ref : {r['ref_zh']}")
     return 1 if (args.strict and failures) else 0

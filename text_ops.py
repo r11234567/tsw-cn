@@ -660,7 +660,7 @@ _ALLOW_PROSE_LATIN_LOWER = {w.lower() for w in {
     'Indusi', 'Mirel', 'BoBo', 'CoCo', 'kN', 'Koploper', 'Allegra', 'Duplex', 'Shinkansen',
     'Hp', 'Vr', 'Zs', 'Ks', 'Sh', 'Ne', 'Lf', 'Ra', 'Zp', 'Gs',
     'BNSF', 'DRS', 'AI', 'JNA', 'DIRFT', 'Pn', 'Nex', 'ZMS', 'ZWS', 'MFA', 'DMSL', 'LVZ', 'TRS', 'GSM',
-    'Postz', 'PbZ', 'ZvB', 'Westcode', 'Speedlink', 'ICMm', 'KiHa', 'Dash',
+    'Postz', 'PbZ', 'ZvB', 'Westcode', 'Speedlink', 'ICMm', 'KiHa', 'Dash', 'Integra-Signum', 'Signum',
 }}
 _DE_UIC_COACH_CODE_RE = re.compile(r'^(?:AB|BD|WR|WL|AR|DA|DB|[ABDW])(?:[a-z]{1,6}(?:mz|dzf?|rz|pza?|mbz|mbdzf|nrz|imdzf|vmz|pmz|kimbz))$')
 _LONG_RAIL_CODE_RE = re.compile(r'^(?:[A-Z]{1,2}-[A-Z]{3,8}|[A-Z]{6,10})$')
@@ -1112,7 +1112,7 @@ def audit_translation(source: str, target: str) -> list[str]:
         'Esc', 'BP', 'DRA', 'DSD', 'AWS', 'TPWS', 'ETCS', 'GSM-R', 'GSMR', 'GSM', 'ERTMS',
         'SPAD', 'PBC', 'EASS', 'PTT', 'DPTS', 'MLA', 'PZB', 'LZB', 'Sifa', 'SIFA',
         'Indusi', 'MIREL', 'MCB', 'NBÜ', 'CSS', 'LSL', 'VZ', 'ATB', 'ZUB',
-        'AFB', 'KVB', 'TVM', 'VACMA', 'ATS', 'ATS-P', 'ATS-S', 'ACSES', 'ATC', 'PTC',
+        'AFB', 'KVB', 'TVM', 'VACMA', 'ATS', 'ATS-P', 'ATS-S', 'ACSES', 'ATC', 'PTC', 'Integra-Signum', 'Signum',
         'ZMS', 'ZWS', 'MFA', 'DMSL', 'LVZ', 'TRS', 'BNSF', 'DRS', 'JNA', 'DIRFT',
         'BoBo', 'CoCo', 'Wascosa', 'VTG', 'ERMEWA', 'GATX', 'Dako', 'Nacco', 'Touax',
     }

@@ -1,8 +1,8 @@
 {
   "SNCF": "法国国家铁路",
-  "TGV": "TGV 高速列车",
-  "TGV Duplex": "TGV Duplex 双层高速列车",
-  "LGV": "法国高速铁路",
+  "TGV": "TGV",
+  "TGV Duplex": "TGV Duplex",
+  "LGV": "高速铁路",
   "LGV Méditerranée": "地中海高速铁路",
   "LGV Mediterranee": "地中海高速铁路",
   "KVB": "KVB",
