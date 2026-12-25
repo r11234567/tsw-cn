@@ -1268,13 +1268,13 @@ _PAK_PHRASES = {
         '1Z47 - Wembley Final Special': '1Z47 - 温布利决赛专列',
         'Cargoline HOA': 'Cargoline HOA',
         'Drive the empty stock move for the Class 323 Farewell Tour from Soho to Birmingham.':
-            '驾驶 323 型动车组告别之旅的空车回送任务，从索霍开往伯明翰。',
+            '驾驶 Class 323 动车组告别之旅的空车回送任务，从索霍开往伯明翰。',
         'A special charter service is operating from Wrexham to Wembley for the football final. '
         'Operate the leg foward from Milton Keynes before stabling the set on Wembley Yard.':
             '足球决赛期间将开行从雷克瑟姆前往温布利的包车专列。请接手米尔顿凯恩斯至温布利的后续区段，随后将列车停放在温布利站场。',
         'Begin your journey with the Class 805 Evero by learning the fundamentals of this modern bi-mode unit. '
         'From cab setup to smooth departures, get familiar with the systems and handling needed for high-speed express service.':
-            '驾驶 805 型 Evero 双模动车组，熟悉这款现代列车的基本操作。从驾驶室准备到平稳起步，了解高速特快运营所需的系统和操控方式。',
+            '驾驶 Class 805 Evero 双模动车组，熟悉这款现代列车的基本操作。从驾驶室准备到平稳起步，了解高速特快运营所需的系统和操控方式。',
     },
     'BirminghamCrewe': {
         'A passenger door has become stuck. Indentify and manually operate the door to unstick it.':
@@ -1291,8 +1291,8 @@ _PAK_HINTS = {
     'BRClass805': {
         'Wrexham': '雷克瑟姆', 'Wembley': '温布利', 'Milton Keynes': '米尔顿凯恩斯',
         'Wembley Yard': '温布利站场', 'Soho': '索霍', 'Birmingham': '伯明翰',
-        'Class 323': '323 型动车组', 'Farewell Tour': '告别之旅',
-        'Class 805 Evero': '805 型 Evero 双模动车组', 'Evero': 'Evero',
+        'Class 323': 'Class 323 动车组', 'Farewell Tour': '告别之旅',
+        'Class 805 Evero': 'Class 805 Evero 双模动车组', 'Evero': 'Evero',
         'stopping service': '站站停列车',
         'adverse signals': '限制性信号', 'charter service': '包车专列',
     },
@@ -2135,7 +2135,6 @@ def compute_work_plan(
         'station_scopes': station_scopes,
         'official_for': official_for,
         'station_resolved': station_resolved,
-        'stage1_station_terms': _stage1_station_terms,
         'station_queue': station_queue,
         'tpl_plans': tpl_plans,
         'tpl_groups': tpl_groups,
@@ -3298,10 +3297,10 @@ def run_audit_and_repair(
 
 
 _CRITIC_CHECKS = (
-    'style 仅是其他官中句式示例，rail_ref 为词义提示。均不得引入原文没有的信息或编造未提供的术语。核对接手地点、方向和操作先后。'
+    '可选的 style 仅为句式示例，rail_ref 为词义提示。均不得引入原文没有的信息或编造未提供的术语。核对接手地点、方向和操作先后。'
     '你是《模拟火车世界》系列铁路本地化审校员。对照语境 ctx、术语 terms、原文 src（可选 ref 冲突时以 src 为准）与当前译文 cur：\n'
     '重点核查：1) 漏译整句/定语/数字；2) 控制与反义陷阱（Unisolate=解除隔离、Deactivate=关闭停用、Up/Down、Left/Right、Left Bumper=左肩键、Low Cool=制冷低档、AC=交流电/空调按 ctx 区分；Shoes 仅英国第三轨线指受电靴，非电气化/欧陆线路的 Rail Shoe 指铁鞋/止轮器，严禁跨区强改；Headout=探出车窗视角而非出线；Feather=羽状进路表示器而非道岔；Right Away=准许发车）；'
-    '3) 软告警提示 hint（如裸留外文词、冗余英文括号或“站编组站/站港口”重复拼接）；4) 保留既有“—”连接符与 IC/NJ/TEE 等型号代码，不得无故改写；'
+    '3) 软告警提示 hint（如裸留外文词、冗余英文括号或“站编组站/站港口”重复拼接）；4) 保留既有“—”连接符与 IC/NJ/TEE 等型号代码，英铁车型保留 Class XX 编号（勿改作“XX型”），不得无故改写；'
     '5) 各国铁路行话与口语（英国 go on the slows=改走慢线而非限速、Morning driver=早上好司机而非早班司机；美铁 Wye=三角线、yard the train=带机车入场停放而非编组；德铁 form 1 of 2=命令表第1份；捷克 vlečka=专用线、manipulace=调车作业；Walkaround=绕车巡检、Introduction=介绍而非投入运营、Power Handle=牵引/主控手柄）；'
     '6) 中文语病、叠词与称谓统一（修正“发现……知识”“执行操纵操作”“站车站”“尽量尽可能”等明显病句和生硬翻译腔；Scenario 统一译作“场景”勿用“情景”；教学、目标与对话中的第二人称统一用“你”，不要混用“您”）；\n'
     '7) 防过纠硬约束：严禁翻译引擎内部枚举或蓝图标识符（如 NewEnumerator0、BP_*、Default__*）；遇到不确定的德/捷/英铁路设施缩写后缀（如 Bbf/Abzw/Üst/Bft/Awanst）应服从 terms 或保持既有准确译法，严禁凭空猜测或删除；当前译文已准确通顺时直接返回 OK，禁止无意义的同义词微调。\n'
@@ -3837,6 +3836,7 @@ def run_ai_review(
                     locked_terms=scoped_ovr_p,
                     cache_dir=dossiers_dir,
                     online=False,
+                    save_cache=False,
                 )
                 if dos.get('stations') or dos.get('terms'):
                     _rev_dossier_sys[pak_n] = fmt_dossier_fn(dos, prev_pairs=None, include_wiki=False)

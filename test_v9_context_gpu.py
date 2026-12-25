@@ -365,6 +365,45 @@ class V9ContextAndGpuTests(unittest.TestCase):
             self.assertEqual(locres.read(p), rows)
             self.assertIn(b'Sub/Key/1\x00', raw)
 
+    def test_v915_p0_class_xx_dossier_portal_and_door_release(self):
+        import text_ops
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = load_colab_engine(Path(tmp))
+            # 1) BRClass805 phrases/hints preserve Class XX and _CRITIC_CHECKS enforces it
+            self.assertIn('Class 805 Evero', ns['_PAK_HINTS']['BRClass805']['Class 805 Evero'])
+            self.assertIn('Class 323', ns['_PAK_HINTS']['BRClass805']['Class 323'])
+            for v in ns['_PAK_PHRASES']['BRClass805'].values():
+                self.assertNotIn('805 型', v)
+                self.assertNotIn('323 型', v)
+            self.assertIn('Class XX', ns['_CRITIC_CHECKS'])
+            # 2) class_xx_regressed & Door Release exemption & case-insensitive PORTAL
+            self.assertIn('class_xx_regressed', text_ops.review_regression_reasons('Class 805 Evero', 'Class 805 Evero 动车组', '805 型 Evero 动车组'))
+            self.assertNotIn('release_regressed', text_ops.review_regression_reasons('Door Release', '缓解车门', '解除车门'))
+            self.assertIn('release_regressed', text_ops.review_regression_reasons('Brake Release', '制动缓解', '制动释放'))
+            self.assertTrue(text_ops.describe_defects('Freight portal exit', '货运门户出口'))
+            # 3) UK VERIFIED does not leak into non-UK pak, strips parenthetical notes in UK, and save_cache=False preserves disk cache
+            d_dir = Path(tmp) / 'dossiers'
+            de_dos = reference_pass.build_pak_dossier(
+                'Neckartalbahn', 'de_at', ['Take the Relief Line past MOM and Pantograph check'],
+                locked_terms={'Bbf': '运行站'}, cache_dir=d_dir, online=False,
+            )
+            self.assertNotIn('Relief Line', de_dos['terms'])
+            self.assertNotIn('MOM', de_dos['terms'])
+            uk_dos = reference_pass.build_pak_dossier(
+                'BRClass805', 'uk', ['Take the Relief Line past MOM with Pantograph'],
+                locked_terms={'Evero': 'Evero'}, cache_dir=d_dir, online=False,
+            )
+            self.assertEqual(uk_dos['terms'].get('Relief Line'), '缓行线')
+            self.assertEqual(uk_dos['terms'].get('MOM'), '现场运营主管')
+            # Read-only review call (save_cache=False) with subset sources must neither shrink returned terms nor overwrite disk cache
+            before_disk = (d_dir / 'BRClass805.json').read_text(encoding='utf-8')
+            ro_dos = reference_pass.build_pak_dossier(
+                'BRClass805', 'uk', ['Evero test'],
+                locked_terms={'Evero': 'Evero'}, cache_dir=d_dir, online=False, save_cache=False,
+            )
+            self.assertEqual(ro_dos['terms'].get('Relief Line'), '缓行线')
+            self.assertEqual((d_dir / 'BRClass805.json').read_text(encoding='utf-8'), before_disk)
+
 
 if __name__ == '__main__':
     unittest.main()

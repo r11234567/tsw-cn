@@ -723,7 +723,7 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'Česká\s+Třebová', re.I), re.compile(r'捷克布杰约维采'), 'Česká Třebová 为“捷克特热博瓦”，非“捷克布杰约维采”'),
     (re.compile(r'\bleft\s+side\b', re.I), re.compile(r'^(?!.*左).*右'), '原文为左侧（left side），译文误作“右”'),
     (re.compile(r'\bright\s+side\b', re.I), re.compile(r'^(?!.*右).*左'), '原文为右侧（right side），译文误作“左”'),
-    (re.compile(r'^Class\s+\d+', re.I), re.compile(r'^车型\s*\d+'), '英国铁路 Class XX 应译为“XX 型”，禁止译为“车型 XX”'),
+    (re.compile(r'^Class\s+\d+', re.I), re.compile(r'^车型\s*\d+'), '英国铁路 Class XX 应保留“Class XX”编号，禁止译为“车型 XX”或“XX 型”'),
     (re.compile(r'\bCabin\s+Lights\s+(?:On|Off)\b', re.I), re.compile(r'车厢灯'), 'Cabin Lights 应译为“驾驶室照明”以保持与官方一致'),
     (re.compile(r'\bCross[\s-]+City\b', re.I), re.compile(r'交叉城市'), 'Cross City 为“伯明翰跨城线/跨城线”，禁止直译为“交叉城市”'),
     (re.compile(r'\bWCML\b'), re.compile(r'\bWCML\b'), 'WCML 应译为“西海岸干线”，请勿在译文中保留英文缩写 WCML'),
@@ -734,7 +734,7 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'\bSoutheastern\b(?!\s+High\s*Speed)', re.I), re.compile(r'东南高铁线'), 'Southeastern 运营商请译为“东南铁路”，勿译作“东南高铁线”'),
     (re.compile(r'^(?!.*\b(?:round[\s-]?trip|return|back\s+and\s+forth)\b).*\b(?:Drive|Operate|Take|Run)\b[^\n]*\bbetween\b[^\n]*\band\b', re.I), re.compile(r'往返(?:于)?'), '驾驶任务的 between A and B 优先译为“在 A 与 B 之间运行”（以兼容双向复用描述，避免写反；也可视语境译“从 A 开往 B”），禁止译作“往返于/往返……之间”'),
     (re.compile(r'.+'), re.compile(r'往返(?!于)[^，。；！？\n]{2,30}之间'), '漏字语病：禁止写成“往返……之间”，between A and B 请改用“在 A 与 B 之间运行”'),
-    (re.compile(r'\b(?:Freightliner|Colas|GBRf|GB\s+Railfreight|DRS|EWS|DB|Avanti|Southeastern|GWR|LNER|Northern|Southern|CrossCountry|WMT|WMR|EMR|TPE)\b', re.I), re.compile(r'(?:福莱特莱纳|Freightliner|科拉斯铁路|GBRf|DRS|EWS|德铁|阿万蒂西海岸|东南铁路|大西铁路|北方列车|南方铁路|越野铁路|西米德兰铁路|东米德兰铁路|奔宁快线)\s*英铁\s*\d+'), '私营运营商不得与国铁“英铁”叠写，请直接写“运营商 + 型号 + 型机车/动车组”'),
+    (re.compile(r'\b(?:Freightliner|Colas|GBRf|GB\s+Railfreight|DRS|EWS|DB|Avanti|Southeastern|GWR|LNER|Northern|Southern|CrossCountry|WMT|WMR|EMR|TPE)\b', re.I), re.compile(r'(?:福莱特莱纳|Freightliner|科拉斯铁路|GBRf|DRS|EWS|德铁|阿万蒂西海岸|东南铁路|大西铁路|北方列车|南方铁路|越野铁路|西米德兰铁路|东米德兰铁路|奔宁快线)\s*英铁\s*\d+'), '私营运营商不得与国铁“英铁”叠写，请直接写“运营商 + Class XX 机车/动车组”'),
     (re.compile(r'\bspecial\s+service\b', re.I), re.compile(r'特殊(?:列车|班次|服务)'), 'special service（德文 Sonderzug）应译为“专列”，勿直译为“特殊列车/特殊服务”'),
     (re.compile(r'\bR\.M\.T\.', re.I), re.compile(r'\bR\.M\.T\.'), 'R.M.T. 为皇家邮政货运站（Royal Mail Terminal），请译作“皇家邮政货运站”，勿保留 R.M.T. 或硬加“站”'),
     (re.compile(r'\bECS\s+service\b', re.I), re.compile(r'空车转线|空客车底(?:服务|转线)'), 'ECS service（Leerzug）应译为“空车回送列车”或“回送空车”，勿译作“空车转线列车/空客车底服务”'),
@@ -767,7 +767,7 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'\bintermodal\b', re.I), re.compile(r'空陆联运'), 'intermodal 为铁路“多式联运”，勿译作“空陆联运”'),
     (re.compile(r'\bStatics?\b'), re.compile(r'统计'), '铁路编组中的 Statics 指“静态编组”，非“统计”'),
     (re.compile(r'\bPower/Brake\b', re.I), re.compile(r'功率/制动'), 'Power/Brake 应译作“牵引/制动”，勿直译为“功率/制动”'),
-    (re.compile(r'\bPORTAL\b'), re.compile(r'传送门|门户'), '铁路地图中的 PORTAL 指区外“入口/地图边界”，勿译作“传送门/门户”'),
+    (re.compile(r'\bPORTAL\b', re.I), re.compile(r'传送门|门户'), '铁路地图中的 PORTAL 指区外“入口/地图边界”，勿译作“传送门/门户”'),
     (re.compile(r'\bGBRf\b', re.I), re.compile(r'英铁'), 'GBRf 为英国私营货运公司简称，请原样保留 GBRf，勿译作“英铁”'),
     (re.compile(r'\bbrakes?\b', re.I), re.compile(r'刹车'), '铁路制动统一译为“制动”，勿口语化译为“刹车”'),
     (re.compile(r'\b(?:throttle|gas)\b', re.I), re.compile(r'油门'), '铁路牵引统一译为“牵引/牵引手柄”，勿译作“油门”'),
@@ -831,7 +831,7 @@ _REASON_HINTS = {
     'inline_untranslated': '中文句子中夹杂未翻译的普通英文单词',
     'bare_foreign_word': '中文译文中裸留未翻译的外文词（请全部译为自然纯中文，不要附加英文括号注释）',
     'unsolicited_paren_gloss': '原文不含括号，请删除站名/地名/运营商后冗余的英文括号注释，直接输出自然纯中文',
-    'awkward_vehicle_card': '车型牌卡语序生硬（须用“运营商中文+涂装中文+型号+型机车/动车组”，若代号冷门可原样保留英文型号如 Class 375/3 SEB）',
+    'awkward_vehicle_card': '车型牌卡语序生硬（英铁须保留 Class XX，如“运营商中文+涂装中文+Class XX 机车/动车组”；非英铁用“运营商中文+涂装中文+型号+型机车/动车组”）',
     'inconsistent_oebb': 'ÖBB 请统一译为“奥铁”，勿混用“奥地利联邦铁路”或半截保留 ÖBB',
     'untranslated_foreign_place': '中文译文中裸留未翻译的外文地名或带变音符外文词（请直接完整汉化，不要保留外文原文或追加英文括号）',
     'sentence_dropped': '英文包含多句但中文译文明显漏翻整句',
@@ -1615,12 +1615,14 @@ def review_regression_reasons(
         new_viol = set(find_glossary_violations(source, new_zh, terms))
         if new_viol - old_viol:
             reasons.append('glossary_regressed')
-    if re.search(r'\brelease\b', source, re.I) and '缓解' in old_zh and '缓解' not in new_zh and re.search(r'松开|释放|解除', new_zh):
+    if re.search(r'\brelease\b', source, re.I) and not _DOOR_RELEASE_EXEMPT_RE.search(source) and '缓解' in old_zh and '缓解' not in new_zh and re.search(r'松开|释放|解除', new_zh):
         reasons.append('release_regressed')
     if re.search(r'\brelease\s+valve\b', source, re.I) and '缓解阀' in old_zh and '排放阀' in new_zh:
         reasons.append('release_valve_regressed')
     if re.search(r'\bMCB\b', source) and '断路器' in old_zh and '主断路器' in new_zh and '主断路器' not in old_zh:
         reasons.append('mcb_regressed')
+    if re.search(r'\bClass\s+\d{2,3}\b', source, re.I) and re.search(r'\bClass\s+\d{2,3}\b', old_zh, re.I) and not re.search(r'\bClass\s+\d{2,3}\b', new_zh, re.I):
+        reasons.append('class_xx_regressed')
     if re.search(r'\breverser\b', source, re.I) and '反向器' in old_zh and '换向器' in new_zh:
         reasons.append('reverser_regressed')
     if re.search(r'\bcab\b', source, re.I) and '驾驶室' in old_zh and '司机室' in new_zh:

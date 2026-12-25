@@ -524,6 +524,7 @@ def build_pak_dossier(
     online: bool = False,
     limit: int = 12,
     get=None,
+    save_cache: bool = True,
 ) -> dict:
     """Build or load a per-pak terminology & background dossier (with optional Wikipedia lookup)."""
     import requests
@@ -551,10 +552,14 @@ def build_pak_dossier(
             continue
         wiki_notes[k] = {**v, 'title': clean_title, 'summary': clean_sum, 'snippet': clean_sum}
 
-    # Filter locked_terms + VERIFIED strictly to terms that actually hit this pak's texts, ranked by frequency
+    # Filter locked_terms + UK-only VERIFIED strictly to terms that actually hit this pak's texts, ranked by frequency
+    region_l = (region or '').lower()
     term_pool: dict[str, tuple[str, str]] = {}
-    for orig_k, val in VERIFIED.items():
-        term_pool[orig_k.casefold()] = (orig_k, val[0])
+    if region_l == 'uk':
+        for orig_k, val in VERIFIED.items():
+            clean_val = re.sub(r'[（(][^（）()]*[）)]$', '', val[0]).strip()
+            if clean_val:
+                term_pool[orig_k.casefold()] = (orig_k, clean_val)
     if locked_terms:
         for k, v in locked_terms.items():
             if k and v:
@@ -566,7 +571,6 @@ def build_pak_dossier(
     term_hits: Counter = Counter()
     term_val: dict[str, str] = {}
     # Strict query whitelist: only facility proper nouns, foreign diacritic words, and non-English rail abbreviations
-    region_l = (region or '').lower()
     allow_acronym_lookup = region_l in ('de_at', 'cz', 'fr')
     cand_counts: Counter = Counter()
     for src in sources:
@@ -586,6 +590,11 @@ def build_pak_dossier(
                     cand_counts[tok] += 1
 
     terms_out: dict[str, str] = {k: term_val[k] for k, _ in term_hits.most_common(60)}
+    if not save_cache and isinstance(cached.get('terms'), dict):
+        # Read-only callers (e.g. Pass-2 review) preserve full cached pak terms instead of shrinking to candidate subset
+        merged_terms = dict(cached['terms'])
+        merged_terms.update(terms_out)
+        terms_out = dict(list(merged_terms.items())[:60])
     known_terms_cf = {k.casefold() for k in term_pool}
 
     budget = max(0, min(20, int(limit))) if online else 0
@@ -622,7 +631,7 @@ def build_pak_dossier(
         'terms': terms_out,
         'wiki_notes': {k: v for k, v in list(wiki_notes.items())[:15]},
     }
-    if dossier_path is not None:
+    if dossier_path is not None and save_cache:
         try:
             dossier_path.parent.mkdir(parents=True, exist_ok=True)
             dossier_path.write_text(json.dumps(dossier, ensure_ascii=False, indent=2) + '\n', encoding='utf8')
