@@ -56,7 +56,7 @@ AI_REVIEW_MIN_WORDS = 8        # 'prose' 模式下进入二审的最少英文词
 AI_REVIEW_BATCH_ROWS = 4       # 二审每批条数（配合 low 思考防止长思考截断）
 GEMMA_REVIEW_SLOTS = 6         # 31B 二审独立并发上限，启动显存不足逐路回退
 GEMMA_FAST_REVIEW = True       # 31B 紧凑输出（与 low 思考兼容）：合格项只返 ["OK"]，仅修订项返完整译文，省 70% 输出 token
-GEMMA_REVIEW_BATCH_ROWS = 8    # 紧凑审校每批上限（8条摊薄思考预算且长句自动提前分批）
+GEMMA_REVIEW_BATCH_ROWS = 10   # 紧凑审校每批上限（10条摊薄 512 思考预算且长句自动提前分批）
 AI_REVIEW_REASONING_EFFORT = 'low'  # 'low'(推荐: 保留思考+紧凑输出) | 'off'(关闭思考二审)
 AI_REVIEW_REASONING_BUDGET = 512    # llama-server 原生思考硬上限（防个别条目死循环，仅二审会开启思考）
 AI_REVIEW_TEMPERATURE = 0.6    # 二审低思考推荐温度
@@ -3275,7 +3275,7 @@ SYSTEM_CRITIC = _CRITIC_CHECKS + (
 _FAST_CRITIC = _CRITIC_CHECKS + (
     '逐条独立核对每个 id。仅输出一个 JSON 对象（如 {"0":["OK"],"1":["修正后简体中文","简短原因"]}），键为 id 字符串，不得漏项、合并或调换。'
     '当前译文准确通顺即返回 ["OK"]。当存在错译、漏译、行话/口语直译、明显病句/叠词、人称“您”混用或违背术语/语境时返回 ["完整修正译文","简短原因"]，'
-    '禁用半角双引号，原样保留 ⟦T数字⟧。不要重复输出已通过的译文。'
+    '思考时仅聚焦疑似错译/术语问题，明显无误项一笔带过；禁用半角双引号，原样保留 ⟦T数字⟧。不要重复输出已通过的译文。'
 )
 
 
@@ -3363,7 +3363,7 @@ def llm_review_batch(
         chat_kwargs = {'enable_thinking': True} if 'gemma' in model_name.lower() else {'enable_thinking': True, 'reasoning_effort': effort}
         temp = float(globals().get('AI_REVIEW_TEMPERATURE', 0.6)) if temperature is None else temperature
         tp = float(globals().get('AI_REVIEW_TOP_P', 0.95)) if top_p is None else top_p
-        max_toks = 3200
+        max_toks = 1600 if compact else 3200
     else:
         chat_kwargs = {'enable_thinking': False}
         temp = 0.15 if temperature is None else temperature
@@ -3683,7 +3683,7 @@ def run_ai_review(
                and globals().get('RESPONSE_FORMAT_MODE', 'llama.cpp') == 'llama.cpp'
                and 'gemma-4-31b' in model_name.lower())
     if compact and batch_rows is None:
-        max_fast_batch = 6 if r_thinking_on else 8
+        max_fast_batch = 10
         r_batch = max(1, min(max_fast_batch, int(globals().get('GEMMA_REVIEW_BATCH_ROWS', max_fast_batch))))
     r_skip = bool(globals().get('AI_REVIEW_SKIP_DONE', True) if skip_done is None else skip_done)
     effective_reuse = bool(globals().get('REUSE_DRIVE_TM', True)) if reuse_drive_tm is None else reuse_drive_tm
@@ -3834,7 +3834,7 @@ def run_ai_review(
             return (region, pak_name, role, clustering_stem_key(src), src.lower())
 
         batches = list(make_batches(sorted(candidates, key=_rev_sort_key), _rev_row, r_batch,
-                                    max_chars=1800 if compact else 1400))
+                                    max_chars=2400 if compact else 1400))
         try:
             if r_thinking_on and batches:
                 _rev_worker(batches[0])
