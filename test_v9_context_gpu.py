@@ -556,6 +556,35 @@ class V9ContextAndGpuTests(unittest.TestCase):
         self.assertIn("'/dlc/trainingcenter/' in low", src)
         self.assertIn("host_candidates.sort(key=lambda item: (0 if _is_base_training_center(item[1]) else 1, item[0], item[1]))", src)
 
+    def test_v923_guardrail_false_positives_and_false_negatives(self):
+        import text_ops
+        # 1) CJK-adjacent English tokens must NOT trigger false positives due to Python \b
+        self.assertEqual(text_ops.hard_rejection_reasons('5A01 London - Reading [AI]', '5A01 伦敦—雷丁 [AI列车]'), [])
+        self.assertEqual(
+            text_ops.review_regression_reasons('Drive the Class 805 train', '驾驶 Class 805 动车组', '驾驶Class 805动车组'),
+            [],
+        )
+        # 2) Czech Class 750/843/043 exempted in Pass-2 review_regression_reasons too
+        self.assertEqual(
+            text_ops.review_regression_reasons('Board the Class 750 locomotive', '登上 Class 750 机车', '登上 750 型机车'),
+            [],
+        )
+        self.assertIn(
+            'class_xx_regressed',
+            text_ops.review_regression_reasons('Drive the Class 805 train', '驾驶 Class 805 动车组', '驾驶 805 型动车组'),
+        )
+        # 3) Button/pedal/switch release exempted from release_regressed
+        self.assertEqual(
+            text_ops.review_regression_reasons('Press and release the AWS button', '按下并缓解 AWS 按钮', '按下并松开 AWS 按钮'),
+            [],
+        )
+        # 4) False negatives closed: 集电弓 & Class 805 -> 805 级 / 805 系列
+        self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons('Raise the pantograph', '升起集电弓'))
+        self.assertIn('class_xx_mistranslated', text_ops.hard_rejection_reasons('Drive the Class 805 train', '驾驶 805 级动车组'))
+        self.assertIn('class_xx_mistranslated', text_ops.hard_rejection_reasons('Drive the Class 805 train', '驾驶 805 系列动车组'))
+        # 5) Japanese station names with 和 (浦和/昭和/etc.) pass mode='station'
+        self.assertEqual(text_ops.hard_rejection_reasons('Urawa Station', '浦和站', mode='station'), [])
+
 
 if __name__ == '__main__':
     unittest.main()

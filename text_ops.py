@@ -832,6 +832,7 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'^Junction$', re.I), re.compile(r'接线盒'), '铁路线路术语 Junction 应译作“道岔”，严禁译作电工“接线盒”'),
     (re.compile(r'^Service\s+\{(?:%|Service)\}$', re.I), re.compile(r'服务'), '制动档位 Service {%}/{Service} 应译作“常用制动”，严禁译作“服务”'),
     (re.compile(r'\bTMD\b', re.I), re.compile(r'机车维修车库'), '英国铁路 TMD（Traction Maintenance Depot）请统一译作“机务检修段”，勿译作“机车维修车库”'),
+    (re.compile(r'\bpantographs?\b', re.I), re.compile(r'集电弓'), 'Pantograph 请与大陆铁路规范一致统一译作“受电弓”，禁用“集电弓”'),
     (re.compile(r'.+'), re.compile(r'制动[—\-/]?制动|站台站台|站车站|手柄手柄|执行操纵操作|进行操纵操作|尽量尽可能|发现[^，。；！？\n]{0,12}知识|厕所盥洗室|列车列车长|总风管风管|调车车辆|尽在在'), '译文出现重复词根或明显中文病句（如“站车站/手柄手柄/厕所盥洗室/总风管风管/尽在在”），请改写为自然通顺的简体中文'),
 ]
 
@@ -949,9 +950,9 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
         if re.search(r'\s+and\s+',ss,re.I) and not re.search(r'和|与|及|、|&',zs):
             reasons.append('station_pair_dropped')
         if ('和' in zs and not re.search(r'\band\b|&|[/+]',ss,re.I)
-                and not re.search(r'和平|和谐|和歌山|和泉|和田|大和',zs)):
+                and not re.search(r'和平|和谐|和歌山|和泉|和田|大和|浦和|昭和|宇和|十和田|仁和',zs)):
             reasons.append('station_pair_added')
-        if (re.search(r'\b(?:Part|Pt\.?)\s*\d+',zs,re.I)
+        if (re.search(r'(?<![A-Za-z0-9])(?:Part|Pt\.?)\s*\d+',zs,re.I)
                 or re.search(r'[a-z]{3,}', re.sub(r'[(（][^()（）]+[)）]', '', zs))):
             reasons.append('inline_untranslated')
 
@@ -1038,7 +1039,7 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
     if (
         (re.search(r'\[\s*(?:Empty|Unloaded)\s*\]', ss, re.I) and not re.search(r'空载|空车|空驶|空编组|Empty|Unloaded', zs, re.I))
         or (re.search(r'\[\s*Loaded\s*\]', ss, re.I) and not re.search(r'满载|载客|载货|满员|重车|运营|Loaded|[\[［]\s*装载(?=[^\s\]］])', zs, re.I))
-        or (re.search(r'\[\s*AI\s*\]', ss, re.I) and not re.search(r'\bAI\b', zs, re.I))
+        or (re.search(r'\[\s*AI\s*\]', ss, re.I) and not re.search(r'(?<![A-Za-z0-9])AI(?![A-Za-z0-9])', zs, re.I))
         or (re.search(r'\[\s*Light\s*\]', ss, re.I) and not re.search(r'单机|轻机|Light', zs, re.I))
     ):
         reasons.append('tag_dropped')
@@ -1048,14 +1049,13 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
             reasons.append('domain_mistranslation')
             break
 
-    _NON_UK_CLASS_NUMS = {'750', '843', '043'}
     for m_cls in re.finditer(r'\bClass\s+(\d{2,3}(?:/\d+)?)\b', ss, re.I):
         cls_num = m_cls.group(1)
         if cls_num.split('/', 1)[0] in _NON_UK_CLASS_NUMS:
             continue
         if (
-            not re.search(rf'\bClass\s*{re.escape(cls_num)}\b', zs, re.I)
-            and re.search(rf'(?:(?<!\d){re.escape(cls_num)}\s*型|车型\s*{re.escape(cls_num)}(?!\d))', zs)
+            not re.search(rf'(?<![A-Za-z0-9])Class\s*{re.escape(cls_num)}(?![A-Za-z0-9])', zs, re.I)
+            and re.search(rf'(?:(?<!\d){re.escape(cls_num)}\s*(?:型|级|系列)|车型\s*{re.escape(cls_num)}(?!\d))', zs)
         ):
             reasons.append('class_xx_mistranslated')
             break
@@ -1682,8 +1682,14 @@ def review_regression_reasons(
         reasons.append('release_valve_regressed')
     if re.search(r'\bMCB\b', source) and '断路器' in old_zh and '主断路器' in new_zh and '主断路器' not in old_zh:
         reasons.append('mcb_regressed')
-    if re.search(r'\bClass\s+\d{2,3}\b', source, re.I) and re.search(r'\bClass\s+\d{2,3}\b', old_zh, re.I) and not re.search(r'\bClass\s+\d{2,3}\b', new_zh, re.I):
-        reasons.append('class_xx_regressed')
+    for m_cls in re.finditer(r'\bClass\s+(\d{2,3}(?:/\d+)?)\b', source, re.I):
+        cls_num = m_cls.group(1)
+        if cls_num.split('/', 1)[0] in _NON_UK_CLASS_NUMS:
+            continue
+        cls_pat = re.compile(rf'(?<![A-Za-z0-9])Class\s*{re.escape(cls_num)}(?![A-Za-z0-9])', re.I)
+        if cls_pat.search(old_zh) and not cls_pat.search(new_zh):
+            reasons.append('class_xx_regressed')
+            break
     if re.search(r'\breverser\b', source, re.I) and '反向器' in old_zh and '换向器' in new_zh:
         reasons.append('reverser_regressed')
     if re.search(r'\bcab\b', source, re.I) and '驾驶室' in old_zh and '司机室' in new_zh:
@@ -1713,7 +1719,12 @@ _INTRA_ROUTE_TERM_FAMILIES: list[tuple[str, re.Pattern, tuple[str, ...]]] = [
     ('Cab', re.compile(r'\bcab\b', re.I), ('驾驶室', '司机室')),
     ('Portal', re.compile(r'\bportal\b', re.I), ('入口', '地图边界', '传送门', '传送点', '门户')),
 ]
-_DOOR_RELEASE_EXEMPT_RE = re.compile(r'\bdoors?\s+release\b|\brelease\b[^\n]{0,20}\bdoors?\b', re.I)
+_NON_UK_CLASS_NUMS = {'750', '843', '043'}
+_DOOR_RELEASE_EXEMPT_RE = re.compile(
+    r'\b(?:doors?|buttons?|pedals?|switch(?:es)?|keys?|horns?|triggers?|pzb)\s+release\b'
+    r'|\brelease\b[^\n]{0,24}\b(?:doors?|buttons?|pedals?|switch(?:es)?|keys?|horns?|triggers?|pzb)\b',
+    re.I,
+)
 
 
 def normalize_service_emdash(source: str, target: str) -> str:
