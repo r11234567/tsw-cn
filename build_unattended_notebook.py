@@ -41,6 +41,7 @@ def _patch_config_for_unattended(cfg_src: str) -> str:
     UNATTENDED_MAX_HEAL_ROUNDS = 4         # 翻译补漏最多自动循环轮数
     UNATTENDED_MAX_RECOVERIES = 2          # 单阶段报错最多自动自愈重试次数
     UNATTENDED_STUBBORN_FALLBACK_MAX = 50  # 仅在连续两轮零进展确认顽固、且残留 <= 此上限时允许 fallback 打包
+    UNATTENDED_BROWSER_DOWNLOAD = False    # 挂机模式默认关闭浏览器异步下载（避免与销毁 Runtime 竞争或断连卡住；成品已完整归档至 Drive）
     UNATTENDED_AUTO_UNASSIGN = True        # 跑完或最终硬报错后自动销毁 Colab Runtime（防空烧 CU）
     UNATTENDED_UNASSIGN_FLUSH_SEC = 15     # 销毁前等待 Drive 刷盘同步的秒数
     UNATTENDED_RELEASE_PREFIX = 'v933-full-auto'  # Drive 归档目录前缀: MyDrive/TSW7-LocStudio/releases/<前缀>-<时间戳>/
@@ -60,6 +61,8 @@ _RELEASE_DIR = WORK_ROOT / 'releases' / f'{UNATTENDED_RELEASE_PREFIX}-{_RUN_TS}'
 _RELEASE_DIR.mkdir(parents=True, exist_ok=True)
 _RECOVERY_LOG: list[str] = []
 _HARD_ERROR: BaseException | None = None
+_FORCED_SLOTS_CAP: int | None = None
+FORCED_REVIEW_SLOTS_CAP: int | None = None
 
 
 def _log_event(msg: str):
@@ -104,27 +107,34 @@ def _capture_snapshot() -> str:
 def _repair_corrupt_jsonl_files() -> int:
     backup_dir = LIB_DIR / f'auto_recovery_{_RUN_TS}'
     repaired_lines = 0
-    for p in (AI_TM_PATH, STATION_TM_PATH, TEMPLATE_TM_PATH, AI_REVIEW_DONE_PATH, AI_POLISH_DONE_PATH):
-        if not p.is_file():
-            continue
-        raw_bytes = p.read_bytes()
-        good_lines: list[bytes] = []
-        bad = 0
-        for raw_line in raw_bytes.splitlines():
-            if not raw_line.strip():
+    with _DRIVE_SYNC_LOCK:
+        targets: list[Path] = []
+        for base_p in (AI_TM_PATH, STATION_TM_PATH, TEMPLATE_TM_PATH, AI_REVIEW_DONE_PATH, AI_POLISH_DONE_PATH):
+            targets.append(base_p)
+            spool = _tm_spool_path(base_p)
+            targets.append(spool)
+            targets.append(spool.with_suffix(spool.suffix + '.flushing'))
+        for p in targets:
+            if not p.is_file():
                 continue
-            try:
-                txt = raw_line.decode('utf-8')
-                json.loads(txt)
-                good_lines.append(raw_line)
-            except Exception:
-                bad += 1
-        if bad > 0:
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(p, backup_dir / p.name)
-            p.write_bytes((b'\n'.join(good_lines) + b'\n') if good_lines else b'')
-            repaired_lines += bad
-            _log_event(f'[自愈] 已备份并修复 {p.name}，剔除损坏行 {bad} 行（备份目录: {backup_dir.name}）')
+            raw_bytes = p.read_bytes()
+            good_lines: list[bytes] = []
+            bad = 0
+            for raw_line in raw_bytes.splitlines():
+                if not raw_line.strip():
+                    continue
+                try:
+                    txt = raw_line.decode('utf-8')
+                    json.loads(txt)
+                    good_lines.append(raw_line)
+                except Exception:
+                    bad += 1
+            if bad > 0:
+                backup_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(p, backup_dir / p.name)
+                p.write_bytes((b'\n'.join(good_lines) + b'\n') if good_lines else b'')
+                repaired_lines += bad
+                _log_event(f'[自愈] 已在锁内备份并修复 {p.name}，剔除损坏行 {bad} 行（备份目录: {backup_dir.name}）')
     return repaired_lines
 
 
@@ -183,18 +193,21 @@ def _decide_recovery(stage: str, exc: BaseException, exc_text: str) -> tuple[str
 
 
 def _apply_recovery(action: str):
-    global PARALLEL_SLOTS, GEMMA_REVIEW_SLOTS, active_slots, chosen
+    global PARALLEL_SLOTS, GEMMA_REVIEW_SLOTS, active_slots, chosen, _FORCED_SLOTS_CAP, FORCED_REVIEW_SLOTS_CAP
     if action == 'REPAIR_JSONL':
         _repair_corrupt_jsonl_files()
         stop_server()
         time.sleep(3)
     elif action == 'LOWER_SLOTS':
+        cur_active = int(globals().get('active_slots') or _FORCED_SLOTS_CAP or PARALLEL_SLOTS)
+        new_cap = max(1, cur_active // 2)
         stop_server()
-        PARALLEL_SLOTS = max(1, int(PARALLEL_SLOTS) // 2)
-        GEMMA_REVIEW_SLOTS = max(1, int(GEMMA_REVIEW_SLOTS) // 2)
-        if 'active_slots' in globals() and active_slots:
-            active_slots = max(1, int(active_slots) // 2)
-        _log_event(f'[自愈] 已下调并发上限: PARALLEL_SLOTS={PARALLEL_SLOTS}, GEMMA_REVIEW_SLOTS={GEMMA_REVIEW_SLOTS}')
+        _FORCED_SLOTS_CAP = new_cap
+        FORCED_REVIEW_SLOTS_CAP = new_cap
+        PARALLEL_SLOTS = min(int(PARALLEL_SLOTS), new_cap)
+        GEMMA_REVIEW_SLOTS = min(int(GEMMA_REVIEW_SLOTS), new_cap)
+        active_slots = new_cap
+        _log_event(f'[自愈] 已锁定并发上限为 {new_cap}（原 active_slots={cur_active}），重启服务生效')
         time.sleep(5)
     elif action == 'RETRY_SAME':
         stop_server()
@@ -224,7 +237,7 @@ def _run_stage_with_recovery(stage_name: str, fn):
 def _do_translate_pass():
     global chosen, active_slots
     if globals().get('serving_model') != MODEL or globals().get('server') is None or server.poll() is not None:
-        chosen, active_slots = start_llama_server(MODEL, reasoning_effort='off')
+        chosen, active_slots = start_llama_server(MODEL, parallel_slots=_FORCED_SLOTS_CAP, reasoning_effort='off')
     reset_stop_signal()
     with InferenceMeter():
         return run_audit_and_repair(
@@ -255,7 +268,6 @@ try:
 
     # --- 阶段 1：一译 + 自动补漏循环 ---
     confirmed_stubborn = False
-    prev_rem: int | None = None
     stall_rounds = 0
 
     for heal_round in range(1, UNATTENDED_MAX_HEAL_ROUNDS + 1):
@@ -271,7 +283,7 @@ try:
         if rem_after == 0:
             _log_event('[一译完成] 所有条目已全部补齐。')
             break
-        if prev_rem is not None and rem_after >= prev_rem:
+        if rem_after >= rem_before:
             stall_rounds += 1
             _log_event(f'[补漏停滞] 连续停滞第 {stall_rounds} 轮（剩余 {rem_after:,} 条无减少）')
             if stall_rounds >= 2:
@@ -280,7 +292,6 @@ try:
                 break
         else:
             stall_rounds = 0
-        prev_rem = rem_after
 
     # --- 阶段 2：Gemma 4 31B 异构二审 + Pass-2b 长段去翻译腔润色 ---
     _log_event('[二审/润色] 开始执行 Gemma 4 31B 高危审校与长段叙事润色...')
@@ -338,7 +349,7 @@ try:
             shutil.copy2(p, dst)
             archived_files.append(f'{dst.name} ({dst.stat().st_size / (1024 * 1024):.2f} MB)')
 
-    for aux_name in ('fallback.csv', 'ai_review_changes.csv', 'failure_events.jsonl', 'term_research.csv'):
+    for aux_name in ('fallback.csv', 'ai_review_changes.csv', 'ai_polish_changes.csv', 'failure_events.jsonl', 'term_research.csv'):
         aux_src = OUTPUT_DIR / aux_name
         if aux_src.is_file():
             shutil.copy2(aux_src, _RELEASE_DIR / aux_name)
@@ -363,7 +374,7 @@ try:
     (_RELEASE_DIR / 'RUN_SUMMARY.md').write_text(summary_md, encoding='utf-8')
     _log_event(f'[归档完成] 已备份 {len(archived_files)} 个成品与报告至 {_RELEASE_DIR}')
 
-    if IN_COLAB:
+    if IN_COLAB and UNATTENDED_BROWSER_DOWNLOAD:
         for p in outputs:
             try:
                 files.download(str(p))

@@ -774,6 +774,7 @@ def flush_jsonl_tm(path: Path | None = None) -> None:
                 globals().get('STATION_TM_PATH'),
                 globals().get('TEMPLATE_TM_PATH'),
                 globals().get('AI_REVIEW_DONE_PATH'),
+                globals().get('AI_POLISH_DONE_PATH'),
             ):
                 if isinstance(p, Path):
                     seen[p] = None
@@ -5222,10 +5223,15 @@ def run_secondary_review(data, progress):
     critic = AI_REVIEW_MODEL if AI_REVIEW_MODEL not in ('same', '') else MODEL
     print(f'待审 {len(ids):,} 条 | 待长段润色 {len(polish_ids):,} 条 | {critic}')
     if globals().get('serving_model') != critic or globals().get('server') is None or server.poll() is not None:
+        _forced_rev = globals().get('FORCED_REVIEW_SLOTS_CAP')
         slots = (
-            None
-            if (critic == 'gemma4-31b' and globals().get('ACTIVE_GPU_TIER') in ('G4', 'A100'))
-            else (globals().get('GEMMA_REVIEW_SLOTS', 6) if critic == 'gemma4-31b' else None)
+            int(_forced_rev)
+            if _forced_rev is not None
+            else (
+                None
+                if (critic == 'gemma4-31b' and globals().get('ACTIVE_GPU_TIER') in ('G4', 'A100'))
+                else (globals().get('GEMMA_REVIEW_SLOTS', 6) if critic == 'gemma4-31b' else None)
+            )
         )
         chosen, active_slots = start_llama_server(critic, parallel_slots=slots, reasoning_effort=AI_REVIEW_REASONING_EFFORT)
     res = None
