@@ -1442,6 +1442,29 @@ class V9ContextAndGpuTests(unittest.TestCase):
         self.assertEqual(cz_l3.get('Zadna sit'), '无网络信号')
         self.assertEqual(cz_l3.get('Žádná síť'), '无网络信号')
 
+        # 5) Station One locked in L1, EMT Class 43 + Mk3 deterministic formation, wagon train rule, and twenty->20 pass
+        l1 = json.loads((ROOT / 'dictionaries' / 'L1_global.json').read_text(encoding='utf-8'))
+        self.assertEqual(l1.get('Station One'), '一号站')
+        uk_l2 = json.loads((ROOT / 'dictionaries' / 'L2_region' / 'uk.json').read_text(encoding='utf-8'))
+        self.assertEqual(
+            text_ops.try_compose_formation('EMT Class 43 + Mk3 Coaches x6 [Loaded]', uk_l2),
+            '东米德兰兹列车 Class 43 高速列车 + Mk3 客车 ×6 [载客]',
+        )
+        self.assertIn(
+            'domain_mistranslation',
+            text_ops.hard_rejection_reasons(
+                'Drive an 18 empty JNA wagon train from Toton to Leicester.',
+                '驾驶一列由 18 节 JNA 空车组成的货车列车，从托顿开往莱斯特。',
+            ),
+        )
+        self.assertEqual(
+            text_ops.hard_rejection_reasons(
+                'The Freightliner Class 70 fleet consists of twenty locomotives built by General Electric in Erie, Pennsylvania, USA between 2009 and 2012. After construction, the locomotives were shipped across the Atlantic to Newport Docks in South Wales.',
+                '福莱特莱纳 Class 70 机车队由 20 台机车组成，于 2009 年至 2012 年间由通用电气在美国宾夕法尼亚州伊利制造。完工后，这些机车跨越大西洋运抵南威尔士的纽波特码头。',
+            ),
+            [],
+        )
+
 
 if __name__ == '__main__':
     unittest.main()
