@@ -168,6 +168,7 @@ def infer_region(pak: str) -> str:
 # --- 100% 确定性 CPU 规则预审 ---
 _TOKEN_RE = re.compile(r'\\{[A-Za-z0-9_]+\\}|%(?:\\d+\\$)?[sdif]|</?\\s*[A-Za-z][^<>]{0,40}>|</>')
 _EN_WORD_RE = re.compile(r'[A-Za-z]{3,}')
+_SHORT_EN_WORD_RE = re.compile(r'^(?:on|up|go|no|ok|in|to)(?:\\s+(?:on|up|go|no|ok|in|to))*[.!?]?$', re.I)
 _SPEED_MPH_RE = re.compile(r'\\b(\\d+(?:\\.\\d+)?)\\s*mph\\b', re.I)
 _SPEED_KMH_RE = re.compile(r'\\b(\\d+(?:\\.\\d+)?)\\s*km/h\\b', re.I)
 _ZH_KMH_RE = re.compile(r'(\\d+(?:\\.\\d+)?)\\s*(?:公里/小时|千米/小时|km/h)', re.I)
@@ -219,7 +220,7 @@ def _prescreen_row(en: str, de: str, zh: str, zh_status: str) -> tuple[str, str,
         return ('keep', '', '', 'empty_or_time')
     if zh_status == 'missing':
         en_no_tok = _TOKEN_RE.sub('', en_s).strip()
-        if not _EN_WORD_RE.search(en_no_tok):
+        if not _EN_WORD_RE.search(en_no_tok) and not _SHORT_EN_WORD_RE.match(en_no_tok):
             return ('keep', '', '', 'non_translatable')
         return ('retranslate', '', '', 'missing_zh')
     if zh_status == 'untranslated_no_han':

@@ -660,18 +660,19 @@ def main(argv=None):
                     if str(p).strip():
                         overhaul_targets.append(str(p).strip().lower())
                 for item in raw_audit.get('keys', ()):
-                    pk = str(item.get('pak', '')).strip()
+                    pk = str(item.get('pak', '')).strip().removeprefix('TS2Prototype-WindowsNoEditor-')
                     sl = _to_zh_slot(str(item.get('slot', '')))
                     lk = str(item.get('loc_key', '')).strip()
                     if pk and sl and lk:
                         audit_retranslate_exact.add((pk, sl, lk))
             elif isinstance(raw_audit, dict):
                 for pk, items in raw_audit.items():
+                    pk_clean = str(pk).strip().removeprefix('TS2Prototype-WindowsNoEditor-')
                     for item in (items or ()):
                         sl = _to_zh_slot(str(item.get('slot', '')))
                         lk = str(item.get('loc_key', '')).strip()
-                        if pk and sl and lk:
-                            audit_retranslate_exact.add((str(pk).strip(), sl, lk))
+                        if pk_clean and sl and lk:
+                            audit_retranslate_exact.add((pk_clean, sl, lk))
             print(f'[官中审计重翻] 加载精准重翻键 {len(audit_retranslate_exact):,} 个，整包重翻目标 {len(set(overhaul_targets))} 个', flush=True)
 
         def _matches_overhaul(pak_name: str, pak_stem: str) -> bool:
