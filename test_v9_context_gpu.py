@@ -1266,6 +1266,132 @@ class V9ContextAndGpuTests(unittest.TestCase):
         restored = text_ops.unmask_protected(masked.replace('1 car (loaded)', '1 节车厢（满载）').replace('cars (loaded)', '节车厢（满载）'), saved)
         self.assertEqual(restored, '{0}|plural(one=1 节车厢（满载）,other={0} 节车厢（满载）)')
 
+    def test_v932_long_prose_polish_selection_and_e2e_writeback(self):
+        """Pass-2b long-prose polish: anti-translationese prompts, candidate filtering, temp passthrough, TM/CSV writeback, and L3 regression guard."""
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = load_colab_engine(Path(tmp))
+            # 1) Anti-translationese prompt contracts
+            self.assertIn('翻译腔反例→润色正例1', ns['ROLE_PROMPT_SUFFIXES']['lore'])
+            self.assertIn('杜绝英语语序直译', ns['ROLE_PROMPT_SUFFIXES']['dialogue'])
+            self.assertIn('去翻译腔润色', ns['SYSTEM_LONG_PROSE_POLISH'])
+            self.assertIn('⟦T数字⟧', ns['SYSTEM_LONG_PROSE_POLISH'])
+
+            # 2) Candidate selection filtering
+            s_lore = (
+                'Step into the cab of the Class 805 Evero bi-mode train and take charge of express services '
+                'along the busy West Coast Main Line South from London Euston to Watford Junction.'
+            )
+            s_reg_guard = (
+                'You have shown composure and skill under pressure across every challenge on the West Coast Main Line '
+                'and delivered 240 passengers safely and on time to Milton Keynes Central.'
+            )
+            s_short = 'Depart London Euston on time.'
+            s_cab = (
+                'Move the Master Key to the On position and verify that the Brake Pipe pressure gauge stabilizes '
+                'at 5.0 bar before releasing the parking brake inside the driving cab.'
+            )
+            s_boilerplate = (
+                'Drive this service from London Euston to Watford Junction, calling at Wembley Central '
+                'and Harrow & Wealdstone along the way.'
+            )
+            strings = {
+                'k_lore': {'s': s_lore, 'role': 'lore', 'slot': 'Desc', 'ns': 'Loc'},
+                'k_guard': {'s': s_reg_guard, 'role': 'lore', 'slot': 'Outro', 'ns': 'Loc'},
+                'k_short': {'s': s_short, 'role': 'lore', 'slot': 'Short', 'ns': 'Loc'},
+                'k_cab': {'s': s_cab, 'role': 'cab_ui', 'slot': 'CabHint', 'ns': 'Loc'},
+                'k_bp': {'s': s_boilerplate, 'role': 'general', 'slot': 'SvcDesc', 'ns': 'Loc'},
+                'k_manual': {'s': s_lore + ' Extra manual sentence for testing.', 'role': 'lore', 'slot': 'Man', 'ns': 'Loc'},
+            }
+            cur_lore = '登上 Class 805 Evero 双模动车组的驾驶室，接管西海岸干线南段从伦敦尤斯顿到沃特福德枢纽的快速列车服务。'
+            cur_guard = '你已展现出在压力下的沉着与技巧，安全准时地将 240 名乘客送达米尔顿凯恩斯中央。'
+            plan = {
+                'selected_sids': list(strings.keys()),
+                'item_meta': {
+                    sid: (sid, 'BRClass805', 'uk', 'BRClass805', f'BRClass805::{sid}')
+                    for sid in strings
+                },
+                'resolved': {
+                    'k_lore': cur_lore,
+                    'k_guard': cur_guard,
+                    'k_short': '按时从伦敦尤斯顿发车。',
+                    'k_cab': '将主控钥匙转至开启位，并确认列车管压力表稳定在 5.0 bar 后再缓解停放制动。',
+                    'k_bp': '驾驶本趟列车从伦敦尤斯顿前往沃特福德枢纽，沿途停靠温布利中央和哈罗与威尔德斯通。',
+                    'k_manual': '人工锁定长段译文。',
+                },
+                'resolved_scoped': {},
+                'resolved_layers': {
+                    'k_lore': 'ai_tm',
+                    'k_guard': 'ai_tm',
+                    'k_short': 'ai_tm',
+                    'k_cab': 'ai_tm',
+                    'k_bp': 'ai_tm',
+                    'k_manual': 'manual_override',
+                },
+                'locked': set(),
+                'title_aliases': {},
+                'rejected_by_key': {},
+                'tiered_dicts': {
+                    'L3': {'BRClass805': {'Milton Keynes Central': '米尔顿凯恩斯中央'}},
+                },
+                'match_terms_for': lambda src, region, pak: {},
+                'scope_bundle_for': lambda region, pak: ({}, [], {}, {}),
+            }
+
+            done_path = Path(tmp) / 'ai_polish_done.jsonl'
+            cands = ns['select_long_prose_polish_candidates'](
+                plan, strings, min_chars=80, min_words=12, skip_done=True, done_path=done_path,
+            )
+            self.assertEqual(cands, ['k_lore', 'k_guard'])
+
+            # 3) E2E run_long_prose_polish with mocked llm_review_batch
+            seen_temps = []
+            polished_lore = '踏入 Class 805 Evero 双模动车组驾驶室，在繁忙的西海岸干线南段执乘从伦敦尤斯顿开往沃特福德枢纽的城际快车。'
+            bad_guard = '面对重重考验你沉着应对，安全准点把 240 名乘客送到了米尔顿凯恩斯总站。'  # drifts L3 term 米尔顿凯恩斯中央
+
+            def _fake_review_batch(items, sys_prompt, endpoint_url, model_name, req_headers, **kwargs):
+                seen_temps.append(kwargs.get('temperature'))
+                out = {}
+                for it in items:
+                    if 'Class 805 Evero' in it['src']:
+                        out[it['id']] = {'ok': False, 'zh': polished_lore, 'note': '去翻译腔重构'}
+                    else:
+                        out[it['id']] = {'ok': False, 'zh': bad_guard, 'note': '擅改站名应被拦截'}
+                return out
+
+            ns['llm_review_batch'] = _fake_review_batch
+            ns['AI_POLISH_DONE_PATH'] = done_path
+            res = ns['run_long_prose_polish'](
+                strings, {}, {}, {}, {},
+                endpoint_url='http://127.0.0.1:0',
+                model_name='gemma4-31b',
+                req_headers={},
+                active_slots=1,
+                temperature=0.35,
+                reasoning_effort='off',
+                prepared_polish=(plan, cands),
+            )
+            self.assertTrue(seen_temps and all(abs(t - 0.35) < 1e-6 for t in seen_temps))
+            self.assertEqual(res['polished'], 2)
+            self.assertEqual(res['fixed'], 1)
+            self.assertEqual(res['changes'][0]['sid'], 'k_lore')
+            self.assertEqual(res['changes'][0]['new_zh'], polished_lore)
+            self.assertTrue(res['changes_csv'].exists())
+            csv_text = res['changes_csv'].read_text(encoding='utf-8-sig')
+            self.assertIn(polished_lore, csv_text)
+            self.assertNotIn(bad_guard, csv_text)
+
+            tm_lines = [json.loads(line) for line in ns['AI_TM_PATH'].read_text(encoding='utf-8').splitlines() if line.strip()]
+            self.assertEqual(len(tm_lines), 1)
+            self.assertEqual(tm_lines[0]['stage'], 'long_prose_polish')
+            self.assertEqual(tm_lines[0]['zh'], polished_lore)
+
+            # 4) Checkpoint resume skips newly polished items
+            plan['resolved']['k_lore'] = polished_lore
+            cands_after = ns['select_long_prose_polish_candidates'](
+                plan, strings, min_chars=80, min_words=12, skip_done=True, done_path=done_path,
+            )
+            self.assertEqual(cands_after, [])
+
 
 if __name__ == '__main__':
     unittest.main()
