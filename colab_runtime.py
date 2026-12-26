@@ -82,6 +82,7 @@ if L4_PROFILE in ('quality', 'throughput', 'balanced'):
 elif L4_PROFILE != 'legacy':
     raise ValueError('请选择 quality、throughput、balanced 或 legacy')
 print(f'{L4_PROFILE} | GPU档位 {GPU_TIER} | {MODEL} | 语境优先={CONTEXT_FIRST_MODE} | 进度 {RUN_TAG} | 二审 {AI_REVIEW_MODEL if AI_REVIEW_ENABLED else "关闭"}')
+import atexit
 import csv
 import hashlib
 import io
@@ -90,6 +91,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import tarfile
@@ -99,6 +101,7 @@ import time
 import uuid
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from zipfile import ZipFile
@@ -199,6 +202,10 @@ print(
 )
 
 # %% engine
+import atexit
+import signal
+from contextlib import contextmanager
+
 REPAK_LINUX_URL = 'https://github.com/trumank/repak/releases/download/v0.2.3/repak_cli-x86_64-unknown-linux-gnu.tar.xz'
 REPAK_LINUX_SHA256 = '933bdb8e26f34e8fd70ea50201efca39df041de58aa83b1cd6eb83da124a2046'
 
@@ -516,11 +523,40 @@ TM_SYNC_INTERVAL_SEC = 15.0
 TM_SYNC_BATCH_LINES = 20
 
 
+_ACTIVE_SESSIONS_LOCK = threading.Lock()
+_ACTIVE_SESSIONS: set = set()
+_STOP_EVENT = threading.Event()
+
+
+def reset_stop_signal() -> None:
+    _STOP_EVENT.clear()
+
+
+def abort_active_http() -> None:
+    """Signal worker threads to stop and immediately close all active HTTP sessions to unblock in-flight reads."""
+    _STOP_EVENT.set()
+    with _ACTIVE_SESSIONS_LOCK:
+        sessions = list(_ACTIVE_SESSIONS)
+        _ACTIVE_SESSIONS.clear()
+    for sess in sessions:
+        try:
+            sess.close()
+        except Exception:
+            pass
+    try:
+        if hasattr(_THREAD_LOCAL, 'session'):
+            delattr(_THREAD_LOCAL, 'session')
+    except Exception:
+        pass
+
+
 def _get_http_session():
     sess = getattr(_THREAD_LOCAL, 'session', None)
     if sess is None:
         sess = requests.Session()
         _THREAD_LOCAL.session = sess
+        with _ACTIVE_SESSIONS_LOCK:
+            _ACTIVE_SESSIONS.add(sess)
     return sess
 
 
@@ -579,7 +615,7 @@ def _iter_jsonl_tm_records(path: Path, damaged=None):
 
 
 def _append_tm_bytes(path: Path, payload: bytes) -> None:
-    """Keep the first new record separate from a truncated or unterminated tail."""
+    """Keep the first new record separate from a truncated or unterminated tail, flushing and fsyncing to disk."""
     if not payload:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -589,6 +625,11 @@ def _append_tm_bytes(path: Path, payload: bytes) -> None:
             if f.read(1) != b'\n':
                 payload = b'\n' + payload
         f.write(payload)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
 
 
 def _replace_tm_lines(path: Path, lines: list[str]) -> None:
@@ -1746,25 +1787,37 @@ def compute_work_plan(
         src = rec['s']
         ns_hint = rec.get('ns', '')
         rec_role = rec.get('role') or infer_text_role(src, rec.get('slot', ''), ns_hint)
-        paks = rec.get('paks') or ['global']
+        raw_paks = list(dict.fromkeys(rec.get('paks') or ['global']))
+        pak_contexts = {p: route_context(p, ns_hint, src) for p in raw_paks}
+        region_groups: dict[str, list[str]] = defaultdict(list)
+        for p in raw_paks:
+            region_groups[pak_contexts[p][0]].append(p)
+        is_cross_region = len(region_groups) > 1
         forced = is_forced_sid(sid)
         is_ctx_cab = ctx_first_mode and (rec_role == 'cab_ui' or bool(_SHORT_STATE_RE.fullmatch(src.strip())))
         is_iso = _route_mode() or needs_context_isolated_tm(src) or is_ctx_cab
-        allow_global = not _route_mode() and not is_ctx_cab and src not in edited_sources and not (
-            is_iso and (len(paks) > 1 or (is_polysemous_ctx_term(src) and len(src.split()) <= 2)))
+        allow_global = (not _route_mode() and not is_ctx_cab and not is_cross_region
+                        and src not in edited_sources and not (
+                            is_iso and (len(raw_paks) > 1 or (is_polysemous_ctx_term(src) and len(src.split()) <= 2))))
 
-        pak_slots = [paks[0]]
-        if (is_iso or src in edited_sources) and len(paks) > 1:
-            for p_extra in paks[1:]:
-                if p_extra not in pak_slots:
-                    pak_slots.append(p_extra)
+        if (is_iso or src in edited_sources) and len(raw_paks) > 1:
+            pak_slots = list(raw_paks)
+        elif is_cross_region:
+            # One deterministic representative pak per region to prevent cross-region TM poisoning.
+            pak_slots = [sorted(region_groups[r])[0] for r in sorted(region_groups)]
+        else:
+            pak_slots = [sorted(raw_paks)[0]]
 
         for idx_p, pak_name in enumerate(pak_slots):
-            region, ctx_domain, ctx_label = route_context(pak_name, ns_hint, src)
-            work_id = sid if idx_p == 0 else f'{ctx_domain}::{sid}'
-            tm_k = tm_key_for_item(sid, src, ctx_domain)
-            if src in edited_sources or is_ctx_cab:
-                tm_k = f'{ctx_domain}::{sid}'
+            region, ctx_domain, ctx_label = pak_contexts[pak_name]
+            if is_cross_region and not (is_iso or src in edited_sources):
+                work_id = sid if idx_p == 0 else f'region::{region}::{sid}'
+                tm_k = f'region::{region}::{sid}'
+            else:
+                work_id = sid if idx_p == 0 else f'{ctx_domain}::{sid}'
+                tm_k = tm_key_for_item(sid, src, ctx_domain)
+                if src in edited_sources or is_ctx_cab:
+                    tm_k = f'{ctx_domain}::{sid}'
             item_meta[work_id] = (sid, pak_name, region, ctx_label, tm_k)
             local_mem = official_for(pak_name)
             scoped_exact_m, _, scoped_ovr, scoped_cur_keys = scope_bundle_for(region, pak_name)
@@ -1829,6 +1882,9 @@ def compute_work_plan(
                 locked.add(work_id)
             if zh_hit is not None:
                 resolved_scoped[(pak_name, sid)] = zh_hit
+                if is_cross_region and not (is_iso or src in edited_sources):
+                    for peer_pak in region_groups[region]:
+                        resolved_scoped[(peer_pak, sid)] = zh_hit
                 if idx_p == 0:
                     resolved_strings[sid] = zh_hit
             if idx_p == 0 and layer_hit is not None:
@@ -2466,7 +2522,9 @@ def llm_translate_batch(
     backoffs = (2, 5, 10)
     resp = None
     for attempt in range(len(backoffs) + 1):
-        if 'server' in globals() and globals()['server'].poll() is not None:
+        if _STOP_EVENT.is_set():
+            raise KeyboardInterrupt('任务已中断，停止发起新的推理请求')
+        if 'server' in globals() and globals()['server'] is not None and globals()['server'].poll() is not None:
             raise RuntimeError('推理服务进程已意外退出，请重跑第 3 节后继续。')
         try:
             meter = globals().get('_meter')
@@ -2477,15 +2535,19 @@ def llm_translate_batch(
                 endpoint_url + '/v1/chat/completions', headers=req_headers, timeout=(10, 600), json=payload
             )
             if resp.status_code in (429, 500, 502, 503, 504) and attempt < len(backoffs):
-                time.sleep(backoffs[attempt])
+                if _STOP_EVENT.wait(backoffs[attempt]):
+                    raise KeyboardInterrupt('任务已中断')
                 continue
             break
         except (requests.Timeout, requests.ConnectionError):
-            if 'server' in globals() and globals()['server'].poll() is not None:
+            if _STOP_EVENT.is_set():
+                raise KeyboardInterrupt('任务已中断，已关闭在途连接')
+            if 'server' in globals() and globals()['server'] is not None and globals()['server'].poll() is not None:
                 raise RuntimeError('推理服务进程已意外退出，请重跑第 3 节后继续。')
             if attempt >= len(backoffs):
                 raise
-            time.sleep(backoffs[attempt])
+            if _STOP_EVENT.wait(backoffs[attempt]):
+                raise KeyboardInterrupt('任务已中断')
 
     assert resp is not None
     if resp.status_code in (400, 422) and not re.search(r'context|maximum|length|tokens|max_tokens', resp.text, re.I):
@@ -2667,31 +2729,40 @@ def run_parallel_batches(batches_iter, worker_fn, total_items: int, slots: int, 
                         used,total,util = meter.samples[-1]
                         status += f'，GPU {util}% {used/1024:.1f}/{total/1024:.1f} GiB'
                 pbar.set_postfix_str(status,refresh=False)
+    reset_stop_signal()
     try:
         if slots <= 1:
             for b in batches_iter:
+                if _STOP_EVENT.is_set():
+                    break
                 submitted += 1
                 finished(len(b),worker_fn(b))
         else:
-            with ThreadPoolExecutor(max_workers=slots) as pool:
-                queue = iter(batches_iter)
-                futures = {}
-                try:
-                    while True:
-                        while len(futures) < slots:
-                            b = next(queue, None)
-                            if b is None:
-                                break
-                            submitted += 1
-                            futures[pool.submit(worker_fn,b)] = len(b)
-                        if not futures:
+            pool = ThreadPoolExecutor(max_workers=slots)
+            queue = iter(batches_iter)
+            futures = {}
+            interrupted = False
+            try:
+                while True:
+                    while len(futures) < slots:
+                        b = next(queue, None)
+                        if b is None:
                             break
-                        fut = next(as_completed(futures))
-                        finished(futures[fut],fut.result())
-                        del futures[fut]
-                finally:
-                    for f in futures:
-                        f.cancel()
+                        submitted += 1
+                        futures[pool.submit(worker_fn,b)] = len(b)
+                    if not futures:
+                        break
+                    fut = next(as_completed(futures))
+                    finished(futures[fut],fut.result())
+                    del futures[fut]
+            except BaseException:
+                interrupted = True
+                abort_active_http()
+                for f in futures:
+                    f.cancel()
+                raise
+            finally:
+                pool.shutdown(wait=not interrupted, cancel_futures=True)
     finally:
         if pbar:
             pbar.close()
@@ -3260,6 +3331,8 @@ def execute_translation_plan(
 
                     try:
                         for dom_role, batch in mod_batches:
+                            if _STOP_EVENT.is_set():
+                                break
                             is_rep = any(('ai', w) in rejected_by_key for w in batch)
                             sys_prompt = build_role_system_prompt(dom_role, static_dossier_block, is_repair=is_rep)
                             u_parts = [mod_header]
@@ -3294,15 +3367,38 @@ def execute_translation_plan(
                     finally:
                         rolling_pairs.clear()
 
+                reset_stop_signal()
                 try:
                     if workers == 1:
                         for task in module_tasks:
+                            if _STOP_EVENT.is_set():
+                                break
                             _run_module_task(task)
                     else:
-                        with ThreadPoolExecutor(max_workers=workers) as ex:
-                            futs = [ex.submit(_run_module_task, task) for task in module_tasks]
-                            for fut in as_completed(futs):
-                                fut.result()
+                        ex = ThreadPoolExecutor(max_workers=workers)
+                        task_iter = iter(module_tasks)
+                        active_futs: set = set()
+                        interrupted = False
+                        try:
+                            while True:
+                                while len(active_futs) < workers:
+                                    t_next = next(task_iter, None)
+                                    if t_next is None:
+                                        break
+                                    active_futs.add(ex.submit(_run_module_task, t_next))
+                                if not active_futs:
+                                    break
+                                done_fut = next(as_completed(active_futs))
+                                active_futs.remove(done_fut)
+                                done_fut.result()
+                        except BaseException:
+                            interrupted = True
+                            abort_active_http()
+                            for f in active_futs:
+                                f.cancel()
+                            raise
+                        finally:
+                            ex.shutdown(wait=not interrupted, cancel_futures=True)
                 finally:
                     if pbar:
                         pbar.close()
@@ -3352,6 +3448,7 @@ def execute_translation_plan(
                         )
         finally:
             ai_writes.finish()
+            flush_jsonl_tm()
 
     return compute_work_plan(
         strings, dlc_tables, mod_tables, official_mem, glossary,
@@ -3985,7 +4082,8 @@ def run_ai_review(
                 return {'ok': True, 'zh': cur_raw, 'note': ''}
             _, pak_n, reg_n, *_ = item_meta[wid]
             row_terms = plan['match_terms_for'](src, reg_n, pak_n)
-            issues = set(audit_translation(src, fixed))
+            fixed_hard = hard_rejection_reasons(src, fixed, mode='general')
+            issues = set(audit_translation(src, fixed, hard_reasons=fixed_hard))
             dict_has_paren = any(v and v in fixed and re.search(r'[（(]', v) for v in row_terms.values())
             if dict_has_paren:
                 issues.discard('unsolicited_paren_gloss')
@@ -4002,8 +4100,8 @@ def run_ai_review(
                 if len(name) >= 5 and name in src and canonical in cur_raw and canonical not in fixed:
                     guards.add('confirmed_term_changed')
                     break
-            if guards or _blocked_pair(src, fixed) or not is_acceptable_translation(src, fixed, mode='general'):
-                _request_state.reject = '|'.join(sorted(guards or issues)) or 'blocked_pair'
+            if guards or _blocked_pair(src, fixed) or fixed_hard:
+                _request_state.reject = '|'.join(sorted(guards or issues or fixed_hard)) or 'blocked_pair'
                 if guards and is_acceptable_translation(src, cur_raw, mode='general'):
                     # Guard rejected a risky AI rewrite while cur_raw is already clean -> keep cur_raw without burning retries
                     return {'ok': True, 'zh': cur_raw, 'note': ''}
@@ -4164,17 +4262,126 @@ def run_ai_review(
     return {'reviewed': reviewed_total, 'pending':len(candidates)-reviewed_total, 'fixed': len(changes), 'changes': changes, 'station_drift_count': len(drift_map), 'changes_csv': changes_csv}
 
 
-# %% backend
-def stop_server():
-    if 'server' in globals() and server.poll() is None:
-        os.killpg(server.pid, __import__('signal').SIGTERM)
+_SERVER_PID_FILE = LOCAL_CACHE / 'llama_server.pid'
+
+
+def _kill_pid_group(pid: int, timeout: float = 25.0) -> None:
+    """Cross-platform, TOCTOU-safe process-group termination."""
+    if not pid or pid <= 0:
+        return
+    if os.name == 'nt':
         try:
-            server.wait(timeout=25)
-        except subprocess.TimeoutExpired:
-            os.killpg(server.pid, __import__('signal').SIGKILL)
-            server.wait()
+            subprocess.run(['taskkill', '/F', '/T', '/PID', str(pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
+        except Exception:
+            pass
+        return
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        return
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pid, 0)
+        except (ProcessLookupError, PermissionError):
+            return
+        time.sleep(0.2)
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
 
 
+def _write_server_pidfile(pid: int, srv_port: int) -> None:
+    try:
+        _SERVER_PID_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _SERVER_PID_FILE.with_suffix('.pid.tmp')
+        tmp.write_text(json.dumps({'pid': int(pid), 'port': int(srv_port)}), encoding='utf-8')
+        tmp.replace(_SERVER_PID_FILE)
+    except Exception:
+        pass
+
+
+def stop_server() -> None:
+    """Stop managed llama-server (both in-memory handle and orphan PID file) and abort active HTTP sessions."""
+    abort_active_http()
+    handled_pid = None
+    proc = globals().get('server')
+    if proc is not None:
+        handled_pid = getattr(proc, 'pid', None)
+        if proc.poll() is None:
+            if os.name == 'nt':
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=10)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+            else:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+                try:
+                    proc.wait(timeout=25)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        pass
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+        globals()['server'] = None
+    if _SERVER_PID_FILE.is_file():
+        try:
+            info = json.loads(_SERVER_PID_FILE.read_text(encoding='utf-8'))
+            orphan_pid = int(info.get('pid') or 0)
+            if orphan_pid and orphan_pid != handled_pid:
+                _kill_pid_group(orphan_pid, timeout=10.0)
+        except Exception:
+            pass
+        try:
+            _SERVER_PID_FILE.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def _register_lifecycle_cleanup() -> None:
+    if globals().get('_LIFECYCLE_CLEANUP_REGISTERED'):
+        return
+    globals()['_LIFECYCLE_CLEANUP_REGISTERED'] = True
+    atexit.register(stop_server)
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, 'SIGTERM'):
+        prev_handler = signal.getsignal(signal.SIGTERM)
+        def _on_sigterm(signum, frame):
+            stop_server()
+            if callable(prev_handler):
+                prev_handler(signum, frame)
+            elif prev_handler == signal.SIG_DFL:
+                raise SystemExit(128 + signum)
+        try:
+            signal.signal(signal.SIGTERM, _on_sigterm)
+        except (ValueError, OSError):
+            pass
+
+
+@contextmanager
+def managed_llama_server(*args, **kwargs):
+    """Context manager that starts llama-server and guarantees stop_server() on normal exit or error."""
+    info = start_llama_server(*args, **kwargs)
+    try:
+        yield info
+    finally:
+        stop_server()
+
+
+# %% backend
+_register_lifecycle_cleanup()
 stop_server()
 with socket.socket() as _sock:
     _sock.bind(('127.0.0.1', 0))
@@ -4487,9 +4694,11 @@ def start_llama_server(
                 '--slot-prompt-similarity', '0.2', '--cache-reuse', '256',
                 '--jinja', *reasoning_args, '--alias', chosen, '-m', weight_path,
             ] + extra_args
+            stop_server()
             print(f'正在启动 {gpu_name} [{tier}] | {free_mib:,} MiB | 配置 {prof_name} ({chosen})...', flush=True)
             with log.open('w') as out_f:
                 server = subprocess.Popen(cmd, env=env, stdout=out_f, stderr=subprocess.STDOUT, start_new_session=True)
+            _write_server_pidfile(server.pid, port)
             deadline = time.monotonic() + 45 * 60
             started = False
             try:
@@ -4540,7 +4749,7 @@ def run_secondary_review(data, progress):
         return
     critic = AI_REVIEW_MODEL if AI_REVIEW_MODEL not in ('same','') else MODEL
     print(f'待审 {len(ids):,} 条 | {critic}')
-    if globals().get('serving_model')!=critic or server.poll() is not None:
+    if globals().get('serving_model')!=critic or globals().get('server') is None or server.poll() is not None:
         slots = (
             None
             if (critic == 'gemma4-31b' and globals().get('ACTIVE_GPU_TIER') in ('G4', 'A100'))
@@ -4560,7 +4769,7 @@ if not globals().get('COMPARE_QUANTS',False) and not globals().get('REVIEW_ONLY'
 # %% preview
 if globals().get('REVIEW_ONLY'):
     raise RuntimeError('续审模式请直接运行 5b，或关闭 REVIEW_ONLY 后重新运行 1–3 节。')
-if 'serving_model' in globals() and (serving_model != MODEL or server.poll() is not None):
+if 'serving_model' in globals() and (serving_model != MODEL or globals().get('server') is None or server.poll() is not None):
     chosen, active_slots = start_llama_server(MODEL, reasoning_effort='off')
 from IPython.display import display
 import pandas as pd
@@ -4684,7 +4893,7 @@ from tqdm.auto import tqdm
 
 if REVIEW_ONLY:
     raise RuntimeError('续审模式请直接运行 5b。')
-if globals().get('serving_model') != MODEL or server.poll() is not None:
+if globals().get('serving_model') != MODEL or globals().get('server') is None or server.poll() is not None:
     chosen, active_slots = start_llama_server(MODEL, reasoning_effort='off')
 with InferenceMeter():
     audit_repair_res = run_audit_and_repair(

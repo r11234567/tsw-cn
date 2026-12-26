@@ -3,7 +3,7 @@ def tsw_bench(runtime, data, url, model, slots=2, chars=1200, stations=96, gener
               use_de=None, folder='.', mock=False):
     import json, tempfile, time, types, threading, hashlib, subprocess
     from pathlib import Path
-    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import ThreadPoolExecutor, as_completed
     from urllib.parse import urlparse
     from collections import Counter
     from datetime import datetime
@@ -32,9 +32,14 @@ def tsw_bench(runtime, data, url, model, slots=2, chars=1200, stations=96, gener
             use_glossary_exact=True,force_retranslate_paks=[],use_imported_paks=False)
     trace=[]
     local=threading.local()
+    active_sessions=[]
+    sess_lock=threading.Lock()
     class Meter:
         def post(self,*args,**kwargs):
-            if not hasattr(local,'session'): local.session=requests.Session()
+            if not hasattr(local,'session'):
+                local.session=requests.Session()
+                with sess_lock:
+                    active_sessions.append(local.session)
             event=dict(rows=len(json.loads(kwargs['json']['messages'][1]['content'])))
             start=time.perf_counter()
             try:
@@ -107,10 +112,36 @@ def tsw_bench(runtime, data, url, model, slots=2, chars=1200, stations=96, gener
         m=threading.Thread(target=collect,daemon=True)
         if not mock:m.start()
         answers={}
+        interrupted=False
+        pool=ThreadPoolExecutor(max_workers=slots)
+        futs={}
         try:
-            with ThreadPoolExecutor(max_workers=slots) as pool:
-                for result in pool.map(run,batches): answers.update(result)
+            q=iter(batches)
+            while True:
+                while len(futs)<slots:
+                    b=next(q,None)
+                    if b is None: break
+                    futs[pool.submit(run,b)]=True
+                if not futs: break
+                done=next(as_completed(futs))
+                del futs[done]
+                answers.update(done.result())
+        except BaseException:
+            interrupted=True
+            for f in futs: f.cancel()
+            with sess_lock:
+                for s in list(active_sessions):
+                    try: s.close()
+                    except Exception: pass
+                active_sessions.clear()
+            raise
         finally:
+            pool.shutdown(wait=not interrupted, cancel_futures=True)
+            with sess_lock:
+                for s in list(active_sessions):
+                    try: s.close()
+                    except Exception: pass
+                active_sessions.clear()
             elapsed=time.perf_counter()-start
             stop.set()
             if not mock:m.join(timeout=5)

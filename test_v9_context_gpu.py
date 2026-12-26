@@ -1055,5 +1055,125 @@ class V9ContextAndGpuTests(unittest.TestCase):
         self.assertEqual(text_ops.audit_translation('Operate Re 460 and Ge 4/4 II.', '驾驶 Re 460 与 Ge 4/4 II。'), [])
         self.assertEqual(text_ops.audit_translation("Operate Mat '64.", "驾驶 Mat '64。"), [])
 
+    def test_v930_architecture_gates(self):
+        """V9.3.0 system-invariant gates:
+        1) Balanced UE4 FText ICU parser (nested {0} & parens & unclosed parens)
+        2) Zero dynamic re._compile calls in hot-path audit_translation / hard_rejection_reasons + speed budget
+        3) audit_translation(..., hard_reasons=...) deduplicates hard_rejection_reasons
+        4) Cross-region TM key isolation & PAK-order invariance in compute_work_plan
+        5) Lifecycle gates: stop_server PID file cleanup + ProcessLookupError safety + abort_active_http
+        """
+        import json
+        import re
+        import tempfile
+        import time
+        from pathlib import Path
+        from unittest.mock import patch
+        import text_ops
+
+        # 1) Nested UE4 FText ICU blocks
+        nested_src = 'Coupled {0}|plural(one={0} (lead) car,other={0} (lead) cars).'
+        nested_good = '已连挂 {0}|plural(one={0} 节（领头）车厢,other={0} 节（领头）车厢)。'
+        nested_bad_key = '已连挂 {0}|plural(一={0} 节车厢,其他={0} 节车厢)。'
+        nested_unclosed = '已连挂 {0}|plural(one={0} 节车厢,other={0} 节车厢。'
+        self.assertFalse(text_ops.has_broken_ftext_icu(nested_src, nested_good))
+        self.assertEqual(text_ops.hard_rejection_reasons(nested_src, nested_good), [])
+        self.assertEqual(text_ops.audit_translation(nested_src, nested_good), [])
+        self.assertTrue(text_ops.has_broken_ftext_icu(nested_src, nested_bad_key))
+        self.assertIn('ftext_icu_broken', text_ops.hard_rejection_reasons(nested_src, nested_bad_key))
+        self.assertTrue(text_ops.has_broken_ftext_icu(nested_src, nested_unclosed))
+
+        # 2) Zero dynamic re._compile in audit_translation / hard_rejection_reasons hot path
+        sample_pairs = [
+            ('Proceed at 60 mph toward Crewe and acknowledge AWS.', '以 60 mph 驶向克鲁并确认 AWS。'),
+            ('Class 377/4 departing Victoria for Brighton (5 stops).', 'Class 377/4 从维多利亚站开往布莱顿（经停 5 站）。'),
+            ('1A02 - London Euston to Birmingham New Street', '1A02 - 伦敦尤斯顿至伯明翰新街'),
+            ('Set the reverser to Forward and release brakes within 30 minutes.', '将反向器设为前进并在半小时内缓解制动。'),
+            ('Coupled {0} {0}|plural(one=car,other=cars) at km 128,250.', '已在 km 128.250 连挂 {0} {0}|plural(one=节车厢,other=节车厢)。'),
+        ]
+        # Warm up once
+        for s, t in sample_pairs:
+            text_ops.audit_translation(s, t)
+        compile_calls = []
+        orig_compile = re._compile
+        def _counting_compile(pattern, flags):
+            compile_calls.append((pattern, flags))
+            return orig_compile(pattern, flags)
+        t0 = time.perf_counter()
+        with patch.object(re, '_compile', side_effect=_counting_compile):
+            for _ in range(200):
+                for s, t in sample_pairs:
+                    hr = text_ops.hard_rejection_reasons(s, t)
+                    text_ops.audit_translation(s, t, hard_reasons=hr)
+        elapsed_us = (time.perf_counter() - t0) * 1e6 / (200 * len(sample_pairs))
+        self.assertEqual(compile_calls, [], f'Unexpected dynamic re._compile in hot path: {compile_calls[:5]}')
+        self.assertLess(elapsed_us, 400.0, f'Hot-path audit_translation too slow: {elapsed_us:.1f} us/row')
+
+        # 3) audit_translation honors precomputed hard_reasons without re-running hard_rejection_reasons
+        with patch.object(text_ops, 'hard_rejection_reasons', side_effect=AssertionError('should not re-run')) as _:
+            res = text_ops.audit_translation('Activate AWS.', '启动 AWS。', hard_reasons=[])
+            self.assertEqual(res, [])
+
+        # 4) PAK-order invariance & cross-region isolation in compute_work_plan
+        import locres
+        with tempfile.TemporaryDirectory() as td:
+            rt = load_colab_engine(Path(td))
+            rt['CONTEXT_FIRST_MODE'] = False
+            src_cross = 'Approach the signal cautiously.'
+            sid_cross = text_ops.text_sha16(src_cross)
+            base_str = {'s': src_cross, 'ns': 'Gameplay', 'role': 'objective', 'scopes': ['dlc']}
+            strings_a = {sid_cross: {**base_str, 'paks': ['WCML_South', 'Neckartalbahn']}}
+            strings_b = {sid_cross: {**base_str, 'paks': ['Neckartalbahn', 'WCML_South']}}
+            dlc_tables = {
+                'WCML_South.locres': {
+                    'pak': 'WCML_South',
+                    'entries': [['/k1', locres.native_hash(src_cross), None, sid_cross]],
+                },
+                'Neckartalbahn.locres': {
+                    'pak': 'Neckartalbahn',
+                    'entries': [['/k2', locres.native_hash(src_cross), None, sid_cross]],
+                },
+            }
+            mod_tables = {'core_path': 'CSXHeavyHaul.locres', 'stock_core': [], 'mods': {}}
+            plan_a = rt['compute_work_plan'](
+                strings_a, dlc_tables, mod_tables, {}, {},
+                scope='dlc', reuse_drive_tm=False, reuse_official_tm=False, run_tag='v930-a', session_id='s1',
+            )
+            plan_b = rt['compute_work_plan'](
+                strings_b, dlc_tables, mod_tables, {}, {},
+                scope='dlc', reuse_drive_tm=False, reuse_official_tm=False, run_tag='v930-b', session_id='s2',
+            )
+            self.assertEqual(plan_a['item_meta'], plan_b['item_meta'])
+            tm_keys = {meta[4] for meta in plan_a['item_meta'].values()}
+            self.assertEqual(tm_keys, {f'region::de_at::{sid_cross}', f'region::uk::{sid_cross}'})
+
+            # 5) Lifecycle gates: stop_server handles orphan PID file + abort_active_http
+            pid_file = Path(td) / 'llama_server.pid'
+            pid_file.write_text(json.dumps({'pid': 99999999, 'port': 18080}), encoding='utf-8')
+            rt['_SERVER_PID_FILE'] = pid_file
+            rt['server'] = None
+            killed_pids = []
+            orig_kill = rt['_kill_pid_group']
+            rt['_kill_pid_group'] = lambda pid, timeout=25.0: killed_pids.append(pid)
+            try:
+                sess = rt['_get_http_session']()
+                self.assertIn(sess, rt['_ACTIVE_SESSIONS'])
+                rt['stop_server']()
+                self.assertEqual(killed_pids, [99999999])
+                self.assertFalse(pid_file.exists())
+                self.assertTrue(rt['_STOP_EVENT'].is_set())
+                self.assertEqual(len(rt['_ACTIVE_SESSIONS']), 0)
+                rt['reset_stop_signal']()
+                self.assertFalse(rt['_STOP_EVENT'].is_set())
+            finally:
+                rt['_kill_pid_group'] = orig_kill
+
+        # 6) Verify extract_pack.py has zero raw pool.map calls left and atomic INDEX_CACHE_PATH write
+        ep_src = (ROOT / 'extract_pack.py').read_text(encoding='utf-8')
+        self.assertNotIn('pool.map(', ep_src)
+        self.assertIn('_idx_tmp.replace(INDEX_CACHE_PATH)', ep_src)
+        self.assertIn("'binary_patch_warnings'", ep_src)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -198,6 +198,10 @@ def is_valid_translation(source: str, target: str) -> bool:
     return _normalize_token_seq(source) == _normalize_token_seq(target)
 
 
+_UK_DOT_PREFIX_RE = re.compile(r'\d[A-Z]\d{2}\s*-\s*')
+_UK_DOT_BODY_RE = re.compile(r"[A-Z][\w' &().-]+ to [A-Z][\w' &().-]+\.")
+
+
 def decompose_service(source: str):
     """
     Deterministically decompose a prefixed single-line timetable service title without backtracking.
@@ -224,8 +228,8 @@ def decompose_service(source: str):
     suffix_zh = ''
     # Some UK timetable labels end in a full stop. Keep the sentence guard
     # for prose and preserve abbreviated destinations such as F.L.T.
-    if (re.fullmatch(r'\d[A-Z]\d{2}\s*-\s*', prefix)
-            and re.fullmatch(r"[A-Z][\w' &().-]+ to [A-Z][\w' &().-]+\.", body)
+    if (_UK_DOT_PREFIX_RE.fullmatch(prefix)
+            and _UK_DOT_BODY_RE.fullmatch(body)
             and not _ABBREV_END_RE.search(body)):
         body = body[:-1]
         suffix_raw, suffix_zh = '.', '。'
@@ -418,9 +422,15 @@ def _normalize_decimal(num_str: str) -> str:
     return f'{int_clean}.{frac_clean}' if frac_clean else int_clean
 
 
+_KM_CHAINAGE_COMMA_RE = re.compile(r'(\bkm\s+\d+),(\d{1,3}\b)', re.I)
+_MULT_NUM_RE = re.compile(r'(?<!\d)(\d+)\s*[x×](?![A-Za-z0-9])|(?<![A-Za-z0-9])[x×]\s*(\d+)(?!\d)', re.I)
+_SRC_30_MIN_RE = re.compile(r'\b30\s*(?:min|mins|minute|minutes)\b', re.I)
+_ZH_HALF_HOUR_RE = re.compile(r'半(?:个)?小时')
+
+
 def _normalize_number_text(text: str) -> str:
     # Preserve European railway chainage decimal commas (e.g. km 128,250 -> km 128.250) before thousands stripping
-    s = re.sub(r'(\bkm\s+\d+),(\d{1,3}\b)', r'\1.\2', text, flags=re.I)
+    s = _KM_CHAINAGE_COMMA_RE.sub(r'\1.\2', text)
     s = _THOUSANDS_RE.sub(lambda m: m.group(0).replace(',', ''), s)
     return _DECIMAL_TOKEN_RE.sub(lambda m: _normalize_decimal(m.group(0)), s)
 
@@ -469,7 +479,7 @@ def _extract_significant_src_numbers(source: str) -> set[str]:
         nums.add(str(int(n)))
     for m in _STRUCTURAL_SINGLE_DIGIT_RE.finditer(no_dec):
         nums.add(str(int(m.group(1) or m.group(2))))
-    for m in re.finditer(r'(?<!\d)(\d+)\s*[x×](?![A-Za-z0-9])|(?<![A-Za-z0-9])[x×]\s*(\d+)(?!\d)', no_dec, re.I):
+    for m in _MULT_NUM_RE.finditer(no_dec):
         n = m.group(1) or m.group(2)
         nums.add(str(int(n)))
     return nums
@@ -481,7 +491,7 @@ def _extract_target_numbers(source: str, target: str) -> set[str]:
     for m in _DECIMAL_TOKEN_RE.finditer(cleaned):
         nums.add(_normalize_decimal(m.group(0)))
     no_dec = _DECIMAL_TOKEN_RE.sub(' ', cleaned)
-    for n in re.findall(r'\d+', no_dec):
+    for n in NUMBER.findall(no_dec):
         nums.add(str(int(n)))
     for ch in target:
         if ch in _ZH_DIGITS:
@@ -490,7 +500,7 @@ def _extract_target_numbers(source: str, target: str) -> set[str]:
         val = _parse_zh_int(m.group(0))
         if val is not None and val >= 10:
             nums.add(str(val))
-    if re.search(r'\b30\s*(?:min|mins|minute|minutes)\b', source, re.I) and re.search(r'半(?:个)?小时', target):
+    if '30' in source and _SRC_30_MIN_RE.search(source) and _ZH_HALF_HOUR_RE.search(target):
         nums.add('30')
     return nums
 
@@ -521,6 +531,9 @@ _ZH_EM_DASH_RUN_RE = re.compile(r'[^\S\r\n]*——[^\S\r\n]*')
 _SRC_SLASH_MONTH_RE = re.compile(r'\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s*/\s*(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b', re.I)
 _ZH_SLASH_MONTH_RE = re.compile(r'(十[一二]|[一二三四五六七八九十])月\s*/\s*(十[一二]|[一二三四五六七八九十])月')
 _ZH_MONTH_MAP = {'一': '1', '二': '2', '三': '3', '四': '4', '五': '5', '六': '6', '七': '7', '八': '8', '九': '9', '十': '10', '十一': '11', '十二': '12'}
+_ARROW_SEP_RE = re.compile(r'[ \t]*->[ \t]*')
+_SRC_BRACKET_RE = re.compile(r'\[\s*[^\[\]]+\s*\]')
+_ZH_BRACKET_NORM_RE = re.compile(r'(?:【([^】]{1,24})】|［([^］]{1,24})］|〔([^〕]{1,24})〕)')
 
 
 def normalize_zh_punctuation(source: str, target: str) -> str:
@@ -542,16 +555,15 @@ def normalize_zh_punctuation(source: str, target: str) -> str:
     s = _ZH_MONTH_DAY_SPACE_RE.sub('', s)
     if isinstance(source, str):
         if ' -> ' in source and len(source) <= 120:
-            s = re.sub(r'[ \t]*->[ \t]*', '—', s)
+            s = _ARROW_SEP_RE.sub('—', s)
         if ' - ' in source and '--' not in source and '—' not in source:
             s = _ZH_EM_DASH_RUN_RE.sub(' - ', s)
-        if _SRC_SLASH_MONTH_RE.search(source):
+        if '/' in source and _SRC_SLASH_MONTH_RE.search(source):
             s = _ZH_SLASH_MONTH_RE.sub(lambda m: f'{_ZH_MONTH_MAP[m.group(1)]}月/{_ZH_MONTH_MAP[m.group(2)]}月', s)
-        if _SRC_STOP_SUFFIX_RE.search(source):
+        if '(' in source and _SRC_STOP_SUFFIX_RE.search(source):
             s = _ZH_STOP_SUFFIX_RE.sub(lambda m: f'（经停 {m.group(1) or m.group(2)} 站）', s)
-        if re.search(r'\[\s*[^\[\]]+\s*\]', source):
-            s = re.sub(
-                r'(?:【([^】]{1,24})】|［([^］]{1,24})］|〔([^〕]{1,24})〕)',
+        if '[' in source and _SRC_BRACKET_RE.search(source):
+            s = _ZH_BRACKET_NORM_RE.sub(
                 lambda m: f'[{(m.group(1) or m.group(2) or m.group(3)).strip()}]',
                 s,
             )
@@ -667,24 +679,119 @@ _ALLOW_PROSE_LATIN_LOWER = {w.lower() for w in {
     'ATS-Sn', 'ATS-Ps', 'ATS-ST', 'ATS-PT', 'ATS-P', 'ATS-S', 'ATB-EG', 'ATB-NG', 'ATB-Vv',
 }}
 _RAIL_PREFIX_CTX_RE = re.compile(r"^(?:Re\s+\d{2,4}|Ge\s+\d/\d|Mat\s*'?\d{2})\b")
-_FTEXT_ICU_RE = re.compile(r'(\{[^{}\r\n]+\}\|(?:plural|ordinal|gender|hpp))\(([^)\r\n]*)\)')
-_FTEXT_ICU_KEY_RE = re.compile(r'(?:^|,)\s*([A-Za-z0-9_]+)\s*=')
+_FTEXT_ICU_HEAD_RE = re.compile(r'(\{[^{}\r\n]+\}\|(?:plural|ordinal|gender|hpp))\(')
+_FTEXT_ICU_BRANCH_KEY_RE = re.compile(r'^\s*([A-Za-z0-9_]+)\s*=')
 _DE_UIC_COACH_CODE_RE = re.compile(r'^(?:AB|BD|WR|WL|AR|DA|DB|[ABDW])(?:[a-z]{1,6}(?:mz|dzf?|rz|pza?|mbz|mbdzf|nrz|imdzf|vmz|pmz|kimbz))$')
 _LONG_RAIL_CODE_RE = re.compile(r'^(?:[A-Z]{1,2}-[A-Z]{3,8}|[A-Z]{6,10})$')
+_FOUR_CONSONANTS_RE = re.compile(r'[BCDFGHJKLMNPQRSTVWXZ]{4}')
+
+
+def _iter_ftext_icu_blocks(text: str) -> list[tuple[int, int, str, str, bool]]:
+    """Balanced paren/brace scanner for UE4 FText ICU blocks (supports nested {0} and parens inside branches)."""
+    if not text or '|' not in text:
+        return []
+    blocks: list[tuple[int, int, str, str, bool]] = []
+    n = len(text)
+    for m in _FTEXT_ICU_HEAD_RE.finditer(text):
+        head = m.group(1)
+        i = m.end()
+        paren_depth = 1
+        brace_depth = 0
+        closed = False
+        while i < n:
+            ch = text[i]
+            if ch == '{':
+                brace_depth += 1
+            elif ch == '}' and brace_depth > 0:
+                brace_depth -= 1
+            elif brace_depth == 0:
+                if ch == '(':
+                    paren_depth += 1
+                elif ch == ')':
+                    paren_depth -= 1
+                    if paren_depth == 0:
+                        closed = True
+                        blocks.append((m.start(), i + 1, head, text[m.end():i], True))
+                        break
+            i += 1
+        if not closed:
+            blocks.append((m.start(), n, head, text[m.end():n], False))
+    return blocks
+
+
+def _split_ftext_icu_branches(body: str) -> list[tuple[str, str]]:
+    """Split top-level comma-separated key=value branches inside an FText ICU block without breaking nested parens/braces."""
+    parts: list[str] = []
+    start = 0
+    paren_depth = 0
+    brace_depth = 0
+    for i, ch in enumerate(body):
+        if ch == '{':
+            brace_depth += 1
+        elif ch == '}' and brace_depth > 0:
+            brace_depth -= 1
+        elif brace_depth == 0:
+            if ch == '(':
+                paren_depth += 1
+            elif ch == ')' and paren_depth > 0:
+                paren_depth -= 1
+            elif ch == ',' and paren_depth == 0:
+                parts.append(body[start:i])
+                start = i + 1
+    parts.append(body[start:])
+    branches: list[tuple[str, str]] = []
+    for seg in parts:
+        if not seg.strip():
+            continue
+        km = _FTEXT_ICU_BRANCH_KEY_RE.match(seg)
+        if km:
+            branches.append((km.group(1), seg[km.end():]))
+        else:
+            branches.append(('', seg))
+    return branches
+
+
+def _strip_ftext_icu_syntax(text: str) -> str:
+    """Replace ICU heads and branch keys with spaces while preserving branch values for prose audits."""
+    blocks = _iter_ftext_icu_blocks(text)
+    if not blocks:
+        return text
+    # Only substitute top-level spans (skip spans nested inside an outer ICU block)
+    top_blocks: list[tuple[int, int, str, str, bool]] = []
+    last_end = -1
+    for blk in blocks:
+        if blk[0] >= last_end:
+            top_blocks.append(blk)
+            last_end = blk[1]
+    out: list[str] = []
+    cursor = 0
+    for start, end, _head, body, _closed in top_blocks:
+        out.append(text[cursor:start])
+        vals = [_strip_ftext_icu_syntax(val) for _k, val in _split_ftext_icu_branches(body)]
+        out.append(' ' + ' '.join(vals) + ' ')
+        cursor = end
+    out.append(text[cursor:])
+    return ''.join(out)
 
 
 def has_broken_ftext_icu(source: str, target: str) -> bool:
-    """Return True when UE4 FText ICU plural/ordinal/gender/hpp syntax or branch keys are corrupted."""
-    src_m = _FTEXT_ICU_RE.findall(source or '')
-    if not src_m:
+    """Return True when UE4 FText ICU plural/ordinal/gender/hpp syntax, balancing, or branch keys are corrupted."""
+    src_blocks = _iter_ftext_icu_blocks(source or '')
+    if not src_blocks:
         return False
-    tgt_m = _FTEXT_ICU_RE.findall(target or '')
-    if len(src_m) != len(tgt_m):
+    tgt_blocks = _iter_ftext_icu_blocks(target or '')
+    if len(src_blocks) != len(tgt_blocks):
         return True
-    for (sh, sb), (th, tb) in zip(src_m, tgt_m):
+    for (_ss, _se, sh, sb, s_closed), (_ts, _te, th, tb, t_closed) in zip(src_blocks, tgt_blocks):
+        if s_closed and not t_closed:
+            return True
         if sh != th:
             return True
-        if _FTEXT_ICU_KEY_RE.findall(sb) != _FTEXT_ICU_KEY_RE.findall(tb):
+        s_branches = _split_ftext_icu_branches(sb)
+        t_branches = _split_ftext_icu_branches(tb)
+        s_keys = [k for k, _ in s_branches]
+        t_keys = [k for k, _ in t_branches]
+        if not t_keys or any(not k for k in t_keys) or s_keys != t_keys:
             return True
     return False
 
@@ -693,7 +800,7 @@ def find_bare_foreign_words(source: str, target: str) -> list[str]:
     """Return bare foreign words left outside parenthetical glosses in prose/route/station translations."""
     if not target or not HAN.search(target) or _VEH_OR_FORM_RE.search(source.strip()):
         return []
-    cleaned_tgt = _FTEXT_ICU_RE.sub(lambda m: ' ' + _FTEXT_ICU_KEY_RE.sub(' ', m.group(2)) + ' ', target)
+    cleaned_tgt = _strip_ftext_icu_syntax(target) if '|' in target else target
     bare = _PAREN_GLOSS_RE.sub(' ', TOKEN.sub(' ', cleaned_tgt))
     out: list[str] = []
     seen: set[str] = set()
@@ -715,7 +822,7 @@ def find_bare_foreign_words(source: str, target: str) -> list[str]:
             and (
                 '-' in tok
                 or sum(c in 'AEIOU' for c in tok) == 0
-                or (len(tok) >= 7 and sum(c in 'AEIOU' for c in tok) <= 1 and re.search(r'[BCDFGHJKLMNPQRSTVWXZ]{4}', tok))
+                or (len(tok) >= 7 and sum(c in 'AEIOU' for c in tok) <= 1 and _FOUR_CONSONANTS_RE.search(tok))
             )
         ):
             continue
@@ -959,6 +1066,54 @@ def has_model_artifact(target: str) -> bool:
     return bool(isinstance(target, str) and _ARTIFACT_RE.search(target))
 
 
+_PROMPT_LEAK_KEY_RE = re.compile(r"""['"](?:ctx|terms|prev_bad|defect|src|id)['"]\s*:""")
+_STATION_AND_SRC_RE = re.compile(r'\s+and\s+', re.I)
+_STATION_CONJ_ZH_RE = re.compile(r'和|与|及|、|&')
+_STATION_AND_ANY_SRC_RE = re.compile(r'\band\b|&|[/+]', re.I)
+_STATION_HE_SAFE_RE = re.compile(r'和平|和谐|和歌山|和泉|和田|大和|浦和|昭和|宇和|十和田|仁和')
+_STATION_PART_NUM_RE = re.compile(r'(?<![A-Za-z0-9])(?:Part|Pt\.?)\s*\d+', re.I)
+_STATION_LOWER3_RE = re.compile(r'[a-z]{3,}')
+_STATION_PAREN_RE = re.compile(r'[(（][^()（）]+[)）]')
+_ALPHA_WORD_RE = re.compile(r'[A-Za-z]+')
+_SLASH_ALPHA3_RE = re.compile(r'/[^{\r\n]*[A-Za-z]{3,}')
+_UK_CLASS_ZH_RE = re.compile(r'(?<![A-Za-z0-9])Class\s*(\d{2,3}(?:/\d+)?)(?![A-Za-z0-9])', re.I)
+_ZH_MISTRANSLATED_CLASS_RE = re.compile(r'(?:(?<!\d)(\d{2,3}(?:/\d+)?)\s*(?:型|级|系列)|车型\s*(\d{2,3}(?:/\d+)?)(?!\d))')
+
+
+def _has_alnum_token(text: str, tok: str) -> bool:
+    """Zero-regex check for tok bounded by non-[A-Za-z0-9] characters."""
+    start = 0
+    tlen = len(tok)
+    n = len(text)
+    while True:
+        idx = text.find(tok, start)
+        if idx < 0:
+            return False
+        left_ok = idx == 0 or not (text[idx - 1].isascii() and text[idx - 1].isalnum())
+        end = idx + tlen
+        right_ok = end == n or not (text[end].isascii() and text[end].isalnum())
+        if left_ok and right_ok:
+            return True
+        start = idx + 1
+
+
+def _has_word_token(text: str, word: str) -> bool:
+    """Zero-regex check for word bounded by non-\w characters."""
+    start = 0
+    wlen = len(word)
+    n = len(text)
+    while True:
+        idx = text.find(word, start)
+        if idx < 0:
+            return False
+        left_ok = idx == 0 or not (text[idx - 1].isalnum() or text[idx - 1] == '_')
+        end = idx + wlen
+        right_ok = end == n or not (text[end].isalnum() or text[end] == '_')
+        if left_ok and right_ok:
+            return True
+        start = idx + 1
+
+
 def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -> list[str]:
     """Return high-confidence quality defect tags that justify rejecting and re-translating a candidate."""
     if not is_valid_translation(source, target):
@@ -968,21 +1123,21 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
     ss = source.strip()
     zs = target.strip()
 
-    if has_broken_ftext_icu(ss, zs):
+    if '|' in ss and has_broken_ftext_icu(ss, zs):
         reasons.append('ftext_icu_broken')
     if has_model_artifact(zs):
         reasons.append('model_artifact')
     if (('|' in zs and '|' not in ss) or ("','" in zs and "','" not in ss)
-            or re.search(r"""['"](?:ctx|terms|prev_bad|defect|src|id)['"]\s*:""", zs)):
+            or (':' in zs and _PROMPT_LEAK_KEY_RE.search(zs))):
         reasons.append('model_artifact')
-    if mode=='station':
-        if re.search(r'\s+and\s+',ss,re.I) and not re.search(r'和|与|及|、|&',zs):
+    if mode == 'station':
+        if _STATION_AND_SRC_RE.search(ss) and not _STATION_CONJ_ZH_RE.search(zs):
             reasons.append('station_pair_dropped')
-        if ('和' in zs and not re.search(r'\band\b|&|[/+]',ss,re.I)
-                and not re.search(r'和平|和谐|和歌山|和泉|和田|大和|浦和|昭和|宇和|十和田|仁和',zs)):
+        if ('和' in zs and not _STATION_AND_ANY_SRC_RE.search(ss)
+                and not _STATION_HE_SAFE_RE.search(zs)):
             reasons.append('station_pair_added')
-        if (re.search(r'(?<![A-Za-z0-9])(?:Part|Pt\.?)\s*\d+',zs,re.I)
-                or re.search(r'[a-z]{3,}', re.sub(r'[(（][^()（）]+[)）]', '', zs))):
+        if (_STATION_PART_NUM_RE.search(zs)
+                or _STATION_LOWER3_RE.search(_STATION_PAREN_RE.sub('', zs))):
             reasons.append('inline_untranslated')
 
     bare = TOKEN.sub('', ss).strip()
@@ -998,7 +1153,7 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
     ):
         reasons.append('truncated_ellipsis')
 
-    words = re.findall(r'[A-Za-z]+', ss)
+    words = _ALPHA_WORD_RE.findall(ss)
     ratio = len(zs) / max(len(ss), 1)
     if len(words) >= 3:
         if _DANGLING_CLAUSE_RE.search(zs) and ratio < 0.45:
@@ -1009,10 +1164,10 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
             reasons.append('truncated_dangling')
         elif _DANGLING_WEAK_RE.search(zs) and (ratio < 0.25 or (len(words) >= 6 and ss[-1] in '.!?')):
             reasons.append('truncated_dangling')
-        elif re.search(r'(?:型|号)$', zs) and len(words) >= 6 and ss[-1] in '.!?' and ratio < 0.25:
+        elif zs.endswith(('型', '号')) and len(words) >= 6 and ss[-1] in '.!?' and ratio < 0.25:
             reasons.append('truncated_dangling')
 
-    if '/' in ss and re.search(r'/[^{\r\n]*[A-Za-z]{3,}', ss) and zs.endswith(('/', '／')) and 'truncated_dangling' not in reasons:
+    if '/' in ss and zs.endswith(('/', '／')) and _SLASH_ALPHA3_RE.search(ss) and 'truncated_dangling' not in reasons:
         reasons.append('truncated_dangling')
 
     if (
@@ -1033,7 +1188,7 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
 
     src_nums = _extract_significant_src_numbers(ss)
     headcode = _HEADCODE_PREFIX_RE.match(ss)
-    if headcode and (not re.search(r'(?<![A-Za-z0-9])'+headcode[1]+r'(?![A-Za-z0-9])', zs)
+    if headcode and (not _has_alnum_token(zs, headcode[1])
                      or (is_prefixed_non_service_title(ss) and _FOUR_ALPHA_RE.search(ss) and not HAN.search(zs))):
         reasons.append('headcode_changed')
     if src_nums:
@@ -1046,16 +1201,16 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
     if m_inline and m_inline.group(1) not in _INLINE_EN_ALLOWLIST:
         reasons.append('inline_untranslated')
 
-    if HAN.search(zs_no_paren):
+    has_han_no_paren = bool(HAN.search(zs_no_paren))
+    if has_han_no_paren:
         if any(word not in _DIACRITIC_ALLOWLIST and
-               (word not in _RAIL_DIACRITIC_IDENTIFIERS or
-                not re.search(r'(?<!\w)' + re.escape(word) + r'(?!\w)', ss))
+               (word not in _RAIL_DIACRITIC_IDENTIFIERS or not _has_word_token(ss, word))
                for word in (m.group(0) for m in _DIACRITIC_WORD_RE.finditer(zs_no_paren))):
             reasons.append('untranslated_foreign_place')
         elif _BARE_FOREIGN_PLACE_RE.search(zs_no_paren):
             reasons.append('untranslated_foreign_place')
 
-    if HAN.search(zs):
+    if has_han_no_paren or HAN.search(zs):
         m_awk = _AWKWARD_VEHICLE_CARD_RE.search(zs)
         if m_awk and m_awk.group(1) not in _VEH_CODE_AFTER_TYPE:
             reasons.append('awkward_vehicle_card')
@@ -1079,14 +1234,13 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
             break
 
     if 'class' in ss.lower():
+        kept_cls = {m.group(1) for m in _UK_CLASS_ZH_RE.finditer(zs)}
+        bad_cls = {m.group(1) or m.group(2) for m in _ZH_MISTRANSLATED_CLASS_RE.finditer(zs)}
         for m_cls in _UK_CLASS_NUM_RE.finditer(ss):
             cls_num = m_cls.group(1)
             if cls_num.split('/', 1)[0] in _NON_UK_CLASS_NUMS:
                 continue
-            if (
-                not re.search(rf'(?<![A-Za-z0-9])Class\s*{re.escape(cls_num)}(?![A-Za-z0-9])', zs, re.I)
-                and re.search(rf'(?:(?<!\d){re.escape(cls_num)}\s*(?:型|级|系列)|车型\s*{re.escape(cls_num)}(?!\d))', zs)
-            ):
+            if cls_num not in kept_cls and cls_num in bad_cls:
                 reasons.append('class_xx_mistranslated')
                 break
 
@@ -1145,6 +1299,8 @@ _UK_CLASS_NUM_RE = re.compile(r'\bClass\s+(\d{2,3}(?:/\d+)?)\b', re.I)
 
 _WS_HYPHEN_RE = re.compile(r'[\s-]+')
 _TEMP_SRC_RE = re.compile(r'(-?\d+(?:\.\d+)?)\s*°?[Cc]')
+_TEMP_TGT_RE = re.compile(r'(-?\d+(?:\.\d+)?)\s*(?:℃|°C)')
+_MULTI_SENT_PUNCT_RE = re.compile(r'[.!?]+')
 _UNIT_READING_RE = re.compile(
     r'(?:[+-]?\d+(?:[.,]\d+)?|\{[A-Za-z0-9_]+\})\s*(?:°C|°F|℃|\b[CF]\b|bar|km/h|mph|kph|kN|kV|kW|MW|Hz|psi|rpm|mm|cm|m|t|%)',
     re.I,
@@ -1171,7 +1327,7 @@ _VERBATIM_RAIL_TOKENS = frozenset({
 _VERBATIM_RAIL_TOKENS_NORM = frozenset(_WS_HYPHEN_RE.sub('', k).casefold() for k in _VERBATIM_RAIL_TOKENS)
 
 
-def audit_translation(source: str, target: str) -> list[str]:
+def audit_translation(source: str, target: str, *, hard_reasons: list[str] | None = None) -> list[str]:
     """Run grammar/placeholder/number/artifact/truncation/domain QA checks on a translated pair."""
     issues: list[str] = []
     if not isinstance(target, str) or not target.strip() or target.strip() == 'TBT':
@@ -1183,7 +1339,8 @@ def audit_translation(source: str, target: str) -> list[str]:
     verbatim_exempt = False
     if not has_han or unchanged:
         temp = _TEMP_SRC_RE.fullmatch(s_stripped)
-        same_temp = bool(temp and re.fullmatch(re.escape(temp[1]) + r'\s*(?:℃|°C)', t_stripped))
+        temp_t = _TEMP_TGT_RE.fullmatch(t_stripped) if temp else None
+        same_temp = bool(temp and temp_t and temp_t.group(1) == temp.group(1))
         _norm_src = _WS_HYPHEN_RE.sub('', s_stripped).casefold()
         _norm_tgt = _WS_HYPHEN_RE.sub('', t_stripped).casefold()
         same_rail_acronym = bool(
@@ -1239,7 +1396,8 @@ def audit_translation(source: str, target: str) -> list[str]:
         non_space = [c for c in bare_t if not c.isspace()]
         if non_space and sum(c.isascii() and c.isalpha() for c in non_space) / len(non_space) > 0.65:
             issues.append('high_latin_ratio')
-    for tag in hard_rejection_reasons(source, target):
+    hr = hard_reasons if hard_reasons is not None else hard_rejection_reasons(source, target)
+    for tag in hr:
         if tag not in issues and tag != 'invalid_basic':
             issues.append(tag)
     if 'bare_foreign_word' not in issues and find_bare_foreign_words(source, target):
@@ -1259,7 +1417,7 @@ def is_boilerplate_drive_service_desc(source: str) -> bool:
     if not _BOILERPLATE_DRIVE_RE.match(s):
         return False
     stripped = _ABBREV_DOT_RE.sub('', s).rstrip('.!?')
-    return not re.search(r'[.!?]+', stripped)
+    return not _MULTI_SENT_PUNCT_RE.search(stripped)
 
 
 def is_prefixed_non_service_title(source: str) -> bool:

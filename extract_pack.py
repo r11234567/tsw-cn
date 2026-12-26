@@ -9,7 +9,7 @@ import re
 import shutil
 import subprocess
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
@@ -425,15 +425,49 @@ def main(argv=None):
         else:
             need_list.append(pak)
 
+    def _run_cancellable_pool(fn, items, max_workers: int = 6):
+        """Bounded parallel runner that cancels pending futures immediately on KeyboardInterrupt/error."""
+        items = list(items)
+        if not items:
+            return []
+        results = [None] * len(items)
+        pool = ThreadPoolExecutor(max_workers=max_workers)
+        futs: dict = {}
+        interrupted = False
+        try:
+            queue = iter(enumerate(items))
+            while True:
+                while len(futs) < max_workers:
+                    nxt = next(queue, None)
+                    if nxt is None:
+                        break
+                    idx, item = nxt
+                    futs[pool.submit(fn, item)] = idx
+                if not futs:
+                    break
+                done = next(as_completed(futs))
+                idx = futs.pop(done)
+                results[idx] = done.result()
+        except BaseException:
+            interrupted = True
+            for f in futs:
+                f.cancel()
+            raise
+        finally:
+            pool.shutdown(wait=not interrupted, cancel_futures=True)
+        return results
+
     if need_list:
         print(f'Indexing {len(need_list)} new/updated PAKs...', flush=True)
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            for pak, paths in zip(need_list, pool.map(lambda p: list_pak(p, {}, force=True), need_list)):
-                size, mtime_ns = pak_stat(pak)
-                index_cache[str(pak.resolve())] = {'size': size, 'mtime_ns': mtime_ns, 'paths': paths}
-                pak_paths_map[pak] = paths
+        indexed = _run_cancellable_pool(lambda p: (p, list_pak(p, {}, force=True)), need_list, max_workers=6)
+        for pak, paths in indexed:
+            size, mtime_ns = pak_stat(pak)
+            index_cache[str(pak.resolve())] = {'size': size, 'mtime_ns': mtime_ns, 'paths': paths}
+            pak_paths_map[pak] = paths
 
-    INDEX_CACHE_PATH.write_text(json.dumps(index_cache, ensure_ascii=False), encoding='utf-8')
+    _idx_tmp = INDEX_CACHE_PATH.with_suffix('.json.tmp')
+    _idx_tmp.write_text(json.dumps(index_cache, ensure_ascii=False), encoding='utf-8')
+    _idx_tmp.replace(INDEX_CACHE_PATH)
 
     # 2. Extract Core locres + coredata DLC locres
     core_tables = defaultdict(dict)
@@ -453,8 +487,7 @@ def main(argv=None):
         root = unpack_selected(pak, 'core', wanted, force=args.force_rescan)
         return pak, root, wanted
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        for pak, root, wanted in pool.map(process_core_pak, core_paks):
+    for pak, root, wanted in _run_cancellable_pool(process_core_pak, core_paks, max_workers=6):
             if not root:
                 continue
             for rel_str in wanted:
@@ -480,8 +513,7 @@ def main(argv=None):
         wanted = dlc_locres_wanted[pak]
         return pak, unpack_selected(pak, 'DLC', wanted, force=args.force_rescan), wanted
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        for pak, root, wanted in pool.map(unpack_dlc_locres, list(dlc_locres_wanted)):
+    for pak, root, wanted in _run_cancellable_pool(unpack_dlc_locres, list(dlc_locres_wanted), max_workers=6):
             for rel_str in wanted:
                 rel = Path(rel_str)
                 locale = rel.parent.name
@@ -686,8 +718,7 @@ def main(argv=None):
 
         if unlisted_tasks:
             print(f'Scanning {len(unlisted_tasks)} no-zh DLC PAKs for unlisted keys & .uexp module sequence...', flush=True)
-            with ThreadPoolExecutor(max_workers=6) as pool:
-                for pak_stem, found, menu_only, mod_index in pool.map(scan_dlc_unlisted, unlisted_tasks):
+            for pak_stem, found, menu_only, mod_index in _run_cancellable_pool(scan_dlc_unlisted, unlisted_tasks, max_workers=6):
                     if mod_index:
                         key_modules_by_pak[pak_stem].update(mod_index)
                     slots = pak_to_slots.get(pak_stem, [])
@@ -973,8 +1004,7 @@ def main(argv=None):
             root = unpack_selected(pak, 'user-mod', wanted, force=args.force_rescan)
             return pak, root, locres_wanted, uexps
 
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            raw_mod_results = list(pool.map(extract_mod_pak, selected_mod_paks))
+        raw_mod_results = _run_cancellable_pool(extract_mod_pak, selected_mod_paks, max_workers=6)
 
         # Load historical mod key registry so cross-mod & intra-mod ambiguity checks work in mods_delta mode too
         mod_key_registry: dict[str, dict[str, list[str] | str]] = {}
@@ -1097,6 +1127,7 @@ def main(argv=None):
     binary_patches: dict[str, bytes] = {}
     binary_sources = {}
     if include_dlc and not args.no_binary_patches:
+        binary_patch_warnings: list[dict[str, str]] = []
         for asset_base, old_ascii, new_zh in DLC_BINARY_PATCH_SPECS:
             uasset_rel = f'{asset_base}.uasset'
             uexp_rel = f'{asset_base}.uexp'
@@ -1116,6 +1147,7 @@ def main(argv=None):
                 )
             except ValueError as err:
                 print(f'[WARNING] Skipped binary patch {asset_base}: {err}', flush=True)
+                binary_patch_warnings.append({'asset': asset_base, 'pak': owner.stem, 'error': str(err)})
                 continue
             binary_patches[uasset_rel] = new_uasset
             binary_patches[uexp_rel] = new_uexp
@@ -1150,6 +1182,7 @@ def main(argv=None):
         'reference_v4': reference_summary,
         'binary_mode': 'separate' if binary_patches else 'none',
         'binary_sources': binary_sources,
+        'binary_patch_warnings': binary_patch_warnings if include_dlc else [],
         'rail_terms': term_summary,
         'bundle_mode': bundle_mode,
         'dlc_scope': args.dlc_scope,
@@ -1168,6 +1201,7 @@ def main(argv=None):
             'mods_count': len(mod_tables_out['mods']),
             'official_memory': len(official_memory),
             'binary_patches': len(binary_patches),
+            'binary_patch_warnings': len(binary_patch_warnings) if include_dlc else 0,
         },
     }
     if diff_summary is not None:
