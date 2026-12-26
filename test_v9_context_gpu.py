@@ -1465,6 +1465,91 @@ class V9ContextAndGpuTests(unittest.TestCase):
             [],
         )
 
+    def test_v933_official_audit_import_and_policy_guardrails(self):
+        """Verify /zh/ slot alignment, longest-match whitelist, en-conditioned filters, incremental merge, mutex, and policy schema."""
+        import zipfile
+        import import_official_audit
+        import text_ops
+
+        # 1) Slot path normalization & region detection
+        self.assertEqual(
+            import_official_audit.to_zh_slot('TS2Prototype/Plugins/DLC/AWL_Class66/Content/Localization/AWL_Class66/AWL_Class66.locres'),
+            'TS2Prototype/Plugins/DLC/AWL_Class66/Content/Localization/AWL_Class66/zh/AWL_Class66.locres',
+        )
+        self.assertEqual(text_ops.infer_pak_region_context(['TadamiLine'])[0], 'jp')
+        for uk_pak in ('BCC_Regional_Railways', 'NewJourneys1972', 'AiredaleWharfedaleLines'):
+            self.assertEqual(text_ops.infer_pak_region_context([uk_pak])[0], 'uk', uk_pak)
+
+        # 2) reference_policy.json schema & exact substring match
+        policy = json.loads((ROOT / 'reference_policy.json').read_text(encoding='utf-8'))
+        self.assertIsInstance(policy['hold_paks'], dict)
+        self.assertIn('SantaFeOnCajonPass', policy['hold_paks'])
+        self.assertTrue(any(p[0] == 'stopped short of' and p[1] == '已在连挂范围内' for p in policy['reject_pairs']))
+        self.assertIn(
+            'domain_mistranslation',
+            text_ops.hard_rejection_reasons(
+                'You have stopped short of the coupling range.',
+                '你已在连挂范围内停车。',
+            ),
+        )
+
+        # 3) End-to-end import_official_audit on synthetic audit ZIP
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            zpath = td / 'audit.zip'
+            fixes_path = td / 'official_fixes.json'
+            ret_out = td / 'audit_retranslate_clean.json'
+
+            manual_slot = 'TS2Prototype/Plugins/DLC/Test/Content/Localization/Test/zh/Test.locres'
+            fixes_path.write_text(json.dumps([
+                {
+                    'pak': 'TestDLC', 'slot': manual_slot, 'native_hash': 1,
+                    'source': 'Master Key', 'previous': '主密钥', 'translation': '主控钥匙',
+                    'reason': 'manual', 'keys': ['/MANUAL1'],
+                }
+            ], ensure_ascii=False), encoding='utf-8')
+
+            with zipfile.ZipFile(zpath, 'w') as zf:
+                zf.writestr('00_dlc_scorecard.csv', (
+                    'dlc_pak,region,total_keys,keep,batch_replace,retranslate,pending,keep_rate,batch_replace_rate,retranslate_rate,recommend_action\n'
+                    'SantaFeOnCajonPass,us,2008,163,3,1842,0,8.1%,0.1%,91.7%,overhaul_full\n'
+                    'TestDLC,uk,100,80,15,5,0,80.0%,15.0%,5.0%,patch_and_retranslate_bad_keys\n'
+                ))
+                zf.writestr('02_retranslate_keys.json', json.dumps({
+                    'SantaFeOnCajonPass': [{'slot': 'TS2Prototype/Plugins/DLC/SF/Content/Localization/SF/SF.locres', 'loc_key': '/SF1', 'en': 'Hello', 'zh': '', 'reason': 'missing_zh', 'stage': 'rule'}],
+                    'TestDLC': [
+                        {'slot': 'TS2Prototype/Plugins/DLC/Test/Content/Localization/Test/Test.locres', 'loc_key': '/PH1', 'en': '{Format}', 'zh': '', 'reason': 'missing_zh', 'stage': 'rule'},
+                        {'slot': 'TS2Prototype/Plugins/DLC/Test/Content/Localization/Test/Test.locres', 'loc_key': '/KFALSE', 'en': 'Valid text', 'zh': '有效文本', 'reason': 'K (替换片段校验未通过)', 'stage': 'llm'},
+                        {'slot': 'TS2Prototype/Plugins/DLC/Test/Content/Localization/Test/Test.locres', 'loc_key': '/REALRET', 'en': 'Stopped short of platform', 'zh': '已在连挂范围内停车', 'reason': '语义相反', 'stage': 'llm'},
+                    ],
+                }, ensure_ascii=False))
+                zf.writestr('03_full_audit_detail.csv', (
+                    'dlc_pak,slot,loc_key,en,zh,verdict,find,replace,reason\n'
+                    'TestDLC,TS2Prototype/Plugins/DLC/Test/Content/Localization/Test/Test.locres,/K1,Move Throttle lever,移动节流阀手柄,batch_replace,节流阀,牵引力手柄,test\n'
+                    'TestDLC,TS2Prototype/Plugins/DLC/Test/Content/Localization/Test/Test.locres,/K2,Open Regulator,打开节流阀,batch_replace,节流阀,牵引力手柄,steam\n'
+                    'TestDLC,TS2Prototype/Plugins/DLC/Test/Content/Localization/Test/Test.locres,/K3,Service {Service},已使用 {Service},batch_replace,已使用,已施加,bad_service\n'
+                    'TestDLC,TS2Prototype/Plugins/DLC/Test/Content/Localization/Test/Test.locres,/K4,Brakes Applied,制动已使用,batch_replace,已使用,已施加,ok_applied\n'
+                    'TestDLC,TS2Prototype/Plugins/DLC/Test/Content/Localization/Test/Test.locres,/MANUAL1,Master Key,集电弓,batch_replace,集电弓,受电弓,conflict\n'
+                    'TestDLC,TS2Prototype/Plugins/DLC/Test/Content/Localization/Test/Test.locres,/REALRET,Pantograph,集电弓,batch_replace,集电弓,受电弓,mutex\n'
+                ))
+
+            stats = import_official_audit.import_audit_zip(zpath, fixes_path=fixes_path, retranslate_out=ret_out)
+            self.assertEqual(stats['overhaul_paks'], ['SantaFeOnCajonPass'])
+            self.assertEqual(stats['clean_retranslate_rows'], 1)
+            self.assertEqual(stats['skipped_placeholder'], 1)
+            self.assertEqual(stats['skipped_k_false'], 1)
+            self.assertEqual(stats['skipped_existing_conflict'], 1)
+            self.assertEqual(stats['skipped_retranslate_mutex'], 1)
+
+            merged = json.loads(fixes_path.read_text(encoding='utf-8'))
+            by_key = {k: g for g in merged for k in g['keys']}
+            self.assertEqual(by_key['/MANUAL1']['translation'], '主控钥匙')  # manual entry preserved
+            self.assertEqual(by_key['/K1']['translation'], '移动牵引手柄')  # longest-match prevents 牵引手柄手柄
+            self.assertNotIn('/K2', by_key)  # Regulator excluded
+            self.assertNotIn('/K3', by_key)  # Service {Service} excluded
+            self.assertEqual(by_key['/K4']['translation'], '制动已施加')  # Applied accepted
+            self.assertNotIn('/REALRET', by_key)  # mutex with retranslate
+
 
 if __name__ == '__main__':
     unittest.main()

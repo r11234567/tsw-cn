@@ -959,6 +959,9 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'\bMedway\s+Valley\b', re.I), re.compile(r'梅德韦谷'), 'Medway Valley 请统一译作“梅德韦河谷”（如“梅德韦河谷线”），勿漏掉“河”字'),
     (re.compile(r'\bTrafford\s+Park\b', re.I), re.compile(r'特拉福德帕克'), 'Trafford Park 应译作“特拉福德公园”，勿音译为“特拉福德帕克”'),
     (re.compile(r'\bwagon\s+train\b', re.I), re.compile(r'货车列车'), 'wagon train 应译为“货运列车”，勿直译为“货车列车”'),
+    (re.compile(r'\bstopped\s+short\s+of\b', re.I), re.compile(r'已在连挂范围内|范围内停车'), 'stopped short of 指未到达/提前停车，严禁反译为“已在连挂范围内/范围内停车”'),
+    (re.compile(r'\bDunblane\b', re.I), re.compile(r'阿洛厄'), 'Dunblane 应译为“邓布兰”，勿误译为“阿洛厄”'),
+    (re.compile(r'\bCardiff\s+Central\b', re.I), re.compile(r'坎顿车库'), 'Cardiff Central 应译为“卡迪夫中央站”，勿误译为“坎顿车库”'),
     (re.compile(r'\bTilbury\b', re.I), re.compile(r'蒂尔堡'), '英国泰晤士河口 Tilbury 应译作“蒂尔伯里”，勿混淆为荷兰“蒂尔堡”（Tilburg）'),
     (re.compile(r'\bJn\.?(?:\s|$)', re.I), re.compile(r'^(?!.*(?:枢纽|联轨|交汇|道岔)).*站$'), '英国铁路地名缩写 Jn.（Junction）应译作“枢纽”，请勿省略 Jn. 并硬加“站”'),
     (re.compile(r'\bStatic\b', re.I), re.compile(r'静态展示'), '铁路时刻表/编组中的 Static 指“静态编组/静态列车”，请勿译作“静态展示”'),
@@ -1705,7 +1708,7 @@ _REGION_CA_RE = re.compile(r'(?:oakville|canadian\s*national|canadian\s*pacific|
 _REGION_CA_CS_RE = re.compile(r'(?:^|[-_\s])(?:CN|CP)_(?=(?:GP|SD|ES|AC|C44|MP|F40|F59|Dash|Oakville|Rail|Freight|Loco|Route))')
 _REGION_US_RE = re.compile(r'(?:santafe|cajon|socal|bnsf|sandpatch|horseshoe|clinchfield|sherman|harlem|peninsula|norfolk|ns_heritage|dash8|dash9|sd70|sd40|gp38|gp40|es44|c40|ac4400|amtrak|csx|metrolink|caltrain|lirr|mbta|njt)', re.I)
 _REGION_DE_RE = re.compile(r'(?:neckartal|nek_dbb|nurnberg|nuremberg|kassel|koln|aachen|spessart|almtal|austria|semmering|vorarlberg|frankfurt|munich|münchen|hamburg|bremen|stuttgart|leipzig|ruhr|oebb|öbb|eurofima|westbahn|(?<![A-Za-z])dbb?(?![A-Za-z])|(?<![A-Za-z])br(?:23|101|110|111|112|114|140|143|145|146|155|182|185|187|193|194|204|218|363|401|403|406|411|412|422|423|425|442|612|628|642|766)(?![0-9])|(?<![A-Za-z])e94(?![0-9])|sbn|srm|vbrg|dresden)', re.I)
-_REGION_UK_RE = re.compile(r'(?:wcml|ecml|gwml|lner|crewe|preston|manchester|birmingham|cross.?city|medway|faversham|paddington|thames|ecw|london|southeastern|great.?western|greater.?anglia|south.?yorkshire|severn.?valley|ukgb|branded.?fca|gwr|tpe|tfw|emr|colas|freightliner|class[\s_-]*\d{2,3}|(?<![A-Za-z])cl-|(?<![A-Za-z])hst(?![A-Za-z]))', re.I)
+_REGION_UK_RE = re.compile(r'(?:wcml|ecml|gwml|lner|crewe|preston|manchester|birmingham|cross.?city|medway|faversham|paddington|thames|ecw|london|southeastern|great.?western|greater.?anglia|south.?yorkshire|severn.?valley|ukgb|branded.?fca|bcc_regional|newjourneys1972|airedale|wharfedale|gwr|tpe|tfw|emr|colas|freightliner|class[\s_-]*\d{2,3}|(?<![A-Za-z])cl-|(?<![A-Za-z])hst(?![A-Za-z]))', re.I)
 
 _REGION_STAGE2_CODES: tuple[tuple[str, re.Pattern], ...] = (
     ('cz', re.compile(r'(?:^|[-_\s])CZ(?:[-_\s]|$)')),

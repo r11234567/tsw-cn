@@ -2,13 +2,22 @@
   "version": 2,
   "hold_paks": {
     "TSW2PaddingtonReading": "大西快线的 Swansea 终点和 HC 服务存在可复现错译，复核前暂停整包供稿",
-    "RivieraLine": "里维埃拉线的显示名称和站名有历史反馈，暂隔离供稿，等待游戏内核验"
+    "RivieraLine": "里维埃拉线的显示名称和站名有历史反馈，暂隔离供稿，等待游戏内核验",
+    "SantaFeOnCajonPass": "全量审计确认 91.7%（1,842/2,008）官中质量不达标，隔离供稿并按无官中 DLC 整包重翻"
   },
   "hold_table_types": ["unlocalized", "official_fix", "official_stale"],
   "reject_pairs": [
     ["Swansea", "梅登黑德", "目的地不符"],
     [" HC service ", "遗产", "大西快线运营商语义错误"],
-    ["Master Key", "主密钥", "驾驶室钥匙误用计算机术语"]
+    ["Master Key", "主密钥", "驾驶室钥匙误用计算机术语"],
+    ["stopped short of", "已在连挂范围内", "语义相反：stopped short of 指未到达/提前停车，非已在连挂范围内"],
+    ["Dunblane", "阿洛厄", "站名错译：Dunblane 为邓布兰，非阿洛厄"],
+    ["Cardiff Central", "坎顿车库", "站名错译：Cardiff Central 为卡迪夫中央站，非坎顿车库"],
+    ["Stand", "窗台", "动词 Stand 误译为名词窗台"],
+    ["Light Loco", "轻型机车", "铁路术语误译：Light Loco 应为单机"],
+    ["Pantograph", "集电弓", "大陆标准术语应为受电弓"],
+    ["Throttle", "节流阀", "机车牵引手柄勿译节流阀"],
+    ["Coast", "空挡滑行", "铁路术语 Coasting 应为惰行"]
   ],
   "min_paks": 1
 }

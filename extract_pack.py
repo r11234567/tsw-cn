@@ -341,6 +341,8 @@ def main(argv=None):
                         help='DLC selection scope: unlocalized tables + official-fix/stale keys, or all official gaps')
     parser.add_argument('--overhaul-official-paks', nargs='+', default=[], metavar='PAK',
                         help='Force full AI retranslation of specified official-zh DLC PAKs (packed separately as TSW7-ZH-OfficialOverhaul_P.pak)')
+    parser.add_argument('--audit-retranslate', type=Path, default=None,
+                        help='Cleaned official-audit retranslate JSON (exact pak/slot/loc_key + overhaul_paks)')
     parser.add_argument('--fix-ref-dir', type=Path,
                         help='Optional reference .locres tree used strictly to locate known-bad official keys')
     parser.add_argument('--no-fix-ref', action='store_true', help='Disable locating official-fix keys from --fix-ref-dir')
@@ -640,8 +642,38 @@ def main(argv=None):
 
     recovered = []
     vehicle_aliases = defaultdict(dict)
+    audit_force_pairs: set[tuple[str, str]] = set()
     if include_dlc:
+        def _to_zh_slot(s: str) -> str:
+            s = (s or '').replace('\\', '/').strip()
+            if not s or '/zh/' in s or not s.endswith('.locres'):
+                return s
+            parent, _, fname = s.rpartition('/')
+            return f'{parent}/zh/{fname}' if parent else f'zh/{fname}'
+
         overhaul_targets = [t.strip().lower() for t in (args.overhaul_official_paks or ()) if t and t.strip()]
+        audit_retranslate_exact: set[tuple[str, str, str]] = set()
+        if args.audit_retranslate and args.audit_retranslate.is_file():
+            raw_audit = json.loads(args.audit_retranslate.read_text(encoding='utf-8'))
+            if isinstance(raw_audit, dict) and ('keys' in raw_audit or 'overhaul_paks' in raw_audit):
+                for p in raw_audit.get('overhaul_paks', ()):
+                    if str(p).strip():
+                        overhaul_targets.append(str(p).strip().lower())
+                for item in raw_audit.get('keys', ()):
+                    pk = str(item.get('pak', '')).strip()
+                    sl = _to_zh_slot(str(item.get('slot', '')))
+                    lk = str(item.get('loc_key', '')).strip()
+                    if pk and sl and lk:
+                        audit_retranslate_exact.add((pk, sl, lk))
+            elif isinstance(raw_audit, dict):
+                for pk, items in raw_audit.items():
+                    for item in (items or ()):
+                        sl = _to_zh_slot(str(item.get('slot', '')))
+                        lk = str(item.get('loc_key', '')).strip()
+                        if pk and sl and lk:
+                            audit_retranslate_exact.add((str(pk).strip(), sl, lk))
+            print(f'[官中审计重翻] 加载精准重翻键 {len(audit_retranslate_exact):,} 个，整包重翻目标 {len(set(overhaul_targets))} 个', flush=True)
+
         def _matches_overhaul(pak_name: str, pak_stem: str) -> bool:
             if not overhaul_targets:
                 return False
@@ -769,7 +801,8 @@ def main(argv=None):
                 oz = zh.get(key)
                 m_info = pak_mod_index.get(key)
                 m_name, m_ord = (m_info[0], m_info[1]) if m_info else ('', None)
-                if is_overhaul:
+                is_audit_ret = (pak_name, slot, key) in audit_retranslate_exact
+                if is_overhaul or is_audit_ret:
                     if not is_translatable(source):
                         entries_out.append([key, h, source, None])
                         counts['literal'] += 1
@@ -777,8 +810,11 @@ def main(argv=None):
                         german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
                         sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord)
                         entries_out.append([key, h, None, sid])
+                        audit_force_pairs.add((pak_name, sid))
                         if m_info:
                             slot_key_modules[key] = [m_name, m_ord]
+                        if is_audit_ret:
+                            counts['fix_keys'] += 1
                         counts['pending'] += 1
                 elif (slot, key) in exact_fixes:
                     entries_out.append([key, h, exact_fixes[slot,key], None])
@@ -1206,6 +1242,8 @@ def main(argv=None):
     }
     if diff_summary is not None:
         meta['diff_summary'] = diff_summary
+    if audit_force_pairs:
+        meta['audit_force_items'] = [[p, s] for p, s in sorted(audit_force_pairs)]
 
     with ZipFile(out_zip, 'w', compression=ZIP_DEFLATED) as archive:
         zip_write_json(archive, 'meta.json', meta)

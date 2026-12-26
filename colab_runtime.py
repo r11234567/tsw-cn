@@ -1667,16 +1667,31 @@ def compute_work_plan(
 
     forced_set = {p.strip().lower() for p in force_retranslate_paks if p.strip()}
     force_all = 'all' in forced_set
+    _meta_dict = globals().get('META') or {}
+    audit_force_pairs = {
+        (str(p).strip().lower(), str(s).strip())
+        for p, s in (_meta_dict.get('audit_force_items') or ())
+        if p and s
+    }
+    audit_force_sids_flat = {str(s).strip() for s in (_meta_dict.get('audit_force_sids') or ()) if s}
 
-    def is_forced_sid(sid: str) -> bool:
-        if force_all:
+    def is_forced_sid(sid: str, pak_name: str | None = None) -> bool:
+        if force_all or sid in audit_force_sids_flat:
             return True
-        if not forced_set:
+        if pak_name is not None:
+            low = pak_name.lower()
+            short = pak_name.removeprefix('TS2Prototype-WindowsNoEditor-').lower()
+            if (low, sid) in audit_force_pairs or (short, sid) in audit_force_pairs:
+                return True
+            if forced_set and (low in forced_set or short in forced_set):
+                return True
             return False
         for pak in strings[sid]['paks']:
             low = pak.lower()
             short = pak.removeprefix('TS2Prototype-WindowsNoEditor-').lower()
-            if low in forced_set or short in forced_set:
+            if (low, sid) in audit_force_pairs or (short, sid) in audit_force_pairs:
+                return True
+            if forced_set and (low in forced_set or short in forced_set):
                 return True
         return False
 
@@ -1906,7 +1921,7 @@ def compute_work_plan(
         for p in raw_paks:
             region_groups[pak_contexts[p][0]].append(p)
         is_cross_region = len(region_groups) > 1
-        forced = is_forced_sid(sid)
+        sid_forced = is_forced_sid(sid)
         is_ctx_cab = ctx_first_mode and (rec_role == 'cab_ui' or bool(_SHORT_STATE_RE.fullmatch(src.strip())))
         is_iso = _route_mode() or needs_context_isolated_tm(src) or is_ctx_cab
         allow_global = (not _route_mode() and not is_ctx_cab and not is_cross_region
@@ -1922,6 +1937,7 @@ def compute_work_plan(
             pak_slots = [sorted(raw_paks)[0]]
 
         for idx_p, pak_name in enumerate(pak_slots):
+            forced = is_forced_sid(sid, pak_name) if len(pak_slots) > 1 else sid_forced
             region, ctx_domain, ctx_label = pak_contexts[pak_name]
             if is_cross_region and not (is_iso or src in edited_sources):
                 work_id = sid if idx_p == 0 else f'region::{region}::{sid}'
