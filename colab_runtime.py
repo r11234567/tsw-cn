@@ -204,6 +204,7 @@ print(
 # %% engine
 import atexit
 import signal
+import socket
 from contextlib import contextmanager
 
 REPAK_LINUX_URL = 'https://github.com/trumank/repak/releases/download/v0.2.3/repak_cli-x86_64-unknown-linux-gnu.tar.xz'
@@ -525,7 +526,93 @@ TM_SYNC_BATCH_LINES = 20
 
 _ACTIVE_SESSIONS_LOCK = threading.Lock()
 _ACTIVE_SESSIONS: set = set()
+_ACTIVE_SOCKETS_LOCK = threading.Lock()
+_ACTIVE_SOCKETS: set = set()
 _STOP_EVENT = threading.Event()
+
+
+def _register_active_socket(sock) -> None:
+    if sock is None:
+        return
+    with _ACTIVE_SOCKETS_LOCK:
+        if _STOP_EVENT.is_set():
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                sock.close()
+            except Exception:
+                pass
+            raise OSError('HTTP request aborted')
+        _ACTIVE_SOCKETS.add(sock)
+
+
+def _build_abortable_adapter():
+    import urllib3.connection
+    import urllib3.connectionpool
+    from requests.adapters import HTTPAdapter
+
+    class _TrackedHTTPConnection(urllib3.connection.HTTPConnection):
+        def _new_conn(self):
+            conn = super()._new_conn()
+            _register_active_socket(conn)
+            return conn
+
+        def connect(self):
+            super().connect()
+            _register_active_socket(self.sock)
+
+        def close(self):
+            s = getattr(self, 'sock', None)
+            if s is not None:
+                with _ACTIVE_SOCKETS_LOCK:
+                    _ACTIVE_SOCKETS.discard(s)
+            super().close()
+
+    class _TrackedHTTPSConnection(urllib3.connection.HTTPSConnection):
+        def _new_conn(self):
+            conn = super()._new_conn()
+            _register_active_socket(conn)
+            return conn
+
+        def connect(self):
+            super().connect()
+            _register_active_socket(self.sock)
+
+        def close(self):
+            s = getattr(self, 'sock', None)
+            if s is not None:
+                with _ACTIVE_SOCKETS_LOCK:
+                    _ACTIVE_SOCKETS.discard(s)
+            super().close()
+
+    class _TrackedHTTPPool(urllib3.connectionpool.HTTPConnectionPool):
+        ConnectionCls = _TrackedHTTPConnection
+
+    class _TrackedHTTPSPool(urllib3.connectionpool.HTTPSConnectionPool):
+        ConnectionCls = _TrackedHTTPSConnection
+
+    class _AbortableHTTPAdapter(HTTPAdapter):
+        def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+            super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+            self.poolmanager.pool_classes_by_scheme = {
+                **self.poolmanager.pool_classes_by_scheme,
+                'http': _TrackedHTTPPool,
+                'https': _TrackedHTTPSPool,
+            }
+
+        def proxy_manager_for(self, proxy, **proxy_kwargs):
+            mgr = super().proxy_manager_for(proxy, **proxy_kwargs)
+            if hasattr(mgr, 'pool_classes_by_scheme'):
+                mgr.pool_classes_by_scheme = {
+                    **mgr.pool_classes_by_scheme,
+                    'http': _TrackedHTTPPool,
+                    'https': _TrackedHTTPSPool,
+                }
+            return mgr
+
+    return _AbortableHTTPAdapter()
 
 
 def reset_stop_signal() -> None:
@@ -533,8 +620,20 @@ def reset_stop_signal() -> None:
 
 
 def abort_active_http() -> None:
-    """Signal worker threads to stop and immediately close all active HTTP sessions to unblock in-flight reads."""
-    _STOP_EVENT.set()
+    """Signal worker threads to stop and immediately shut down all in-flight sockets and HTTP sessions."""
+    with _ACTIVE_SOCKETS_LOCK:
+        _STOP_EVENT.set()
+        socks = list(_ACTIVE_SOCKETS)
+        _ACTIVE_SOCKETS.clear()
+    for sock in socks:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
+            sock.close()
+        except Exception:
+            pass
     with _ACTIVE_SESSIONS_LOCK:
         sessions = list(_ACTIVE_SESSIONS)
         _ACTIVE_SESSIONS.clear()
@@ -554,6 +653,9 @@ def _get_http_session():
     sess = getattr(_THREAD_LOCAL, 'session', None)
     if sess is None:
         sess = requests.Session()
+        adapter = _build_abortable_adapter()
+        sess.mount('http://', adapter)
+        sess.mount('https://', adapter)
         _THREAD_LOCAL.session = sess
         with _ACTIVE_SESSIONS_LOCK:
             _ACTIVE_SESSIONS.add(sess)
@@ -1055,12 +1157,9 @@ def load_imported_paks(import_dir: Path, repak_bin: Path, dlc_tables: dict, mod_
 
 _PROMPT_TERM_STOPWORDS = {
     'on', 'off', 'set', 'high', 'low', 'fast', 'slow', 'hold', 'both', 'normal',
-    'car', 'coach', 'sand', 'blind', 'active', 'volume', 'forward', 'reverse',
-    'cabin', 'isolated', 'released', 'intermittent', 'energised', 'open', 'close',
-    'northern', 'neutral', 'couple',
-    'jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec',
-    'bright', 'lap', 'junction', 'proceed', 'approach', 'clearance',
-    'guard', 'summit',
+    'active', 'bright', 'neutral', 'volume', 'forward', 'reverse', 'open', 'close', 'couple',
+    'may', 'mar', 'apr', 'lap', 'junction', 'proceed', 'approach', 'clearance', 'northern',
+    'guard', 'summit', 'jan', 'feb', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec',
 }
 
 
@@ -2534,12 +2633,14 @@ def llm_translate_batch(
             resp = _get_http_session().post(
                 endpoint_url + '/v1/chat/completions', headers=req_headers, timeout=(10, 600), json=payload
             )
+            if _STOP_EVENT.is_set():
+                raise KeyboardInterrupt('任务已中断，已关闭在途连接')
             if resp.status_code in (429, 500, 502, 503, 504) and attempt < len(backoffs):
                 if _STOP_EVENT.wait(backoffs[attempt]):
                     raise KeyboardInterrupt('任务已中断')
                 continue
             break
-        except (requests.Timeout, requests.ConnectionError):
+        except (requests.RequestException, OSError):
             if _STOP_EVENT.is_set():
                 raise KeyboardInterrupt('任务已中断，已关闭在途连接')
             if 'server' in globals() and globals()['server'] is not None and globals()['server'].poll() is not None:
@@ -3724,7 +3825,9 @@ def llm_review_batch(
     backoffs = (2, 5, 10)
     resp = None
     for attempt in range(len(backoffs) + 1):
-        if 'server' in globals() and globals()['server'].poll() is not None:
+        if _STOP_EVENT.is_set():
+            raise KeyboardInterrupt('审校任务已中断，停止发起新的推理请求')
+        if 'server' in globals() and globals()['server'] is not None and globals()['server'].poll() is not None:
             raise RuntimeError('推理服务进程已意外退出，请重跑第 3 节后继续。')
         try:
             meter = globals().get('_meter')
@@ -3734,21 +3837,27 @@ def llm_review_batch(
             resp = _get_http_session().post(
                 endpoint_url + '/v1/chat/completions', headers=req_headers, timeout=(10, 600), json=payload
             )
+            if _STOP_EVENT.is_set():
+                raise KeyboardInterrupt('审校任务已中断，已关闭在途连接')
             if compact and resp.status_code in (400, 422, 500) and grammar_err_re.search(resp.text):
                 raise _GrammarThinkingConflict(resp.text[-600:])
             if use_json_schema and thinking_on and resp.status_code in (400, 422, 500) and not context_err_re.search(resp.text):
                 if resp.status_code in (400, 422) or grammar_err_re.search(resp.text):
                     raise _GrammarThinkingConflict(resp.text[-600:])
             if resp.status_code in (429, 500, 502, 503, 504) and attempt < len(backoffs):
-                time.sleep(backoffs[attempt])
+                if _STOP_EVENT.wait(backoffs[attempt]):
+                    raise KeyboardInterrupt('审校任务已中断')
                 continue
             break
-        except (requests.Timeout, requests.ConnectionError):
-            if 'server' in globals() and globals()['server'].poll() is not None:
+        except (requests.RequestException, OSError):
+            if _STOP_EVENT.is_set():
+                raise KeyboardInterrupt('审校任务已中断，已关闭在途连接')
+            if 'server' in globals() and globals()['server'] is not None and globals()['server'].poll() is not None:
                 raise RuntimeError('推理服务进程已意外退出，请重跑第 3 节后继续。')
             if attempt >= len(backoffs):
                 raise
-            time.sleep(backoffs[attempt])
+            if _STOP_EVENT.wait(backoffs[attempt]):
+                raise KeyboardInterrupt('审校任务已中断')
 
     assert resp is not None
     if resp.status_code in (400, 422) and not context_err_re.search(resp.text):
@@ -4714,6 +4823,7 @@ def start_llama_server(
                 stop_server()
                 raise
             if started:
+                reset_stop_signal()
                 active_slots = slots
                 serving_model = model_key
                 globals()['serving_effective_model'] = effective_model
@@ -4739,6 +4849,7 @@ def run_secondary_review(data, progress):
     if not AI_REVIEW_ENABLED:
         print('已关闭模型二审。')
         return
+    reset_stop_signal()
     plan = compute_work_plan(*data, reuse_drive_tm=REUSE_DRIVE_TM, auto_heal_drive_tm=True,
                              run_tag=RUN_TAG, session_id=SESSION_ID)
     ids, hints, drifts = select_ai_review_candidates(
@@ -4867,10 +4978,32 @@ if sample_ids:
         return translate_with_bisect(batch, _preview_row, _preview_val, prompt, base_url,
                                      chosen, headers, feedback_fn=_preview_fb)
     print(f'模型试译 {chosen} | {len(jobs)} 批，最多 {min(slots,len(jobs))} 路 | 不写入正式记忆')
+    reset_stop_signal()
     with InferenceMeter() as meter:
-        with ThreadPoolExecutor(max_workers=slots) as pool:
-            for result in pool.map(_preview_worker, jobs):
-                ans.update(result)
+        pool = ThreadPoolExecutor(max_workers=slots)
+        job_iter = iter(jobs)
+        active_futs: set = set()
+        interrupted = False
+        try:
+            while True:
+                while len(active_futs) < slots:
+                    nxt = next(job_iter, None)
+                    if nxt is None:
+                        break
+                    active_futs.add(pool.submit(_preview_worker, nxt))
+                if not active_futs:
+                    break
+                done = next(as_completed(active_futs))
+                active_futs.remove(done)
+                ans.update(done.result())
+        except BaseException:
+            interrupted = True
+            abort_active_http()
+            for f in active_futs:
+                f.cancel()
+            raise
+        finally:
+            pool.shutdown(wait=not interrupted, cancel_futures=True)
     print(f'结构校验通过 {len(ans)}/{len(sample_ids)}，{len(ans)/meter.elapsed:.2f} 条/秒，'
           f'额外请求 {max(0,meter.calls-len(jobs))} 次。请人工判断译意。')
     for wid in sample_ids:
@@ -4895,26 +5028,37 @@ if REVIEW_ONLY:
     raise RuntimeError('续审模式请直接运行 5b。')
 if globals().get('serving_model') != MODEL or globals().get('server') is None or server.poll() is not None:
     chosen, active_slots = start_llama_server(MODEL, reasoning_effort='off')
-with InferenceMeter():
-    audit_repair_res = run_audit_and_repair(
-        STRINGS, DLC_TABLES, MOD_TABLES, OFFICIAL_MEM, GLOSSARY,
-        endpoint_url=base_url,
-        model_name=chosen,
-        req_headers=headers,
-        active_slots=active_slots,
-        bundle_mode=BUNDLE_MODE,
-        reuse_drive_tm=REUSE_DRIVE_TM,
-        run_tag=RUN_TAG,
-        session_id=SESSION_ID,
-        prune_stale=bool(globals().get('PRUNE_LIBRARY_TO_CURRENT', False)),
-        tqdm_cls=tqdm,
-    )
+reset_stop_signal()
+try:
+    with InferenceMeter():
+        audit_repair_res = run_audit_and_repair(
+            STRINGS, DLC_TABLES, MOD_TABLES, OFFICIAL_MEM, GLOSSARY,
+            endpoint_url=base_url,
+            model_name=chosen,
+            req_headers=headers,
+            active_slots=active_slots,
+            bundle_mode=BUNDLE_MODE,
+            reuse_drive_tm=REUSE_DRIVE_TM,
+            run_tag=RUN_TAG,
+            session_id=SESSION_ID,
+            prune_stale=bool(globals().get('PRUNE_LIBRARY_TO_CURRENT', False)),
+            tqdm_cls=tqdm,
+        )
+except BaseException:
+    stop_server()
+    raise
+finally:
+    if not globals().get('AI_REVIEW_ENABLED', False):
+        stop_server()
 
 # %% review
 from tqdm.auto import tqdm
 
 _review_data = (STRINGS, DLC_TABLES, MOD_TABLES, OFFICIAL_MEM, GLOSSARY)
-ai_review_res = run_secondary_review(_review_data, tqdm)
+try:
+    ai_review_res = run_secondary_review(_review_data, tqdm)
+finally:
+    stop_server()
 final_plan = compute_work_plan(*_review_data,reuse_drive_tm=REUSE_DRIVE_TM,run_tag=RUN_TAG,session_id=SESSION_ID)
 remaining_count = (sum(sid not in final_plan['resolved_layers'] for sid in final_plan['selected_sids'])
                    + len(final_plan['isolated_extra_unresolved']))

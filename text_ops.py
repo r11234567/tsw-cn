@@ -296,19 +296,87 @@ _TEA_DRINK_RE = re.compile(
 )
 
 
+def _split_ftext_icu_branch_spans(body: str) -> list[tuple[str, str]]:
+    """Split an ICU block body into (raw_prefix_with_key_eq, branch_value) pairs at top-level depth."""
+    spans: list[tuple[str, str]] = []
+    start = 0
+    paren_depth = 0
+    brace_depth = 0
+    cuts: list[int] = []
+    for i, ch in enumerate(body):
+        if ch == '{':
+            brace_depth += 1
+        elif ch == '}' and brace_depth > 0:
+            brace_depth -= 1
+        elif brace_depth == 0:
+            if ch == '(':
+                paren_depth += 1
+            elif ch == ')' and paren_depth > 0:
+                paren_depth -= 1
+            elif ch == ',' and paren_depth == 0:
+                cuts.append(i)
+    cuts.append(len(body))
+    for end_idx in cuts:
+        seg = body[start:end_idx]
+        lead_comma = ''
+        rem = seg
+        if rem.startswith(','):
+            lead_comma = ','
+            rem = rem[1:]
+        km = _FTEXT_ICU_BRANCH_KEY_RE.match(rem)
+        if km:
+            spans.append((lead_comma + rem[:km.end()], rem[km.end():]))
+        else:
+            spans.append((lead_comma, rem))
+        start = end_idx
+    return spans
+
+
 def mask_protected(source: str, *, include_rail_codes: bool = True):
     saved = []
     pat = MASK_TOKEN_RE if include_rail_codes else TOKEN
+
+    def _emit(tok: str) -> str:
+        marker = f'⟦T{len(saved)}⟧'
+        saved.append((marker, tok))
+        return marker
 
     def _sub(match):
         tok = match.group()
         if include_rail_codes and tok == 'TEA' and _TEA_DRINK_RE.search(source):
             return tok
-        marker = f'⟦T{len(saved)}⟧'
-        saved.append((marker, tok))
-        return marker
+        return _emit(tok)
 
-    return pat.sub(_sub, source), saved
+    def _mask_chunk(text: str) -> str:
+        if '|' not in text:
+            return pat.sub(_sub, text)
+        blocks = _iter_ftext_icu_blocks(text)
+        top_blocks = []
+        last_end = -1
+        for blk in blocks:
+            if blk[4] and blk[0] >= last_end:
+                top_blocks.append(blk)
+                last_end = blk[1]
+        if not top_blocks:
+            return pat.sub(_sub, text)
+        out: list[str] = []
+        cursor = 0
+        for b_start, b_end, head, body, _closed in top_blocks:
+            if b_start > cursor:
+                out.append(pat.sub(_sub, text[cursor:b_start]))
+            out.append(_emit(head + '('))
+            for key_prefix, val_text in _split_ftext_icu_branch_spans(body):
+                if key_prefix:
+                    out.append(_emit(key_prefix))
+                if val_text:
+                    out.append(_mask_chunk(val_text))
+            out.append(_emit(')'))
+            cursor = b_end
+        if cursor < len(text):
+            out.append(pat.sub(_sub, text[cursor:]))
+        return ''.join(out)
+
+    return _mask_chunk(source), saved
 
 
 def unmask_protected(target: str, saved: list[tuple[str, str]]):

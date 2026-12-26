@@ -1168,11 +1168,103 @@ class V9ContextAndGpuTests(unittest.TestCase):
             finally:
                 rt['_kill_pid_group'] = orig_kill
 
-        # 6) Verify extract_pack.py has zero raw pool.map calls left and atomic INDEX_CACHE_PATH write
+        # 6) Verify extract_pack.py has zero raw pool.map calls left, atomic INDEX_CACHE_PATH write,
+        #    and binary_patch_warnings initialized outside the --no-binary-patches guard
         ep_src = (ROOT / 'extract_pack.py').read_text(encoding='utf-8')
         self.assertNotIn('pool.map(', ep_src)
         self.assertIn('_idx_tmp.replace(INDEX_CACHE_PATH)', ep_src)
         self.assertIn("'binary_patch_warnings'", ep_src)
+        self.assertLess(
+            ep_src.index('binary_patch_warnings: list[dict[str, str]] = []'),
+            ep_src.index('if include_dlc and not args.no_binary_patches:'),
+        )
+
+    def test_v931_e2e_socket_abort_icu_mask_and_stopwords(self):
+        """V9.3.1 E2E closure gates:
+        1) Real slow HTTP server (2.0s) aborted in <0.9s by abort_active_http() on BOTH translate & review
+        2) Nested UE4 FText ICU masking protects one= / ,other= / ) without gluing ={0}
+        3) Core railway terms (Guard/Approach/Clearance/Proceed/Summit/Lap/Junction) not blocked by stopwords
+        """
+        import http.server
+        import threading
+        import time
+        import text_ops
+
+        # 1) Real E2E slow HTTP server abort test for llm_translate_batch AND llm_review_batch
+        req_received = threading.Event()
+
+        class _SlowHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                _ = self.rfile.read(int(self.headers.get('Content-Length') or 0))
+                req_received.set()
+                time.sleep(2.0)
+                try:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"choices":[{"message":{"content":"{\\"rows\\":[]}"}}]}')
+                except OSError:
+                    pass
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _SlowHandler)
+        srv_port = srv.server_address[1]
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                rt = load_colab_engine(Path(td))
+                url = f'http://127.0.0.1:{srv_port}'
+                for fn_name, call_fn in (
+                    ('llm_translate_batch', lambda: rt['llm_translate_batch']([{'id': 0, 'src': 'Test'}], 'sys', url, 'm', {})),
+                    ('llm_review_batch', lambda: rt['llm_review_batch']([{'id': 0, 'src': 'Test', 'zh': '测试'}], 'sys', url, 'm', {}, reasoning_effort='off')),
+                ):
+                    rt['reset_stop_signal']()
+                    req_received.clear()
+                    def _trigger_abort():
+                        req_received.wait(timeout=1.0)
+                        time.sleep(0.05)
+                        rt['abort_active_http']()
+                    t_abort = threading.Thread(target=_trigger_abort, daemon=True)
+                    t_abort.start()
+                    t0 = time.perf_counter()
+                    with self.assertRaises(KeyboardInterrupt, msg=f'{fn_name} did not abort with KeyboardInterrupt'):
+                        call_fn()
+                    elapsed = time.perf_counter() - t0
+                    t_abort.join(timeout=1.0)
+                    self.assertLess(elapsed, 0.9, f'{fn_name} blocked for {elapsed:.3f}s instead of aborting immediately')
+                    self.assertEqual(len(rt['_ACTIVE_SOCKETS']), 0)
+                # 3) Exact standalone dictionary lookup still resolves core railway terms while substring stopwords stay intact
+                exact_map, prompt_terms = rt['resolve_glossary_and_terms'](
+                    {'Neutral': '中立位', 'Lap': '保压', 'Guard': '列车长', 'Proceed': '通过', 'Brake Pipe': '列车管'},
+                    {},
+                    reuse_official_tm=False,
+                    use_builtin_overrides=False,
+                )
+                for term in ('Neutral', 'Lap', 'Guard', 'Proceed', 'Brake Pipe'):
+                    self.assertIn(term, exact_map)
+                prompt_keys = {en for _, en, _ in prompt_terms}
+                self.assertIn('Brake Pipe', prompt_keys)
+                for sw in ('Neutral', 'Lap', 'Guard', 'Proceed'):
+                    self.assertNotIn(sw, prompt_keys)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 2) Nested UE4 FText ICU masking protects one= / ,other= / ) without gluing ={0}
+        icu_nested = '{0}|plural(one=1 car (loaded),other={0} cars (loaded))'
+        masked, saved = text_ops.mask_protected(icu_nested, include_rail_codes=False)
+        saved_vals = [v for _, v in saved]
+        self.assertIn('{0}|plural(', saved_vals)
+        self.assertIn('one=', saved_vals)
+        self.assertIn(',other=', saved_vals)
+        self.assertIn('{0}', saved_vals)
+        self.assertIn(')', saved_vals)
+        self.assertNotIn('={0}', saved_vals)
+        self.assertNotIn('one=', masked)
+        self.assertNotIn('other', masked)
+        restored = text_ops.unmask_protected(masked.replace('1 car (loaded)', '1 节车厢（满载）').replace('cars (loaded)', '节车厢（满载）'), saved)
+        self.assertEqual(restored, '{0}|plural(one=1 节车厢（满载）,other={0} 节车厢（满载）)')
 
 
 if __name__ == '__main__':

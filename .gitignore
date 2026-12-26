@@ -43,3 +43,4 @@ secrets.json
 *.locmeta
 *.exe
 *.dll
+Microsoft/

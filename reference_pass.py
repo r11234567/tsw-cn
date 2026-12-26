@@ -317,12 +317,9 @@ _ACRONYM_STOP = {
 }
 _DOSSIER_TERM_STOPWORDS = {
     'on', 'off', 'set', 'high', 'low', 'fast', 'slow', 'hold', 'both', 'normal',
-    'car', 'coach', 'sand', 'blind', 'active', 'volume', 'forward', 'reverse',
-    'cabin', 'isolated', 'released', 'intermittent', 'energised', 'open', 'close',
-    'northern', 'neutral', 'couple',
-    'jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec',
-    'bright', 'lap', 'junction', 'proceed', 'approach', 'clearance',
-    'guard', 'summit',
+    'active', 'bright', 'neutral', 'volume', 'forward', 'reverse', 'open', 'close', 'couple',
+    'may', 'mar', 'apr', 'lap', 'junction', 'proceed', 'approach', 'clearance', 'northern',
+    'guard', 'summit', 'jan', 'feb', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec',
 }
 _WIKI_RAIL_RE = re.compile(
     r'\b(?:rail|railway|railroad|train|locomotive|station|depot|yard|siding|junction|signal|signalling|'

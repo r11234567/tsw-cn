@@ -1126,8 +1126,8 @@ def main(argv=None):
     # 7. Write reports and content-addressed ZIP
     binary_patches: dict[str, bytes] = {}
     binary_sources = {}
+    binary_patch_warnings: list[dict[str, str]] = []
     if include_dlc and not args.no_binary_patches:
-        binary_patch_warnings: list[dict[str, str]] = []
         for asset_base, old_ascii, new_zh in DLC_BINARY_PATCH_SPECS:
             uasset_rel = f'{asset_base}.uasset'
             uexp_rel = f'{asset_base}.uexp'
