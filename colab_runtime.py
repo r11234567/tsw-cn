@@ -346,10 +346,10 @@ def detect_gpu_tier(gpu_name: str, free_mib: int, *, requested_tier: str = 'auto
             'ubatch': 1024,
             'fa': 'on',
             'kv_type': 'q8_0',
-            'auto_quant_27b': 'Q8_0' if free_mib >= 50000 else 'Q6_K_XL',
-            'auto_quant_31b': 'UD-Q6_K_XL',
-            'max_slots_27b': 6 if free_mib >= 50000 else 4,
-            'max_slots_31b': 6 if free_mib >= 50000 else 4,
+            'auto_quant_27b': 'Q8_0',
+            'auto_quant_31b': 'Q8_0' if free_mib >= 50000 else 'UD-Q6_K_XL',
+            'max_slots_27b': 10 if free_mib >= 50000 else 8,
+            'max_slots_31b': 8 if free_mib >= 50000 else 6,
             'ctx_batch_rows': 48,
             'ctx_max_chars': 4400,
             'fallback_main': None,
@@ -5056,7 +5056,7 @@ def start_llama_server(
                 if tier == 'G4':
                     cap = req_slots
                 elif tier == 'A100':
-                    cap = min(req_slots, 6)
+                    cap = min(req_slots, 10)
                 else:
                     # L4 (22.5 GiB): Q5_K_M (~18.2 GiB) starts at NP3 (skipping NP4 OOM retry) with q8_0 KV
                     cap = min(req_slots, {'Q5_K_XL': 2, 'Q5_K_M': 3, 'Q4_K_M': 6, 'IQ4_XS': 6}.get(q, 2))
