@@ -4431,7 +4431,7 @@ def select_long_prose_polish_candidates(
 
     item_meta = plan.get('item_meta', {})
     resolved_scoped = plan.get('resolved_scoped', {})
-    work_ids = list(plan['selected_sids']) + [wid for wid in item_meta if '::' in wid]
+    work_ids = list(plan.get('selected_sids', ())) + [wid for wid in item_meta if '::' in wid]
 
     candidates: list[str] = []
     for wid in work_ids:
@@ -4441,10 +4441,10 @@ def select_long_prose_polish_candidates(
             sid, pak_name, tm_k = wid, '', wid
         if wid in plan.get('locked', ()) or wid in plan.get('title_aliases', {}):
             continue
-        cur = resolved_scoped.get((pak_name, sid), plan['resolved'].get(sid) if wid == sid else None)
+        cur = resolved_scoped.get((pak_name, sid), plan.get('resolved', {}).get(sid) if wid == sid else None)
         if cur is None:
             continue
-        if wid == sid and plan['resolved_layers'].get(sid) in ('manual_override', 'curated_override', 'track_assembled', 'formation_composed'):
+        if wid == sid and plan.get('resolved_layers', {}).get(sid) in ('manual_override', 'curated_override', 'track_assembled', 'formation_composed'):
             continue
         src = strings[sid]['s']
         if len(src) < min_chars or len(re.findall(r'[A-Za-z]{2,}', src)) < min_words:

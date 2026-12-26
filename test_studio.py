@@ -2496,7 +2496,7 @@ class StudioTests(unittest.TestCase):
         }
         form_zh = text_ops.try_compose_formation('2x CD 750 + 15x Roos [Wood]', cz_lookup)
         self.assertIsNotNone(form_zh)
-        self.assertIn('2 辆', form_zh)
+        self.assertIn('2 台', form_zh)
         self.assertIn('15 辆', form_zh)
         self.assertIn('[木材]', form_zh)
 
