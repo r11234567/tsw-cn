@@ -571,12 +571,12 @@ _DIACRITIC_WORD_RE = re.compile(
     r'[A-Za-z]*[ÁÉÍÓÚÝáéíóúýČčĎďĚěŇňŘřŠšŤťŮůŽžÄÖÜäöüß][A-Za-zÁÉÍÓÚÝáéíóúýČčĎďĚěŇňŘřŠšŤťŮůŽžÄÖÜäöüß]*'
 )
 _DIACRITIC_ALLOWLIST = {'ÖBB', 'OÖVV', 'NBÜ', 'Köf', 'Üg', 'ČD', 'ČKD', 'Škoda'}
-_RAIL_DIACRITIC_IDENTIFIERS = {'MüNeX', 'ÚTD'}
+_RAIL_DIACRITIC_IDENTIFIERS = {'MüNeX', 'ÚTD', 'Réseau'}
 _BARE_FOREIGN_PLACE_RE = re.compile(
     r'\b(?:Stara\s+Paka|Kostalov|Liberec|Turnov|Semily|Lomnice|Jermanice|Vlecka|kolej)\b',
     re.I,
 )
-_LATIN_TOKEN_RE = re.compile(r'(?<![A-Za-z0-9])[A-Za-zÀ-ÖØ-öø-ÿĀ-ž]{2,}(?:-[A-Za-zÀ-ÖØ-öø-ÿĀ-ž]{2,})*(?![A-Za-z0-9])')
+_LATIN_TOKEN_RE = re.compile(r'(?<![A-Za-z0-9])[A-Za-zÀ-ÖØ-öø-ÿĀ-ž]{2,}(?:-[A-Za-zÀ-ÖØ-öø-ÿĀ-ž]{1,})*(?![A-Za-z0-9])')
 _VEH_PREFIX_OPS = (
     r'(?:BR|DB|ÖBB|OBB|CD|ČD|SBB|NS|SNCF|GWR|LNER|LNWR|AWC|WMT|WMR|XC|NT|EMR|TPE|SWR|SN|SE|SEB|FL|'
     r'DRS|GBRf|EWS|TFW|MBS|RCC|RTS|SETG|STB|RBH|JT|ATS|AABS|SHG|ECW|EMK|B2C|CMK|MAC|CLI|CLN|SYC|FTS)'
@@ -661,6 +661,8 @@ _ALLOW_PROSE_LATIN_LOWER = {w.lower() for w in {
     'Hp', 'Vr', 'Zs', 'Ks', 'Sh', 'Ne', 'Lf', 'Ra', 'Zp', 'Gs',
     'BNSF', 'DRS', 'AI', 'JNA', 'DIRFT', 'Pn', 'Nex', 'ZMS', 'ZWS', 'MFA', 'DMSL', 'LVZ', 'TRS', 'GSM',
     'Postz', 'PbZ', 'ZvB', 'Westcode', 'Speedlink', 'ICMm', 'KiHa', 'Dash', 'Integra-Signum', 'Signum',
+    'Exo', 'Re', 'Ge', 'ABe', 'Signum-ZUB', 'Réseau', 'Mat', 'Arriva',
+    'ATS-Sn', 'ATS-Ps', 'ATS-ST', 'ATS-PT', 'ATS-P', 'ATS-S', 'ATB-EG', 'ATB-NG', 'ATB-Vv',
 }}
 _DE_UIC_COACH_CODE_RE = re.compile(r'^(?:AB|BD|WR|WL|AR|DA|DB|[ABDW])(?:[a-z]{1,6}(?:mz|dzf?|rz|pza?|mbz|mbdzf|nrz|imdzf|vmz|pmz|kimbz))$')
 _LONG_RAIL_CODE_RE = re.compile(r'^(?:[A-Z]{1,2}-[A-Z]{3,8}|[A-Z]{6,10})$')
@@ -1401,14 +1403,16 @@ def try_compose_formation(source: str, term_lookup: dict[str, str]) -> str | Non
     return result if is_valid_translation(source, result) else None
 
 
-_REGION_CZ_RE = re.compile(r'(?:liberec|stara\s*paka|vsim_cz|lbsp|(?<![A-Za-z])cz(?![A-Za-z])|cd\d{3})', re.I)
+_REGION_CZ_RE = re.compile(r'(?:liberec|stara\s*paka|vsim_cz|lbsp|praha|prague|(?<![A-Za-z])cz(?![A-Za-z])|cd\d{3})', re.I)
 _REGION_CH_RE = re.compile(r'(?:arosa|bernina|luzern|lucerne|sursee|gotthard|albula|rhaetian|(?<![A-Za-z])rhb(?![A-Za-z])|(?<![A-Za-z])sbb(?![A-Za-z])|rabe\s*523|allegra|(?<![A-Za-z])ch(?![A-Za-z]))', re.I)
-_REGION_NL_RE = re.compile(r'(?:zwolle|groningen|koploper|icmm|prorail|nederland|ns_(?:icmm|sng|slt|virm|ddz|ddm|flirt|1700|1800)|(?<![A-Za-z])nl(?![A-Za-z]))', re.I)
+_REGION_NL_RE = re.compile(r'(?:zwolle|groningen|utrecht|amsterdam|rotterdam|koploper|icmm|prorail|nederland|ns_(?:icmm|sng|slt|virm|ddz|ddm|flirt|1700|1800)|(?<![A-Za-z])nl(?![A-Za-z]))', re.I)
 _REGION_FR_RE = re.compile(r'(?:lgv|mediterranee|marseille|avignon|(?<![A-Za-z])sncf(?![A-Za-z])|(?<![A-Za-z])tgv(?![A-Za-z])|(?<![A-Za-z])fr(?![A-Za-z]))', re.I)
 _REGION_JP_RE = re.compile(r'(?:tadami|shinkansen|kiha\s*\d+|aizu|wakamatsu|(?<![A-Za-z])jr(?![A-Za-z])|(?<![A-Za-z])jp(?![A-Za-z]))', re.I)
-_REGION_CA_RE = re.compile(r'(?:oakville|canadian\s*national|canadian\s*pacific|via\s*rail|(?<![A-Za-z])(?:cn|cp)_|(?<![A-Za-z])cn_?gp|(?<![A-Za-z])ca(?![A-Za-z]))', re.I)
+_REGION_CA_RE = re.compile(r'(?:oakville|canadian\s*national|canadian\s*pacific|via\s*rail|(?<![A-Za-z])cn_?gp|(?<![A-Za-z])ca(?![A-Za-z]))', re.I)
+_REGION_CA_CS_RE = re.compile(r'(?:^|[-_\s])(?:CN|CP)_(?=(?:GP|SD|ES|AC|C44|MP|F40|F59|Dash|Oakville|Rail|Freight|Loco|Route))')
 _REGION_US_RE = re.compile(r'(?:santafe|cajon|bnsf|sandpatch|horseshoe|clinchfield|sherman|harlem|peninsula|norfolk|ns_heritage|dash8|dash9|sd70|sd40|gp38|gp40|es44|c40|ac4400|amtrak|csx|metrolink|caltrain|lirr|mbta|njt|(?<![A-Za-z])us(?![A-Za-z]))', re.I)
-_REGION_DE_RE = re.compile(r'(?:neckartal|nek_dbb|nurnberg|nuremberg|kassel|koln|aachen|spessart|almtal|austria|semmering|vorarlberg|frankfurt|munich|münchen|hamburg|bremen|stuttgart|leipzig|ruhr|oebb|öbb|eurofima|westbahn|(?<![A-Za-z])(?:dbb?|at)(?![A-Za-z])|(?<![A-Za-z])br(?:23|101|110|111|112|114|140|143|145|146|155|182|185|187|193|194|204|218|363|401|403|406|411|412|422|423|425|442|612|628|642|766)(?![0-9])|(?<![A-Za-z])e94(?![0-9])|sbn|srm|vbrg|dresden|flirt)', re.I)
+_REGION_DE_RE = re.compile(r'(?:neckartal|nek_dbb|nurnberg|nuremberg|kassel|koln|aachen|spessart|almtal|austria|semmering|vorarlberg|frankfurt|munich|münchen|hamburg|bremen|stuttgart|leipzig|ruhr|oebb|öbb|eurofima|westbahn|(?<![A-Za-z])dbb?(?![A-Za-z])|(?<![A-Za-z])br(?:23|101|110|111|112|114|140|143|145|146|155|182|185|187|193|194|204|218|363|401|403|406|411|412|422|423|425|442|612|628|642|766)(?![0-9])|(?<![A-Za-z])e94(?![0-9])|sbn|srm|vbrg|dresden|flirt)', re.I)
+_REGION_DE_CS_RE = re.compile(r'(?:^|[-_\s])AT(?:[-_\s]|$)')
 _REGION_UK_RE = re.compile(r'(?:wcml|crewe|preston|manchester|birmingham|cross.?city|medway|faversham|paddington|thames|ecw|london|southeastern|great.?western|south.?yorkshire|severn.?valley|ukgb|branded.?fca|gwr|tpe|tfw|emr|colas|freightliner|class\s*\d{2,3}|(?<![A-Za-z])cl-|(?<![A-Za-z])(?:hst|uk)(?![A-Za-z]))', re.I)
 _REGION_BADGE = {
     'uk': 'UK', 'de_at': 'DE-AT', 'us': 'US', 'cz': 'CZ',
@@ -1472,11 +1476,11 @@ def infer_pak_region_context(paks: list[str], namespace: str = '') -> tuple[str,
         region = 'fr'
     elif _REGION_JP_RE.search(joined):
         region = 'jp'
-    elif _REGION_CA_RE.search(joined):
+    elif _REGION_CA_RE.search(joined) or _REGION_CA_CS_RE.search(joined):
         region = 'ca'
     elif _REGION_US_RE.search(joined):
         region = 'us'
-    elif _REGION_DE_RE.search(joined):
+    elif _REGION_DE_RE.search(joined) or _REGION_DE_CS_RE.search(joined):
         region = 'de_at'
     elif _REGION_UK_RE.search(joined):
         region = 'uk'
@@ -1490,6 +1494,31 @@ def infer_pak_region_context(paks: list[str], namespace: str = '') -> tuple[str,
     else:
         ctx_label = f'{badge} | {ctx_domain}'
     return region, ctx_domain, ctx_label
+
+
+_INHERIT_EXCLUDE_RE: dict[str, re.Pattern] = {
+    'us': re.compile(
+        r'^(?:Barstow|Cajon Pass|San Bernardino|Victorville|Santa Fe|ATSF|BNSF|US Freight Engineer|' 
+        r'US\s|Amtrak|CSX|Union Pacific|Caltrain|LIRR|MBTA|NJT|Metrolink|Sand Patch|Horseshoe Curve|Clinchfield|Sherman Hill)',
+        re.I,
+    ),
+    'de_at': re.compile(
+        r'^(?:DB\b|BR\s+\d|RBH\b|MBS\b|RCC\b|RTS\b|SETG\b|STB\b|ÖBB\b|VOR$|VVT$|VMOBIL$|SBN$|'
+        r'Neckartalbahn$|Almtalbahn$|Grünau im Almtal$|Cityjet$|CityShuttle$|Railjet$|Regional-Express$|Regionalbahn$|'
+        r'PZB\b|Wachsam$|Frei$|Befehl\s+40$|Hp\s+\d|Vr\s+\d|Sh\s+\d|Ks\s+\d|Zs\s+\d|Ne\s+\d|Lf\s+\d|Zugart\s+[OMU]$)',
+        re.I,
+    ),
+}
+
+
+def filter_inherited_region_dict(parent_region: str, parent_dict: dict[str, str]) -> dict[str, str]:
+    """Filter out operator-, route-, and country-specific entries when inheriting a parent L2 region dictionary."""
+    if not parent_dict:
+        return {}
+    excl = _INHERIT_EXCLUDE_RE.get(parent_region)
+    if excl is None:
+        return dict(parent_dict)
+    return {k: v for k, v in parent_dict.items() if not excl.search(k)}
 
 
 _POLYSEMOUS_CTX_WORD_RE = re.compile(

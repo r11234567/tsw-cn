@@ -1635,7 +1635,7 @@ def compute_work_plan(
         scoped_ovr.update(tiered_dicts['L1'])
         _parent_region = {'ca': 'us', 'ch': 'de_at'}.get(region)
         if _parent_region:
-            scoped_ovr.update(tiered_dicts['L2'].get(_parent_region, {}))
+            scoped_ovr.update(text_ops.filter_inherited_region_dict(_parent_region, tiered_dicts['L2'].get(_parent_region, {})))
         scoped_ovr.update(tiered_dicts['L2'].get(region, {}))
         scoped_ovr.update(_PAK_PHRASES.get(pak, {}))
         scoped_ovr.update(tiered_dicts['L3'].get(pak, {}))
@@ -4484,7 +4484,7 @@ def start_llama_server(
             cmd = [
                 str(binary[0]), '--host', '127.0.0.1', '--port', str(port),
                 '--no-webui', '--device', 'CUDA0', '--fit', 'off', '-ngl', '999',
-                '--slot-prompt-similarity', '0.2',
+                '--slot-prompt-similarity', '0.2', '--cache-reuse', '256',
                 '--jinja', *reasoning_args, '--alias', chosen, '-m', weight_path,
             ] + extra_args
             print(f'正在启动 {gpu_name} [{tier}] | {free_mib:,} MiB | 配置 {prof_name} ({chosen})...', flush=True)

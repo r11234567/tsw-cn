@@ -692,7 +692,7 @@ def format_pak_wiki_context(dossier: dict | None, batch_sources: list[str] | Non
     joined_src = '\n'.join(s for s in (batch_sources or ()) if s) if batch_sources is not None else None
     joined_low = joined_src.lower() if joined_src is not None else None
     lines: list[str] = []
-    for q, info in list(wiki_notes.items())[:5]:
+    for q, info in wiki_notes.items():
         if not isinstance(info, dict):
             continue
         if joined_low is not None:
@@ -705,6 +705,8 @@ def format_pak_wiki_context(dossier: dict | None, batch_sources: list[str] | Non
         if summary and q_clean:
             tag = f'[{lang}] ' if lang else ''
             lines.append(f'{q_clean}: {tag}{summary}')
+            if len(lines) >= 5:
+                break
     if not lines:
         return ''
     return '<wiki_context>\n' + '\n'.join(lines) + '\n</wiki_context>'

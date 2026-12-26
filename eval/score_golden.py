@@ -125,17 +125,14 @@ def load_prod_role_prompts() -> tuple[str, dict[str, str]]:
 
 
 def build_prod_matcher_for(region: str, pak: str = '', helpers: dict | None = None):
-    """Build production-aligned tiered term matcher (L1 + L2[region] + L3[pak] + curated_overrides, filtered by _PROMPT_TERM_STOPWORDS)."""
+    """Build production-aligned tiered term matcher (L1 + filtered parent L2 + L2[region] + L3[pak], matching colab_runtime.scope_bundle_for with use_builtin_overrides=False)."""
     ns = helpers if helpers is not None else load_prod_runtime_helpers()
     tiered = ns['load_tiered_dictionaries'](zip_dicts={}, drive_dir=ROOT / 'dictionaries')
     merged: dict[str, str] = {}
-    curated_path = ROOT / 'curated_overrides.json'
-    if curated_path.is_file():
-        merged.update(ns['_clean_dict_kv'](json.loads(curated_path.read_text(encoding='utf-8'))))
     merged.update(tiered.get('L1', {}))
     parent_region = {'ca': 'us', 'ch': 'de_at'}.get(region)
     if parent_region:
-        merged.update((tiered.get('L2') or {}).get(parent_region, {}))
+        merged.update(text_ops.filter_inherited_region_dict(parent_region, (tiered.get('L2') or {}).get(parent_region, {})))
     merged.update((tiered.get('L2') or {}).get(region, {}))
     if pak and pak in (tiered.get('L3') or {}):
         merged.update(tiered['L3'][pak])
@@ -189,7 +186,7 @@ def translate_online(items: list[dict], endpoint: str, model: str, api_key: str 
             locked: dict[str, str] = dict(tiered.get('L1', {}))
             parent_reg = {'ca': 'us', 'ch': 'de_at'}.get(region)
             if parent_reg:
-                locked.update((tiered.get('L2') or {}).get(parent_reg, {}))
+                locked.update(text_ops.filter_inherited_region_dict(parent_reg, (tiered.get('L2') or {}).get(parent_reg, {})))
             locked.update((tiered.get('L2') or {}).get(region, {}))
             if pak and pak in (tiered.get('L3') or {}):
                 locked.update(tiered['L3'][pak])
@@ -199,13 +196,14 @@ def translate_online(items: list[dict], endpoint: str, model: str, api_key: str 
             )
             dossier_cache[mkey] = reference_pass.format_pak_dossier_prompt(dos, include_wiki=False)
         dossier_block = dossier_cache[mkey]
-        sys_prompt = core_prompt + (f'\n{dossier_block}' if dossier_block else '') + role_suffixes.get(role, role_suffixes.get('general', ''))
+        _dos_part = (dossier_block if dossier_block.startswith('\n') else f'\n{dossier_block}') if dossier_block else ''
+        sys_prompt = core_prompt + _dos_part + role_suffixes.get(role, role_suffixes.get('general', ''))
         for i in range(0, len(group_items), batch_size):
             chunk = group_items[i:i + batch_size]
             user_rows = []
             saved_tokens = []
             for j, it in enumerate(chunk):
-                masked_src, saved = text_ops.mask_protected(it['src'])
+                masked_src, saved = text_ops.mask_protected(it['src'], include_rail_codes=False)
                 saved_tokens.append(saved)
                 _, _, ctx_label = text_ops.infer_pak_region_context([pak])
                 row_obj: dict = {'id': j, 'role': role, 'ctx': ctx_label, 'src': masked_src}
@@ -238,7 +236,8 @@ def translate_online(items: list[dict], endpoint: str, model: str, api_key: str 
                 if 0 <= idx < len(chunk):
                     raw_zh = str(row.get('zh', '')).strip()
                     restored = text_ops.unmask_protected(raw_zh, saved_tokens[idx]) or raw_zh
-                    preds[chunk[idx]['id']] = text_ops.restore_line_endings(chunk[idx]['src'], restored)
+                    normed = text_ops.normalize_zh_punctuation(chunk[idx]['src'], restored)
+                    preds[chunk[idx]['id']] = text_ops.restore_line_endings(chunk[idx]['src'], normed)
     return preds
 
 

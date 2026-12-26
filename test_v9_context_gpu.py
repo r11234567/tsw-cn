@@ -919,5 +919,70 @@ class V9ContextAndGpuTests(unittest.TestCase):
         self.assertEqual(ca_hits.get('OCS Clearance'), 'OCS 行车许可')
         self.assertEqual(ca_hits.get('Rail Traffic Controller'), '铁路行车调度员')
 
+    def test_v9210_audit_fixes(self):
+        """V9.2.10: Fix _REGION_DE_RE/CA_RE false positives, TGV Réseau diacritic, wiki [:5] filter,
+        zero L2 audit self-conflicts, polysemous bare words, clean ca<-us/ch<-de_at inheritance,
+        score_golden online parity, and --cache-reuse 256.
+        """
+        import json
+        import reference_pass
+        import text_ops
+        from eval import score_golden
+
+        # 1) P0-1 & P1-2: _REGION_DE_RE no longer hijacks English preposition 'at'; _REGION_CA_RE no longer hijacks 'cn_'/'cp_'
+        self.assertEqual(text_ops.infer_pak_region_context(['Class66_at_Crewe'])[0], 'uk')
+        self.assertEqual(text_ops.infer_pak_region_context(['WCML_at_Night'])[0], 'uk')
+        self.assertEqual(text_ops.infer_pak_region_context(['Shunting_at_Yard'])[0], 'global')
+        self.assertEqual(text_ops.infer_pak_region_context(['NS_at_Utrecht'])[0], 'nl')
+        self.assertEqual(text_ops.infer_pak_region_context(['CD_at_Praha'])[0], 'cz')
+        self.assertEqual(text_ops.infer_pak_region_context(['AT_Semmering_Mod'])[0], 'de_at')
+        self.assertEqual(text_ops.infer_pak_region_context(['tsw_cn_patch'])[0], 'global')
+        self.assertEqual(text_ops.infer_pak_region_context(['cn_translation_pak'])[0], 'global')
+        self.assertEqual(text_ops.infer_pak_region_context(['cp_bridge_uk'])[0], 'uk')
+        self.assertEqual(text_ops.infer_pak_region_context(['CN_SD70M_Mod'])[0], 'ca')
+
+        # 2) P0-2 & P1-1: Zero L2 dictionary entries self-conflict with audit_translation or hard_rejection_reasons
+        self.assertEqual(text_ops.hard_rejection_reasons('Activate TGV Réseau before departure.', '发车前启动TGV Réseau。'), [])
+        for p in sorted((ROOT / 'dictionaries' / 'L2_region').glob('*.json')):
+            d = json.loads(p.read_text(encoding='utf-8'))
+            for k, v in d.items():
+                iss = text_ops.audit_translation(f'Activate {k} before departure.', f'发车前启动{v}。')
+                self.assertEqual(iss, [], f'L2 self-conflict in {p.name}: {k!r} -> {v!r} triggered {iss}')
+
+        # 3) P0-3: format_pak_wiki_context filters full wiki_notes before capping at 5
+        dos = {
+            'wiki_notes': {
+                f'Term{i}': {'lang': 'en', 'summary': f'Summary {i}'} for i in range(8)
+            }
+        }
+        dos['wiki_notes']['TPWS'] = {'lang': 'en', 'summary': 'Train Protection and Warning System'}
+        dos['wiki_notes']['AWS'] = {'lang': 'en', 'summary': 'Automatic Warning System'}
+        w = reference_pass.format_pak_wiki_context(dos, batch_sources=['Reset TPWS and acknowledge AWS.'])
+        self.assertIn('TPWS:', w)
+        self.assertIn('AWS:', w)
+
+        # 4) P1-3: Polysemous bare words removed; ca<-us and ch<-de_at inheritance exclude foreign operators/routes/PZB
+        ca_m = score_golden.build_prod_matcher_for('ca', 'CN_Oakville')
+        ca_hits = ca_m('Barstow BNSF Dynamic Brake Helper Manifest Exhibition')
+        self.assertEqual(ca_hits.get('Dynamic Brake'), '动力制动')
+        self.assertNotIn('Barstow', ca_hits)
+        self.assertNotIn('BNSF', ca_hits)
+        self.assertNotIn('Exhibition', ca_hits)
+
+        ch_m = score_golden.build_prod_matcher_for('ch', 'ArosaLine')
+        ch_hits = ch_m('Der Zug fährt mit Hauptschalter und DB BR 101 PZB Wachsam nach Neckartalbahn.')
+        self.assertEqual(ch_hits.get('Hauptschalter'), '主断路器')
+        self.assertNotIn('Zug', ch_hits)
+        self.assertNotIn('DB BR 101', ch_hits)
+        self.assertNotIn('PZB Wachsam', ch_hits)
+        self.assertNotIn('Neckartalbahn', ch_hits)
+
+        # 5) P2-1 & P2-2: score_golden online parity & --cache-reuse 256 in colab_runtime.py
+        sg_src = (ROOT / 'eval' / 'score_golden.py').read_text(encoding='utf-8')
+        self.assertIn("text_ops.mask_protected(it['src'], include_rail_codes=False)", sg_src)
+        self.assertIn("text_ops.normalize_zh_punctuation(chunk[idx]['src'], restored)", sg_src)
+        rt_src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
+        self.assertIn("'--cache-reuse', '256'", rt_src)
+
 if __name__ == '__main__':
     unittest.main()
