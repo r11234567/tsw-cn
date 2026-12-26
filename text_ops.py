@@ -10,7 +10,9 @@ TOKEN = re.compile(
     r'<\|[^|<>]{1,32}\|?>|'
     r'\[/?INST\]|'
     r'=\{[^{}\r\n]+\}|'
+    r'\{[^{}\r\n]+\}\|(?:plural|ordinal|gender|hpp)\(|'
     r'\{[^{}\r\n]+\}|'
+    r'</>|'
     r'</?[A-Za-z][^<>\r\n]*>|'
     r'&(?:[A-Za-z]+|#\d+|#x[0-9A-Fa-f]+);|'
     r'\\[nrt]|'
@@ -661,23 +663,45 @@ _ALLOW_PROSE_LATIN_LOWER = {w.lower() for w in {
     'Hp', 'Vr', 'Zs', 'Ks', 'Sh', 'Ne', 'Lf', 'Ra', 'Zp', 'Gs',
     'BNSF', 'DRS', 'AI', 'JNA', 'DIRFT', 'Pn', 'Nex', 'ZMS', 'ZWS', 'MFA', 'DMSL', 'LVZ', 'TRS', 'GSM',
     'Postz', 'PbZ', 'ZvB', 'Westcode', 'Speedlink', 'ICMm', 'KiHa', 'Dash', 'Integra-Signum', 'Signum',
-    'Exo', 'Re', 'Ge', 'ABe', 'Signum-ZUB', 'Réseau', 'Mat', 'Arriva',
+    'Exo', 'ABe', 'Signum-ZUB', 'Réseau', 'Arriva',
     'ATS-Sn', 'ATS-Ps', 'ATS-ST', 'ATS-PT', 'ATS-P', 'ATS-S', 'ATB-EG', 'ATB-NG', 'ATB-Vv',
 }}
+_RAIL_PREFIX_CTX_RE = re.compile(r"^(?:Re\s+\d{2,4}|Ge\s+\d/\d|Mat\s*'?\d{2})\b")
+_FTEXT_ICU_RE = re.compile(r'(\{[^{}\r\n]+\}\|(?:plural|ordinal|gender|hpp))\(([^)\r\n]*)\)')
+_FTEXT_ICU_KEY_RE = re.compile(r'(?:^|,)\s*([A-Za-z0-9_]+)\s*=')
 _DE_UIC_COACH_CODE_RE = re.compile(r'^(?:AB|BD|WR|WL|AR|DA|DB|[ABDW])(?:[a-z]{1,6}(?:mz|dzf?|rz|pza?|mbz|mbdzf|nrz|imdzf|vmz|pmz|kimbz))$')
 _LONG_RAIL_CODE_RE = re.compile(r'^(?:[A-Z]{1,2}-[A-Z]{3,8}|[A-Z]{6,10})$')
+
+
+def has_broken_ftext_icu(source: str, target: str) -> bool:
+    """Return True when UE4 FText ICU plural/ordinal/gender/hpp syntax or branch keys are corrupted."""
+    src_m = _FTEXT_ICU_RE.findall(source or '')
+    if not src_m:
+        return False
+    tgt_m = _FTEXT_ICU_RE.findall(target or '')
+    if len(src_m) != len(tgt_m):
+        return True
+    for (sh, sb), (th, tb) in zip(src_m, tgt_m):
+        if sh != th:
+            return True
+        if _FTEXT_ICU_KEY_RE.findall(sb) != _FTEXT_ICU_KEY_RE.findall(tb):
+            return True
+    return False
 
 
 def find_bare_foreign_words(source: str, target: str) -> list[str]:
     """Return bare foreign words left outside parenthetical glosses in prose/route/station translations."""
     if not target or not HAN.search(target) or _VEH_OR_FORM_RE.search(source.strip()):
         return []
-    bare = _PAREN_GLOSS_RE.sub(' ', TOKEN.sub(' ', target))
+    cleaned_tgt = _FTEXT_ICU_RE.sub(lambda m: ' ' + _FTEXT_ICU_KEY_RE.sub(' ', m.group(2)) + ' ', target)
+    bare = _PAREN_GLOSS_RE.sub(' ', TOKEN.sub(' ', cleaned_tgt))
     out: list[str] = []
     seen: set[str] = set()
     for m in _LATIN_TOKEN_RE.finditer(bare):
         tok = m.group(0)
         if tok in ('Esc', 'TfW', 'D-pad', 'OPTIONS') and tok in source:
+            continue
+        if tok in ('Re', 'Ge', 'Mat') and _RAIL_PREFIX_CTX_RE.match(bare[m.start():]):
             continue
         if tok.lower() in _ALLOW_PROSE_LATIN_LOWER:
             continue
@@ -835,11 +859,12 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'^Service\s+\{(?:%|Service)\}$', re.I), re.compile(r'服务'), '制动档位 Service {%}/{Service} 应译作“常用制动”，严禁译作“服务”'),
     (re.compile(r'\bTMD\b', re.I), re.compile(r'机车维修车库'), '英国铁路 TMD（Traction Maintenance Depot）请统一译作“机务检修段”，勿译作“机车维修车库”'),
     (re.compile(r'\bpantographs?\b', re.I), re.compile(r'集电弓'), 'Pantograph 请与大陆铁路规范一致统一译作“受电弓”，禁用“集电弓”'),
-    (re.compile(r'.+'), re.compile(r'制动[—\-/]?制动|站台站台|站车站|站站|手柄手柄|执行操纵操作|进行操纵操作|尽量尽可能|发现[^，。；！？\n]{0,12}知识|厕所盥洗室|列车列车长|总风管风管|调车车辆|尽在在'), '译文出现重复词根或明显中文病句（如“站站/站车站/手柄手柄/厕所盥洗室/总风管风管/尽在在”），请改写为自然通顺的简体中文'),
+    (re.compile(r'.+'), re.compile(r'制动[—\-/]?制动|站台站台|站车站|站站(?!停)|手柄手柄|执行操纵操作|进行操纵操作|尽量尽可能|发现[^，。；！？\n]{0,12}知识|厕所盥洗室|列车列车长|总风管风管|调车车辆|尽在在'), '译文出现重复词根或明显中文病句（如“站站/站车站/手柄手柄/厕所盥洗室/总风管风管/尽在在”），请改写为自然通顺的简体中文'),
 ]
 
 _REASON_HINTS = {
     'invalid_basic': '译文为空、含 TBT 或占位符/格式标记不匹配',
+    'ftext_icu_broken': 'UE4 FText 复数/序数/语法模板（如 {0}|plural(one=...,other=...)）的关键字或分支键名被破坏，请原样保留关键字与键名，仅翻译等号后的中文内容',
     'model_artifact': '包含残余占位符/模型废话/代码块标记（如 ⟦ ⟧）',
     'truncated_ellipsis': '译文未完整翻译并以多余省略号“……”截断结尾',
     'truncated_dangling': '译文在关键动词或助词处半截截断（疑似误输出英文双引号导致 JSON 提前闭合）',
@@ -943,6 +968,8 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
     ss = source.strip()
     zs = target.strip()
 
+    if has_broken_ftext_icu(ss, zs):
+        reasons.append('ftext_icu_broken')
     if has_model_artifact(zs):
         reasons.append('model_artifact')
     if (('|' in zs and '|' not in ss) or ("','" in zs and "','" not in ss)
@@ -1403,17 +1430,28 @@ def try_compose_formation(source: str, term_lookup: dict[str, str]) -> str | Non
     return result if is_valid_translation(source, result) else None
 
 
-_REGION_CZ_RE = re.compile(r'(?:liberec|stara\s*paka|vsim_cz|lbsp|praha|prague|(?<![A-Za-z])cz(?![A-Za-z])|cd\d{3})', re.I)
-_REGION_CH_RE = re.compile(r'(?:arosa|bernina|luzern|lucerne|sursee|gotthard|albula|rhaetian|(?<![A-Za-z])rhb(?![A-Za-z])|(?<![A-Za-z])sbb(?![A-Za-z])|rabe\s*523|allegra|(?<![A-Za-z])ch(?![A-Za-z]))', re.I)
-_REGION_NL_RE = re.compile(r'(?:zwolle|groningen|utrecht|amsterdam|rotterdam|koploper|icmm|prorail|nederland|ns_(?:icmm|sng|slt|virm|ddz|ddm|flirt|1700|1800)|(?<![A-Za-z])nl(?![A-Za-z]))', re.I)
-_REGION_FR_RE = re.compile(r'(?:lgv|mediterranee|marseille|avignon|(?<![A-Za-z])sncf(?![A-Za-z])|(?<![A-Za-z])tgv(?![A-Za-z])|(?<![A-Za-z])fr(?![A-Za-z]))', re.I)
-_REGION_JP_RE = re.compile(r'(?:tadami|shinkansen|kiha\s*\d+|aizu|wakamatsu|(?<![A-Za-z])jr(?![A-Za-z])|(?<![A-Za-z])jp(?![A-Za-z]))', re.I)
-_REGION_CA_RE = re.compile(r'(?:oakville|canadian\s*national|canadian\s*pacific|via\s*rail|(?<![A-Za-z])cn_?gp|(?<![A-Za-z])ca(?![A-Za-z]))', re.I)
+_REGION_CZ_RE = re.compile(r'(?:liberec|stara\s*paka|vsim_cz|lbsp|praha|prague|cd\d{3})', re.I)
+_REGION_CH_RE = re.compile(r'(?:arosa|bernina|luzern|lucerne|sursee|gotthard|albula|rhaetian|(?<![A-Za-z])rhb(?![A-Za-z])|(?<![A-Za-z])sbb(?![A-Za-z])|rabe\s*523|allegra)', re.I)
+_REGION_NL_RE = re.compile(r'(?:zwolle|groningen|utrecht|amsterdam|rotterdam|koploper|icmm|prorail|nederland|ns_(?:icmm|sng|slt|virm|ddz|ddm|flirt|1700|1800))', re.I)
+_REGION_FR_RE = re.compile(r'(?:lgv|mediterranee|marseille|avignon|(?<![A-Za-z])sncf(?![A-Za-z])|(?<![A-Za-z])tgv(?![A-Za-z]))', re.I)
+_REGION_JP_RE = re.compile(r'(?:tadami|shinkansen|kiha\s*\d+|aizu|wakamatsu|(?<![A-Za-z])jr[\s_]+(?:east|west|central|freight|kyushu|hokkaido|shikoku))', re.I)
+_REGION_CA_RE = re.compile(r'(?:oakville|canadian\s*national|canadian\s*pacific|via\s*rail|(?<![A-Za-z])cn_?gp)', re.I)
 _REGION_CA_CS_RE = re.compile(r'(?:^|[-_\s])(?:CN|CP)_(?=(?:GP|SD|ES|AC|C44|MP|F40|F59|Dash|Oakville|Rail|Freight|Loco|Route))')
-_REGION_US_RE = re.compile(r'(?:santafe|cajon|bnsf|sandpatch|horseshoe|clinchfield|sherman|harlem|peninsula|norfolk|ns_heritage|dash8|dash9|sd70|sd40|gp38|gp40|es44|c40|ac4400|amtrak|csx|metrolink|caltrain|lirr|mbta|njt|(?<![A-Za-z])us(?![A-Za-z]))', re.I)
-_REGION_DE_RE = re.compile(r'(?:neckartal|nek_dbb|nurnberg|nuremberg|kassel|koln|aachen|spessart|almtal|austria|semmering|vorarlberg|frankfurt|munich|münchen|hamburg|bremen|stuttgart|leipzig|ruhr|oebb|öbb|eurofima|westbahn|(?<![A-Za-z])dbb?(?![A-Za-z])|(?<![A-Za-z])br(?:23|101|110|111|112|114|140|143|145|146|155|182|185|187|193|194|204|218|363|401|403|406|411|412|422|423|425|442|612|628|642|766)(?![0-9])|(?<![A-Za-z])e94(?![0-9])|sbn|srm|vbrg|dresden|flirt)', re.I)
-_REGION_DE_CS_RE = re.compile(r'(?:^|[-_\s])AT(?:[-_\s]|$)')
-_REGION_UK_RE = re.compile(r'(?:wcml|crewe|preston|manchester|birmingham|cross.?city|medway|faversham|paddington|thames|ecw|london|southeastern|great.?western|south.?yorkshire|severn.?valley|ukgb|branded.?fca|gwr|tpe|tfw|emr|colas|freightliner|class\s*\d{2,3}|(?<![A-Za-z])cl-|(?<![A-Za-z])(?:hst|uk)(?![A-Za-z]))', re.I)
+_REGION_US_RE = re.compile(r'(?:santafe|cajon|socal|bnsf|sandpatch|horseshoe|clinchfield|sherman|harlem|peninsula|norfolk|ns_heritage|dash8|dash9|sd70|sd40|gp38|gp40|es44|c40|ac4400|amtrak|csx|metrolink|caltrain|lirr|mbta|njt)', re.I)
+_REGION_DE_RE = re.compile(r'(?:neckartal|nek_dbb|nurnberg|nuremberg|kassel|koln|aachen|spessart|almtal|austria|semmering|vorarlberg|frankfurt|munich|münchen|hamburg|bremen|stuttgart|leipzig|ruhr|oebb|öbb|eurofima|westbahn|(?<![A-Za-z])dbb?(?![A-Za-z])|(?<![A-Za-z])br(?:23|101|110|111|112|114|140|143|145|146|155|182|185|187|193|194|204|218|363|401|403|406|411|412|422|423|425|442|612|628|642|766)(?![0-9])|(?<![A-Za-z])e94(?![0-9])|sbn|srm|vbrg|dresden)', re.I)
+_REGION_UK_RE = re.compile(r'(?:wcml|ecml|gwml|lner|crewe|preston|manchester|birmingham|cross.?city|medway|faversham|paddington|thames|ecw|london|southeastern|great.?western|greater.?anglia|south.?yorkshire|severn.?valley|ukgb|branded.?fca|gwr|tpe|tfw|emr|colas|freightliner|class[\s_-]*\d{2,3}|(?<![A-Za-z])cl-|(?<![A-Za-z])hst(?![A-Za-z]))', re.I)
+
+_REGION_STAGE2_CODES: tuple[tuple[str, re.Pattern], ...] = (
+    ('cz', re.compile(r'(?:^|[-_\s])CZ(?:[-_\s]|$)')),
+    ('ch', re.compile(r'(?:^|[-_\s])CH(?:[-_\s]|$)')),
+    ('nl', re.compile(r'(?:^|[-_\s])NL(?:[-_\s]|$)')),
+    ('fr', re.compile(r'(?:^|[-_\s])FR(?:[-_\s]|$)')),
+    ('jp', re.compile(r'(?:^|[-_\s])(?:JP|JR)(?:[-_\s]|$)')),
+    ('ca', re.compile(r'(?:^|[-_\s])CA(?:[-_\s]|$)')),
+    ('us', re.compile(r'(?:^|[-_\s])US(?:[-_\s]|$)')),
+    ('de_at', re.compile(r'(?:^|[-_\s])(?:DE|GER)(?:[-_\s]|$)|^AT[-_]')),
+    ('uk', re.compile(r'(?:^|[-_\s])(?:UK|uk)(?:[-_\s]|$)')),
+)
 _REGION_BADGE = {
     'uk': 'UK', 'de_at': 'DE-AT', 'us': 'US', 'cz': 'CZ',
     'ch': 'CH', 'nl': 'NL', 'fr': 'FR', 'jp': 'JP', 'ca': 'CA', 'global': 'GLOBAL',
@@ -1464,6 +1502,7 @@ def infer_pak_region_context(paks: list[str], namespace: str = '') -> tuple[str,
             region = hit
             break
     joined = ' '.join(paks or ())
+    # Stage 1: high-confidence route/operator/rolling-stock signals
     if region:
         pass
     elif _REGION_CZ_RE.search(joined):
@@ -1480,12 +1519,18 @@ def infer_pak_region_context(paks: list[str], namespace: str = '') -> tuple[str,
         region = 'ca'
     elif _REGION_US_RE.search(joined):
         region = 'us'
-    elif _REGION_DE_RE.search(joined) or _REGION_DE_CS_RE.search(joined):
+    elif _REGION_DE_RE.search(joined):
         region = 'de_at'
     elif _REGION_UK_RE.search(joined):
         region = 'uk'
     else:
-        region = 'global'
+        # Stage 2: strict country code fallback only when no strong feature matched
+        for reg_code, code_re in _REGION_STAGE2_CODES:
+            if code_re.search(joined):
+                region = reg_code
+                break
+        else:
+            region = 'global'
     ctx_domain = paks[0] if paks else region
     badge = _REGION_BADGE[region]
     ns_s = (namespace or '').strip()

@@ -984,5 +984,76 @@ class V9ContextAndGpuTests(unittest.TestCase):
         rt_src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
         self.assertIn("'--cache-reuse', '256'", rt_src)
 
+    def test_v9211_audit_fixes(self):
+        """V9.2.11: 站站停 exception + full L1/L2/L3 self-check, UE4 </> and FText ICU protection,
+        two-stage region detector, and context-gated Re/Ge/Mat whitelist.
+        """
+        import json
+        import text_ops
+
+        # 1) P0-1: 站站停 is valid while 马赛圣夏尔站站 is still hard-rejected; all L1/L2/L3 dicts pass hard_rejection_reasons
+        self.assertEqual(text_ops.hard_rejection_reasons('The Shrewsbury Stopper', '什鲁斯伯里站站停'), [])
+        self.assertEqual(text_ops.hard_rejection_reasons('All-stops local train', '站站停列车'), [])
+        self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons('Marseille Saint-Charles Station', '马赛圣夏尔站站'))
+        for p in [ROOT / 'dictionaries' / 'L1_global.json', *sorted((ROOT / 'dictionaries' / 'L2_region').glob('*.json')), *sorted((ROOT / 'dictionaries' / 'L3_dlc').glob('*.json'))]:
+            d = json.loads(p.read_text(encoding='utf-8'))
+            for k, v in d.items():
+                hr = text_ops.hard_rejection_reasons(f'Activate {k} before departure.', f'发车前启动{v}。')
+                self.assertEqual(hr, [], f'Hard rejection in {p.name}: {k!r} -> {v!r} triggered {hr}')
+
+        # 2) P0-2: UE4 RichText </> closing tag is masked and dropping it is hard-rejected & audited
+        rich_src = '<img id="Icon_Horn"/> Press <Bold>Space</> to sound horn.'
+        masked, saved = text_ops.mask_protected(rich_src, include_rail_codes=False)
+        self.assertNotIn('</>', masked)
+        self.assertIn('</>', [v for _, v in saved])
+        bad_rich = '<img id="Icon_Horn"/> 按下 <Bold>空格键鸣笛。'
+        self.assertIn('invalid_basic', text_ops.hard_rejection_reasons(rich_src, bad_rich))
+        self.assertIn('token_mismatch', text_ops.audit_translation(rich_src, bad_rich))
+        good_rich = '<img id="Icon_Horn"/> 按下 <Bold>空格键</> 鸣笛。'
+        self.assertEqual(text_ops.hard_rejection_reasons(rich_src, good_rich), [])
+
+        # 3) P1-1: UE4 FText ICU plural/ordinal syntax is protected and validated
+        icu_src = 'Coupled {0} {0}|plural(one=car,other=cars).'
+        icu_masked, icu_saved = text_ops.mask_protected(icu_src, include_rail_codes=False)
+        self.assertIn('{0}|plural(', [v for _, v in icu_saved])
+        self.assertNotIn('|plural(', icu_masked)
+        good_icu = '已连挂 {0} {0}|plural(one=节车厢,other=节车厢)。'
+        self.assertEqual(text_ops.hard_rejection_reasons(icu_src, good_icu), [])
+        self.assertEqual(text_ops.audit_translation(icu_src, good_icu), [])
+        bad_icu_kw = '已连挂 {0} {0}|复数(一=车厢,其他=车厢)。'
+        self.assertIn('invalid_basic', text_ops.hard_rejection_reasons(icu_src, bad_icu_kw))
+        bad_icu_key = '已连挂 {0} {0}|plural(一=车厢,其他=车厢)。'
+        self.assertIn('ftext_icu_broken', text_ops.hard_rejection_reasons(icu_src, bad_icu_key))
+
+        # 4) P1-2: Two-stage region detection eliminates 2-letter / flirt / ALL-CAPS AT hijacks
+        region_cases = [
+            ('Join_us_on_WCML', 'uk'),
+            ('Drive_with_us_Class66', 'uk'),
+            ('Follow_us_Mod', 'global'),
+            ('Cajon_CA_Freight', 'us'),
+            ('Caltrain_CA_Pack', 'us'),
+            ('SoCal_CA_Route', 'us'),
+            ('Scenario_Ch_1_WCML', 'uk'),
+            ('Route_Ch_2_Tutorial', 'global'),
+            ('Class755_FLIRT_UK', 'uk'),
+            ('GreaterAnglia_FLIRT_Class745', 'uk'),
+            ('Stadler_FLIRT_UK', 'uk'),
+            ('CLASS_66_AT_CREWE', 'uk'),
+            ('WCML_AT_NIGHT', 'uk'),
+            ('LONDON_AT_DAWN', 'uk'),
+            ('AT_Semmering_Mod', 'de_at'),
+            ('DE_Route_Mod', 'de_at'),
+            ('GER_Route_Mod', 'de_at'),
+        ]
+        for pak_name, expected in region_cases:
+            self.assertEqual(text_ops.infer_pak_region_context([pak_name])[0], expected, pak_name)
+
+        # 5) P2: Context-gated Re/Ge/Mat catches lowercase English words while allowing rail codes
+        self.assertIn('bare_foreign_word', text_ops.audit_translation('Check the cab floor mat.', '检查驾驶室地板上的 mat。'))
+        self.assertIn('bare_foreign_word', text_ops.audit_translation('Reply re delayed train.', '回复 re 晚点列车。'))
+        self.assertIn('bare_foreign_word', text_ops.audit_translation('Shut down the ge unit.', '关闭 ge 单元。'))
+        self.assertEqual(text_ops.audit_translation('Operate Re 460 and Ge 4/4 II.', '驾驶 Re 460 与 Ge 4/4 II。'), [])
+        self.assertEqual(text_ops.audit_translation("Operate Mat '64.", "驾驶 Mat '64。"), [])
+
 if __name__ == '__main__':
     unittest.main()
