@@ -1308,7 +1308,7 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
             cls_num = m_cls.group(1)
             if cls_num.split('/', 1)[0] in _NON_UK_CLASS_NUMS:
                 continue
-            if cls_num not in kept_cls and cls_num in bad_cls:
+            if cls_num in bad_cls:
                 reasons.append('class_xx_mistranslated')
                 break
 
@@ -1363,7 +1363,7 @@ _TAG_AI_SRC_RE = re.compile(r'\[\s*AI\s*\]', re.I)
 _TAG_AI_TGT_RE = re.compile(r'(?<![A-Za-z0-9])AI(?![A-Za-z0-9])', re.I)
 _TAG_LIGHT_SRC_RE = re.compile(r'\[\s*Light\s*\]', re.I)
 _TAG_LIGHT_TGT_RE = re.compile(r'单机|轻机|Light', re.I)
-_UK_CLASS_NUM_RE = re.compile(r'\bClass\s+(\d{2,3}(?:/\d+)?)\b', re.I)
+_UK_CLASS_NUM_RE = re.compile(r"\bClass\s+(\d{2,3}(?:/\d+)?)(?:['’]?s)?\b", re.I)
 
 _WS_HYPHEN_RE = re.compile(r'[\s-]+')
 _TEMP_SRC_RE = re.compile(r'(-?\d+(?:\.\d+)?)\s*°?[Cc]')
@@ -1680,7 +1680,12 @@ def try_compose_formation(source: str, term_lookup: dict[str, str]) -> str | Non
             return None
 
         if pos == 'pre':
-            unit = '节' if seg == 'MüNeX' else '辆'
+            if seg == 'MüNeX':
+                unit = '节'
+            elif '机车' in unit_zh and not any(k in unit_zh for k in ('客车', '货车', '车厢', '动车组')):
+                unit = '台'
+            else:
+                unit = '辆'
             out_segs.append(f'{count} {unit} {unit_zh}{tag_zh}')
         elif pos == 'post':
             out_segs.append(f'{unit_zh} ×{count}{tag_zh}')

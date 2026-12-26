@@ -1978,11 +1978,11 @@ def compute_work_plan(
 
                 if zh_hit is None:
                     allow_official_hit = reuse_official_tm and (official_cab_override or rec_role != 'cab_ui')
-                    if not strict and use_imported_paks and not forced and sid in imported_text_mem and is_valid_translation(src, imported_text_mem[sid]):
+                    if not strict and use_imported_paks and not forced and sid in imported_text_mem and _tm_accepts(src, imported_text_mem[sid], 'general'):
                         zh_hit, layer_hit = imported_text_mem[sid], 'imported_pak_mem'
                     elif use_imported_paks and not forced and sid in imported_full_sids:
                         layer_hit = 'imported_pak_key_covered'
-                    elif use_glossary_exact and not forced and (src in scoped_cur_keys or not is_ctx_cab) and src in scoped_exact_m and is_valid_translation(src, scoped_exact_m[src]):
+                    elif use_glossary_exact and not forced and (src in scoped_cur_keys or not is_ctx_cab) and src in scoped_exact_m and is_valid_translation(src, scoped_exact_m[src]) and 'class_xx_mistranslated' not in hard_rejection_reasons(src, scoped_exact_m[src]):
                         zh_hit, layer_hit = scoped_exact_m[src], 'glossary_exact'
                     elif allow_official_hit and not forced and sid in local_mem and _tm_accepts(src, local_mem[sid], 'general') and not _official_is_station_suffixed(src, local_mem[sid], scoped_exact_m):
                         zh_hit, layer_hit = local_mem[sid], 'official_mem'

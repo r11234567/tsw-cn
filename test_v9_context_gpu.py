@@ -1392,6 +1392,56 @@ class V9ContextAndGpuTests(unittest.TestCase):
             )
             self.assertEqual(cands_after, [])
 
+    def test_v932_pilot_qa_fixes_class_plural_mixed_loco_unit_and_cz_l3(self):
+        """Verify Class XXs plural/mixed rejection, single '[' keycap pass, locomotive '台' counter, and Czech L3 entries."""
+        import text_ops
+
+        # 1) Plural Class 805s / Class 70s & same-sentence mixed Class 70 + 70 型机车
+        self.assertIn(
+            'class_xx_mistranslated',
+            text_ops.hard_rejection_reasons(
+                'On the mainline, the Class 805s are restricted to 110 mph.',
+                '在主干线上，805 型动车组限速 110 英里/小时。',
+            ),
+        )
+        self.assertIn(
+            'class_xx_mistranslated',
+            text_ops.hard_rejection_reasons(
+                'Welcome back to another Class 70 tutorial. Learn about the Freightliner Class 70 safety systems.',
+                '欢迎回到另一节 Class 70 教程。了解福莱特莱纳 70 型机车的安全系统。',
+            ),
+        )
+        self.assertEqual(
+            text_ops.hard_rejection_reasons(
+                'On the mainline, the Class 805s are restricted to 110 mph.',
+                '在主干线上，Class 805 动车组限速 110 英里/小时。',
+            ),
+            [],
+        )
+
+        # 2) Single '[' keycap sentence passes hard_rejection_reasons cleanly
+        self.assertEqual(
+            text_ops.hard_rejection_reasons(
+                'You can also hold [ to release the brakes.',
+                '你也可以按住 [ 缓解制动。',
+            ),
+            [],
+        )
+
+        # 3) Locomotive uses '台' while wagons keep '辆'
+        form_zh = text_ops.try_compose_formation(
+            '2x CD 750 + 10x Roos [Wood]',
+            {'CD 750': '捷克铁路 750 型机车', 'Roos': 'Roos 平车'},
+        )
+        self.assertEqual(form_zh, '2 台 捷克铁路 750 型机车 + 10 辆 Roos 平车 [木材]')
+
+        # 4) Czech L3 dictionary includes Rychnov full/abbreviated names and Zadna sit
+        cz_l3 = json.loads((ROOT / 'dictionaries' / 'L3_dlc' / 'LiberecStaraPaka.json').read_text(encoding='utf-8'))
+        for k in ('Rychnov u Jablonce nad Nisou', 'Rychnov u Jabl. n. n.', 'Rychnov u Jabl. n. N.'):
+            self.assertEqual(cz_l3.get(k), '亚布洛涅茨附近里赫诺夫')
+        self.assertEqual(cz_l3.get('Zadna sit'), '无网络信号')
+        self.assertEqual(cz_l3.get('Žádná síť'), '无网络信号')
+
 
 if __name__ == '__main__':
     unittest.main()
