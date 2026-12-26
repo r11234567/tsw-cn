@@ -1170,7 +1170,7 @@ def _has_alnum_token(text: str, tok: str) -> bool:
 
 
 def _has_word_token(text: str, word: str) -> bool:
-    """Zero-regex check for word bounded by non-\w characters."""
+    r"""Zero-regex check for word bounded by non-\w characters."""
     start = 0
     wlen = len(word)
     n = len(text)

@@ -1805,7 +1805,7 @@ def compute_work_plan(
         scoped_ovr.update(tiered_dicts['L1'])
         _parent_region = {'ca': 'us', 'ch': 'de_at'}.get(region)
         if _parent_region:
-            scoped_ovr.update(text_ops.filter_inherited_region_dict(_parent_region, tiered_dicts['L2'].get(_parent_region, {})))
+            scoped_ovr.update(filter_inherited_region_dict(_parent_region, tiered_dicts['L2'].get(_parent_region, {})))
         scoped_ovr.update(tiered_dicts['L2'].get(region, {}))
         scoped_ovr.update(_PAK_PHRASES.get(pak, {}))
         scoped_ovr.update(tiered_dicts['L3'].get(pak, {}))
