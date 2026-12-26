@@ -1032,9 +1032,9 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
         reasons.append('truncated_formation')
 
     src_nums = _extract_significant_src_numbers(ss)
-    headcode = re.match(r'^(\d[A-Z]\d{2})\s+[-–—]\s+', ss)
+    headcode = _HEADCODE_PREFIX_RE.match(ss)
     if headcode and (not re.search(r'(?<![A-Za-z0-9])'+headcode[1]+r'(?![A-Za-z0-9])', zs)
-                     or (is_prefixed_non_service_title(ss) and re.search('[a-zA-Z]{4,}', ss) and not HAN.search(zs))):
+                     or (is_prefixed_non_service_title(ss) and _FOUR_ALPHA_RE.search(ss) and not HAN.search(zs))):
         reasons.append('headcode_changed')
     if src_nums:
         tgt_nums = _extract_target_numbers(ss, zs)
@@ -1059,17 +1059,17 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
         m_awk = _AWKWARD_VEHICLE_CARD_RE.search(zs)
         if m_awk and m_awk.group(1) not in _VEH_CODE_AFTER_TYPE:
             reasons.append('awkward_vehicle_card')
-        if '奥地利联邦铁路' in zs or re.match(r'^ÖBB\s+\d+', zs):
+        if '奥地利联邦铁路' in zs or _OEBB_NUM_RE.match(zs):
             reasons.append('inconsistent_oebb')
-        m_dup = re.search(r'(?<!\d)(\d{2,4}(?:/\d+)?)\s*型[^\n]{1,36}(?<!\d)\1\s*型', zs)
+        m_dup = _DUP_MODEL_RE.search(zs)
         if m_dup and ss.count(m_dup.group(1)) < 2:
             reasons.append('duplicate_model')
 
-    if (
-        (re.search(r'\[\s*(?:Empty|Unloaded)\s*\]', ss, re.I) and not re.search(r'空载|空车|空驶|空编组|Empty|Unloaded', zs, re.I))
-        or (re.search(r'\[\s*Loaded\s*\]', ss, re.I) and not re.search(r'满载|载客|载货|满员|重车|运营|Loaded|[\[［]\s*装载(?=[^\s\]］])', zs, re.I))
-        or (re.search(r'\[\s*AI\s*\]', ss, re.I) and not re.search(r'(?<![A-Za-z0-9])AI(?![A-Za-z0-9])', zs, re.I))
-        or (re.search(r'\[\s*Light\s*\]', ss, re.I) and not re.search(r'单机|轻机|Light', zs, re.I))
+    if '[' in ss and (
+        (_TAG_EMPTY_SRC_RE.search(ss) and not _TAG_EMPTY_TGT_RE.search(zs))
+        or (_TAG_LOADED_SRC_RE.search(ss) and not _TAG_LOADED_TGT_RE.search(zs))
+        or (_TAG_AI_SRC_RE.search(ss) and not _TAG_AI_TGT_RE.search(zs))
+        or (_TAG_LIGHT_SRC_RE.search(ss) and not _TAG_LIGHT_TGT_RE.search(zs))
     ):
         reasons.append('tag_dropped')
 
@@ -1078,16 +1078,17 @@ def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -
             reasons.append('domain_mistranslation')
             break
 
-    for m_cls in re.finditer(r'\bClass\s+(\d{2,3}(?:/\d+)?)\b', ss, re.I):
-        cls_num = m_cls.group(1)
-        if cls_num.split('/', 1)[0] in _NON_UK_CLASS_NUMS:
-            continue
-        if (
-            not re.search(rf'(?<![A-Za-z0-9])Class\s*{re.escape(cls_num)}(?![A-Za-z0-9])', zs, re.I)
-            and re.search(rf'(?:(?<!\d){re.escape(cls_num)}\s*(?:型|级|系列)|车型\s*{re.escape(cls_num)}(?!\d))', zs)
-        ):
-            reasons.append('class_xx_mistranslated')
-            break
+    if 'class' in ss.lower():
+        for m_cls in _UK_CLASS_NUM_RE.finditer(ss):
+            cls_num = m_cls.group(1)
+            if cls_num.split('/', 1)[0] in _NON_UK_CLASS_NUMS:
+                continue
+            if (
+                not re.search(rf'(?<![A-Za-z0-9])Class\s*{re.escape(cls_num)}(?![A-Za-z0-9])', zs, re.I)
+                and re.search(rf'(?:(?<!\d){re.escape(cls_num)}\s*(?:型|级|系列)|车型\s*{re.escape(cls_num)}(?!\d))', zs)
+            ):
+                reasons.append('class_xx_mistranslated')
+                break
 
     if check_sentence_drop(ss, zs, max_ratio=0.22):
         reasons.append('sentence_dropped')
@@ -1128,59 +1129,92 @@ def describe_defects(source: str, target: str, reasons: list[str] | None = None)
     return '；'.join(dict.fromkeys(parts))
 
 
+_HEADCODE_PREFIX_RE = re.compile(r'^(\d[A-Z]\d{2})\s+[-–—]\s+')
+_FOUR_ALPHA_RE = re.compile(r'[a-zA-Z]{4,}')
+_OEBB_NUM_RE = re.compile(r'^ÖBB\s+\d+')
+_DUP_MODEL_RE = re.compile(r'(?<!\d)(\d{2,4}(?:/\d+)?)\s*型[^\n]{1,36}(?<!\d)\1\s*型')
+_TAG_EMPTY_SRC_RE = re.compile(r'\[\s*(?:Empty|Unloaded)\s*\]', re.I)
+_TAG_EMPTY_TGT_RE = re.compile(r'空载|空车|空驶|空编组|Empty|Unloaded', re.I)
+_TAG_LOADED_SRC_RE = re.compile(r'\[\s*Loaded\s*\]', re.I)
+_TAG_LOADED_TGT_RE = re.compile(r'满载|载客|载货|满员|重车|运营|Loaded|[\[［]\s*装载(?=[^\s\]］])', re.I)
+_TAG_AI_SRC_RE = re.compile(r'\[\s*AI\s*\]', re.I)
+_TAG_AI_TGT_RE = re.compile(r'(?<![A-Za-z0-9])AI(?![A-Za-z0-9])', re.I)
+_TAG_LIGHT_SRC_RE = re.compile(r'\[\s*Light\s*\]', re.I)
+_TAG_LIGHT_TGT_RE = re.compile(r'单机|轻机|Light', re.I)
+_UK_CLASS_NUM_RE = re.compile(r'\bClass\s+(\d{2,3}(?:/\d+)?)\b', re.I)
+
+_WS_HYPHEN_RE = re.compile(r'[\s-]+')
+_TEMP_SRC_RE = re.compile(r'(-?\d+(?:\.\d+)?)\s*°?[Cc]')
+_UNIT_READING_RE = re.compile(
+    r'(?:[+-]?\d+(?:[.,]\d+)?|\{[A-Za-z0-9_]+\})\s*(?:°C|°F|℃|\b[CF]\b|bar|km/h|mph|kph|kN|kV|kW|MW|Hz|psi|rpm|mm|cm|m|t|%)',
+    re.I,
+)
+_COMP_READING_RE = re.compile(r'[A-Za-z]{1,3}\s*[=<>]=?\s*[+-]?\d+(?:[.,]\d+)?')
+_VERBATIM_NUM_TOK_RE = re.compile(
+    r'(?:\d+(?:[.,]\d+)?(?:k?V|m?A|k?Hz|km/h|mph|bar|psi|kW|MW|m|km|%|°C)?|V[=<>]\d+|km/h|mph|kV|Hz|bar|psi)',
+    re.I,
+)
+_WAGON_CODE_EXEMPT_RE = re.compile(
+    r'(?:[A-Z][a-z]{1,2}\d{2,4}|(?!(?:Car|Cab|Bus|Day|Set|Run|Box|Map|Leg|End|Row|Act|Way|Key|Tip|Log|Pin|Fan|Air|Oil|Bar|Tap|Arm|Cap)\b)[A-Z][a-z]{1,2}\s\d{3,4}|![A-Z]{2,5})'
+)
+_SJ_CODE_RE = re.compile(r'(?:SJ|SO|SP)\s?\d{5,7} \d{5,7}')
+_NSLOCTEXT_RE = re.compile(r'NSLOCTEXT\("\[[A-Fa-f0-9]{32}\]",\s*"[A-Fa-f0-9]{32}",\s*"([^"]+)"\)')
+_FIRST_APP_RE = re.compile(r'\b1st\.? application\b', re.I)
+_VERBATIM_RAIL_TOKENS = frozenset({
+    'Esc', 'BP', 'DRA', 'DSD', 'AWS', 'TPWS', 'ETCS', 'GSM-R', 'GSMR', 'GSM', 'ERTMS',
+    'SPAD', 'PBC', 'EASS', 'PTT', 'DPTS', 'MLA', 'PZB', 'LZB', 'Sifa', 'SIFA',
+    'Indusi', 'MIREL', 'MCB', 'NBÜ', 'CSS', 'LSL', 'VZ', 'ATB', 'ZUB',
+    'AFB', 'KVB', 'TVM', 'VACMA', 'ATS', 'ATS-P', 'ATS-S', 'ACSES', 'ATC', 'PTC', 'Integra-Signum', 'Signum',
+    'ZMS', 'ZWS', 'MFA', 'DMSL', 'LVZ', 'TRS', 'BNSF', 'DRS', 'JNA', 'DIRFT', 'ČKD',
+    'BoBo', 'CoCo', 'Wascosa', 'VTG', 'ERMEWA', 'GATX', 'Dako', 'Nacco', 'Touax',
+})
+_VERBATIM_RAIL_TOKENS_NORM = frozenset(_WS_HYPHEN_RE.sub('', k).casefold() for k in _VERBATIM_RAIL_TOKENS)
+
+
 def audit_translation(source: str, target: str) -> list[str]:
     """Run grammar/placeholder/number/artifact/truncation/domain QA checks on a translated pair."""
     issues: list[str] = []
     if not isinstance(target, str) or not target.strip() or target.strip() == 'TBT':
         return ['untranslated']
     t_stripped = target.strip()
-    unchanged = t_stripped == source.strip()
-    temp = re.fullmatch(r'(-?\d+(?:\.\d+)?)\s*°?[Cc]', source.strip())
-    same_temp = temp and re.fullmatch(re.escape(temp[1])+r'\s*(?:℃|°C)', t_stripped)
-    _VERBATIM_RAIL_TOKENS = {
-        'Esc', 'BP', 'DRA', 'DSD', 'AWS', 'TPWS', 'ETCS', 'GSM-R', 'GSMR', 'GSM', 'ERTMS',
-        'SPAD', 'PBC', 'EASS', 'PTT', 'DPTS', 'MLA', 'PZB', 'LZB', 'Sifa', 'SIFA',
-        'Indusi', 'MIREL', 'MCB', 'NBÜ', 'CSS', 'LSL', 'VZ', 'ATB', 'ZUB',
-        'AFB', 'KVB', 'TVM', 'VACMA', 'ATS', 'ATS-P', 'ATS-S', 'ACSES', 'ATC', 'PTC', 'Integra-Signum', 'Signum',
-        'ZMS', 'ZWS', 'MFA', 'DMSL', 'LVZ', 'TRS', 'BNSF', 'DRS', 'JNA', 'DIRFT', 'ČKD',
-        'BoBo', 'CoCo', 'Wascosa', 'VTG', 'ERMEWA', 'GATX', 'Dako', 'Nacco', 'Touax',
-    }
-    _unit_reading = bool(
-        re.fullmatch(
-            r'(?:[+-]?\d+(?:[.,]\d+)?|\{[A-Za-z0-9_]+\})\s*(?:°C|°F|℃|\b[CF]\b|bar|km/h|mph|kph|kN|kV|kW|MW|Hz|psi|rpm|mm|cm|m|t|%)',
-            t_stripped, re.I,
+    s_stripped = source.strip()
+    unchanged = t_stripped == s_stripped
+    has_han = bool(HAN.search(t_stripped))
+    verbatim_exempt = False
+    if not has_han or unchanged:
+        temp = _TEMP_SRC_RE.fullmatch(s_stripped)
+        same_temp = bool(temp and re.fullmatch(re.escape(temp[1]) + r'\s*(?:℃|°C)', t_stripped))
+        _norm_src = _WS_HYPHEN_RE.sub('', s_stripped).casefold()
+        _norm_tgt = _WS_HYPHEN_RE.sub('', t_stripped).casefold()
+        same_rail_acronym = bool(
+            _norm_src and _norm_src == _norm_tgt
+            and (t_stripped in _VERBATIM_RAIL_TOKENS or _norm_tgt in _VERBATIM_RAIL_TOKENS_NORM)
         )
-        or re.fullmatch(r'[A-Za-z]{1,3}\s*[=<>]=?\s*[+-]?\d+(?:[.,]\d+)?', t_stripped)
-    )
-    _norm_src = re.sub(r'[\s-]+', '', source.strip()).casefold()
-    _norm_tgt = re.sub(r'[\s-]+', '', t_stripped).casefold()
-    same_rail_acronym = bool(
-        _norm_src and _norm_src == _norm_tgt
-        and (t_stripped in _VERBATIM_RAIL_TOKENS
-             or any(re.sub(r'[\s-]+', '', k).casefold() == _norm_tgt for k in _VERBATIM_RAIL_TOKENS))
-    )
-    verbatim_exempt = same_temp or same_rail_acronym or (unchanged and (
-        _unit_reading
-        or is_verbatim_exempt_vehicle_code(source)
-        or t_stripped in _VERBATIM_RAIL_TOKENS
-        or all(tok in _VERBATIM_RAIL_TOKENS for tok in t_stripped.split())
-        or (any(tok in _VERBATIM_RAIL_TOKENS for tok in t_stripped.split())
-            and all(tok in _VERBATIM_RAIL_TOKENS or re.fullmatch(r'(?:\d+(?:[.,]\d+)?(?:k?V|m?A|k?Hz|km/h|mph|bar|psi|kW|MW|m|km|%|°C)?|V[=<>]\d+|km/h|mph|kV|Hz|bar|psi)', tok, re.I) for tok in t_stripped.split()))
-        or re.fullmatch(
-            r'(?:[A-Z][a-z]{1,2}\d{2,4}|(?!(?:Car|Cab|Bus|Day|Set|Run|Box|Map|Leg|End|Row|Act|Way|Key|Tip|Log|Pin|Fan|Air|Oil|Bar|Tap|Arm|Cap)\b)[A-Z][a-z]{1,2}\s\d{3,4}|![A-Z]{2,5})',
-            t_stripped,
-        )
-        or re.fullmatch(r'(?:SJ|SO|SP)\s?\d{5,7} \d{5,7}', t_stripped)))
-    if t_stripped == source.strip() and is_translatable(source) and not verbatim_exempt:
+        if same_temp or same_rail_acronym:
+            verbatim_exempt = True
+        elif unchanged:
+            toks = t_stripped.split()
+            verbatim_exempt = bool(
+                _UNIT_READING_RE.fullmatch(t_stripped)
+                or _COMP_READING_RE.fullmatch(t_stripped)
+                or is_verbatim_exempt_vehicle_code(source)
+                or t_stripped in _VERBATIM_RAIL_TOKENS
+                or all(tok in _VERBATIM_RAIL_TOKENS for tok in toks)
+                or (any(tok in _VERBATIM_RAIL_TOKENS for tok in toks)
+                    and all(tok in _VERBATIM_RAIL_TOKENS or _VERBATIM_NUM_TOK_RE.fullmatch(tok) for tok in toks))
+                or _WAGON_CODE_EXEMPT_RE.fullmatch(t_stripped)
+                or _SJ_CODE_RE.fullmatch(t_stripped)
+            )
+    if unchanged and is_translatable(source) and not verbatim_exempt:
         issues.append('untranslated')
     if TOKEN.findall(source) != TOKEN.findall(target):
         issues.append('token_mismatch')
-    loc = re.fullmatch(r'NSLOCTEXT\("\[[A-Fa-f0-9]{32}\]",\s*"[A-Fa-f0-9]{32}",\s*"([^"]+)"\)',source)
+    loc = _NSLOCTEXT_RE.fullmatch(source) if source.startswith('NSLOCTEXT(') else None
     number_source = loc[1] if loc else source
     src_cmp = _normalize_number_text(_DECADE_OR_CURRENCY_RE.sub('', TOKEN.sub('', number_source)))
     tgt_cmp = _normalize_number_text(TOKEN.sub('', target))
-    if re.search(r'\b1st\.? application\b', source, re.I) and '初制动位' in target:
-        src_cmp = re.sub(r'\b1st\.? application\b', '', src_cmp, flags=re.I)
+    if '初制动位' in target and _FIRST_APP_RE.search(source):
+        src_cmp = _FIRST_APP_RE.sub('', src_cmp)
     if NUMBER.search(src_cmp) and sorted(NUMBER.findall(src_cmp)) != sorted(NUMBER.findall(tgt_cmp)):
         sig_src = _extract_significant_src_numbers(source)
         tgt_nums = _extract_target_numbers(source, target)
@@ -1194,7 +1228,7 @@ def audit_translation(source: str, target: str) -> list[str]:
             }
             if not src_small.issubset(tgt_small):
                 issues.append('number_mismatch')
-    if not HAN.search(target) and not verbatim_exempt:
+    if not has_han and not verbatim_exempt:
         issues.append('no_han')
     if has_model_artifact(target):
         issues.append('model_artifact')
