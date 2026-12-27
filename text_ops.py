@@ -2211,9 +2211,15 @@ def detect_suspicious_review_changes(changes: list[dict]) -> list[dict]:
                 if jaccard < 0.20:
                     reasons.append('short_semantic_jump')
         if (
-            _PROPER_JUNCTION_RE.search(src)
-            and ('枢纽' in old_zh or re.search(r'\bJunction\b', old_zh, re.I))
-            and re.search(r'道岔|岔线|接线', new_zh)
+            (_PROPER_JUNCTION_RE.search(src) or re.search(r'\b[A-Z][a-z]+\s+Jn\.?\b', src))
+            and not re.search(r'\bjunction\s+\d+\b', src, re.I)
+            and (
+                '道岔' in new_zh
+                or (
+                    re.search(r'枢纽|接点|交汇|分界点|\bJunction\b', old_zh, re.I)
+                    and re.search(r'岔线|接线', new_zh)
+                )
+            )
             and '枢纽' not in new_zh
         ):
             reasons.append('junction_downgraded')
