@@ -18,7 +18,7 @@ from locres import asset_text, native_hash, patch_culture_invariant_ftext, read
 from official_sources import build_reference, resolve_fixes
 from rail_terms import build_terms
 from filter_official import dump_csv
-from text_ops import HAN, TOKEN, infer_text_role, is_translatable, text_sha16
+from text_ops import HAN, TOKEN, check_hard_p1_issues, infer_text_role, is_translatable, text_sha16
 
 ROOT = Path(__file__).resolve().parent
 REPAK = ROOT / 'tools' / 'repak.exe'
@@ -843,8 +843,27 @@ def main(argv=None):
                     counts['fix_keys'] += 1
                     counts['pending'] += 1
                 elif oz and oz[0] == h:
-                    entries_out.append([key, h, oz[1], None])
-                    counts['official_zh'] += 1
+                    p1_bad = check_hard_p1_issues(source, oz[1])
+                    if p1_bad:
+                        if not is_translatable(source):
+                            entries_out.append([key, h, source, None])
+                            counts['stock_p1_autohealed'] += 1
+                        else:
+                            german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
+                            sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord)
+                            entries_out.append([key, h, None, sid])
+                            audit_force_pairs.add((pak_name, sid))
+                            audit_force_meta.setdefault(f'{pak_name}::{sid}', {
+                                'reason': f'官中提取期体检命中硬错误: {"|".join(p1_bad)}',
+                                'prev_bad': oz[1],
+                            })
+                            if m_info:
+                                slot_key_modules[key] = [m_name, m_ord]
+                            counts['stock_p1_kicked'] += 1
+                            counts['pending'] += 1
+                    else:
+                        entries_out.append([key, h, oz[1], None])
+                        counts['official_zh'] += 1
                 elif not is_translatable(source):
                     entries_out.append([key, h, source, None])
                     counts['literal'] += 1

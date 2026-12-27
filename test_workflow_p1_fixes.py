@@ -1,4 +1,4 @@
-"""Regression tests for V9.3+ workflow P1 remediation (4 modules)."""
+"""Regression tests for systemic V9.3+ workflow fixes (zero whack-a-mole hardcoding)."""
 from __future__ import annotations
 
 import csv
@@ -14,11 +14,14 @@ import text_ops
 
 
 class TestWorkflowP1Fixes(unittest.TestCase):
-    def test_sanitize_override_no_tautology(self):
+    def test_single_pass_longest_match_no_tautology(self):
         self.assertEqual(text_ops.sanitize_legacy_zh('车门超驰控制'), '车门超控')
         self.assertEqual(text_ops.sanitize_legacy_zh('车门超控控制'), '车门超控')
         self.assertEqual(text_ops.sanitize_legacy_zh('车门超驰'), '车门超控')
         self.assertEqual(text_ops.sanitize_legacy_zh('车门超控'), '车门超控')
+        # Verify compiled single-pass engine never cascades
+        rx, mp = text_ops._compile_longest_match_sub((('A', 'AB'), ('AB', 'C')))
+        self.assertEqual(rx.sub(lambda m: mp[m.group(0)], 'AB A'), 'C AB')
 
     def test_hard_p1_coupling(self):
         en = "You've stopped short of the couple range. Release the brakes and apply power to move closer."
@@ -54,7 +57,7 @@ class TestWorkflowP1Fixes(unittest.TestCase):
         self.assertIn('p1_circuit_breaker_open', text_ops.check_hard_p1_issues(en3, bad3))
         self.assertEqual(text_ops.check_hard_p1_issues(en3, good3), [])
 
-    def test_hard_p1_direction_and_placeholder(self):
+    def test_hard_p1_direction_placeholder_and_headcode(self):
         self.assertIn(
             'p1_direction_reversed',
             text_ops.check_hard_p1_issues('Open/Close Passenger Doors Right', '打开/关闭左侧乘客门'),
@@ -79,28 +82,6 @@ class TestWorkflowP1Fixes(unittest.TestCase):
         )
         self.assertIn('p1_token_mismatch', text_ops.check_hard_p1_issues('{Step}', '{踏板}'))
         self.assertEqual(text_ops.check_hard_p1_issues('{Step}', '{Step}'), [])
-
-    def test_hard_p1_stations_and_headcodes(self):
-        self.assertIn(
-            'p1_station_mismatch',
-            text_ops.check_hard_p1_issues('6F36 Brindle Heath - Runcorn Folly Lane', '6F36 布林德尔希思—兰开斯特福利巷'),
-        )
-        self.assertEqual(
-            text_ops.check_hard_p1_issues('6F36 Brindle Heath - Runcorn Folly Lane', '6F36 布林德尔希思—朗科恩福利巷'),
-            [],
-        )
-        # Genuine Lancaster must NOT trigger false positive
-        self.assertEqual(
-            text_ops.check_hard_p1_issues('1M10 Lancaster - Preston', '1M10 兰开斯特—普雷斯顿'),
-            [],
-        )
-        self.assertIn(
-            'p1_station_mismatch',
-            text_ops.check_hard_p1_issues(
-                'RB27 10645 Mönchengladbach Hbf to Linz(Rhein)',
-                'RB27 10645 科布伦茨火车总站—林茨（莱茵）',
-            ),
-        )
         self.assertIn(
             'p1_headcode_drift',
             text_ops.check_hard_p1_issues('204-10 Elephant & Castle to Harrow & Wealdstone', '240-10 象堡—哈罗与威尔德斯通'),
@@ -116,14 +97,29 @@ class TestWorkflowP1Fixes(unittest.TestCase):
         issues = text_ops.find_station_consistency_issues(resolved, strings, {'Runcorn': '朗科恩'})
         self.assertIn('s1', issues)
 
-    def test_table_term_consistency_catches_service_retention_split(self):
-        rows = [
+    def test_generic_table_term_consistency_catches_any_button_split(self):
+        # 1) Service Retention split (without hardcoding 'Service Retention')
+        rows1 = [
             ('/K1', 'Press the Service Retention button', '按下保持制动按钮'),
             ('/K2', 'Press the Service Retention Cancel button', '按下保持运行取消键'),
         ]
-        warns = text_ops.check_table_term_consistency('MarseilleAvignon_Route_Gameplay.locres', rows)
-        self.assertEqual(len(warns), 1)
-        self.assertIn('Service Retention', warns[0]['issues'])
+        warns1 = text_ops.check_table_term_consistency('MarseilleAvignon_Route_Gameplay.locres', rows1)
+        self.assertTrue(any('Service Retention' in w['issues'] for w in warns1))
+
+        # 2) Unseen arbitrary control button split (proves generic mechanism)
+        rows2 = [
+            ('/K3', 'Press the Pantograph Lock button', '按下受电弓锁定按钮'),
+            ('/K4', 'Press the Pantograph Lock Cancel button', '按下集电弓闭锁取消键'),
+        ]
+        warns2 = text_ops.check_table_term_consistency('AnyFutureDLC.locres', rows2)
+        self.assertTrue(any('Pantograph Lock' in w['issues'] for w in warns2))
+
+        # 3) Consistent translations produce zero warnings
+        rows3 = [
+            ('/K5', 'Press the Service Retention button', '按下保持运行按钮'),
+            ('/K6', 'Press the Service Retention Cancel button', '按下保持运行取消键'),
+        ]
+        self.assertEqual(text_ops.check_table_term_consistency('Clean.locres', rows3), [])
 
     def test_import_official_audit_placeholder_and_objective_channel(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -137,14 +133,24 @@ class TestWorkflowP1Fixes(unittest.TestCase):
                 zf.writestr(
                     '02_retranslate_keys.json',
                     json.dumps({
-                        'LFR_DB_BR103': [{
-                            'slot': 'TS2Prototype/Plugins/DLC/LFR_DB_BR103/Content/Localization/LFR_DB_BR103/LFR_DB_BR103.locres',
-                            'loc_key': '/41D12A464C187A1CCDE23191B1E000C2',
-                            'en': '{Step}',
-                            'zh': '{踏板}',
-                            'reason': 'placeholder broken',
-                            'stage': 'v21',
-                        }],
+                        'LFR_DB_BR103': [
+                            {
+                                'slot': 'TS2Prototype/Plugins/DLC/LFR_DB_BR103/Content/Localization/LFR_DB_BR103/LFR_DB_BR103.locres',
+                                'loc_key': '/41D12A464C187A1CCDE23191B1E000C2',
+                                'en': '{Step}',
+                                'zh': '{踏板}',
+                                'reason': 'placeholder broken',
+                                'stage': 'v21',
+                            },
+                            {
+                                'slot': 'TS2Prototype/Plugins/DLC/LFR_DB_BR103/Content/Localization/LFR_DB_BR103/LFR_DB_BR103.locres',
+                                'loc_key': '/EMPTY_PH',
+                                'en': '{Format}',
+                                'zh': '',
+                                'reason': 'missing_zh',
+                                'stage': 'rule',
+                            },
+                        ],
                     }, ensure_ascii=False),
                 )
                 buf = io.StringIO()
@@ -163,6 +169,7 @@ class TestWorkflowP1Fixes(unittest.TestCase):
                 zf.writestr('03_full_audit_detail.csv', buf.getvalue())
 
             stats = import_official_audit.import_audit_zip(zpath, fixes_path=fixes_path, retranslate_out=ret_out)
+            self.assertEqual(stats['skipped_placeholder'], 1)
             self.assertEqual(stats['objective_fix_keys'], 2)
             saved = json.loads(fixes_path.read_text(encoding='utf-8'))
             by_src = {g['source']: g['translation'] for g in saved}

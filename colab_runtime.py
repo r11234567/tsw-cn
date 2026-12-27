@@ -2351,6 +2351,7 @@ def compute_work_plan(
         'rejected_cache': rejected_cache,
         'rejected_by_key': rejected_by_key,
         'rejected_counts': rejected_counts,
+        'audit_force_pairs': audit_force_pairs,
         'audit_force_meta': audit_force_meta,
         'imported_slot_key': imported_slot_key,
         'imported_raw_slot_key': imported_raw_slot_key,
@@ -4104,6 +4105,12 @@ def select_ai_review_candidates(
 
     item_meta = plan.get('item_meta', {})
     resolved_scoped = plan.get('resolved_scoped', {})
+    audit_force_pairs = plan.get('audit_force_pairs') or set()
+    audit_force_meta = plan.get('audit_force_meta') or {}
+    op_safety_re = re.compile(
+        r'\b(?:brake|breaker|door|coupl|signal|switch|button|lever|arrow\s+key|override|isolat|pantograph|reverser|throttle|sander|stopped\s+short|under\s+pn)\b',
+        re.I,
+    )
     work_ids = list(plan['selected_sids']) + [wid for wid in item_meta if '::' in wid]
 
     candidates: list[str] = []
@@ -4124,29 +4131,42 @@ def select_ai_review_candidates(
         if skip_done and ((tm_k, text_sha16(cur)) in done_set or (not _route_mode() and wid == sid and (sid, text_sha16(cur)) in done_set)):
             continue
 
+        pak_low = pak_name.lower()
+        pak_short = pak_name.removeprefix('TS2Prototype-WindowsNoEditor-').lower()
+        af_info = audit_force_meta.get(f'{pak_name}::{sid}') or audit_force_meta.get(f'{pak_name.removeprefix("TS2Prototype-WindowsNoEditor-")}::{sid}')
+        is_audit_forced = bool(
+            af_info
+            or (pak_low, sid) in audit_force_pairs
+            or (pak_short, sid) in audit_force_pairs
+        )
         soft = audit_translation(src, cur)
         drifts = drift_map.get(wid, [])
         is_flagged = bool(soft or drifts)
         is_service = decompose_service(src) is not None
         rec_role = strings[sid].get('role') or infer_text_role(src, strings[sid].get('slot', ''), strings[sid].get('ns', ''))
+        is_operational_safety = (
+            (rec_role in ('objective', 'control') or bool(op_safety_re.search(src)))
+            and len(src.strip()) >= 8
+            and not is_boilerplate_drive_service_desc(src)
+        )
 
         if scope == 'flagged':
-            include = is_flagged
+            include = is_flagged or is_audit_forced
         elif scope == 'risky':
             is_editorial = (
                 (rec_role in ('lore', 'dialogue') and not is_boilerplate_drive_service_desc(src))
                 or is_tutorial_or_scenario_title(src)
                 or ('您' in cur and rec_role in ('lore', 'dialogue', 'objective'))
             )
-            include = is_flagged or is_editorial or is_high_risk_review_item(src) or (
+            include = is_audit_forced or is_flagged or is_editorial or is_operational_safety or is_high_risk_review_item(src) or (
                 len(src)>65 and bool(re.search(r'\b(?:from|before|after|until)\b.*\b(?:before|after|until|stabling|then)\b',src,re.I)))
         elif scope == 'prose':
             is_prefixed_title = is_prefixed_non_service_title(src)
             is_prose = is_natural_prose_for_review(src, min_chars=min_chars, min_words=min_words)
             is_boilerplate = is_boilerplate_drive_service_desc(src)
-            include = is_flagged or is_prefixed_title or (is_prose and not is_boilerplate)
+            include = is_audit_forced or is_flagged or is_prefixed_title or (is_prose and not is_boilerplate)
         elif scope == 'all':
-            include = is_flagged or (not is_service)
+            include = is_audit_forced or is_flagged or (not is_service)
         else:
             raise ValueError(f'无效的 AI_REVIEW_SCOPE: {scope!r} (可选 risky / prose / flagged / all)')
 
@@ -4154,6 +4174,10 @@ def select_ai_review_candidates(
             continue
         candidates.append(wid)
         hints = list(drifts)
+        if is_audit_forced:
+            reason_s = (af_info or {}).get('reason', '官中审计强制返修')
+            prev_s = (af_info or {}).get('prev_bad', '')
+            hints.append(f'强制返修闭环验收(确认已修好且未换说法复犯): 错因={reason_s}' + (f' | 原错译={prev_s}' if prev_s else ''))
         if soft:
             hints.append('规则告警: ' + '|'.join(soft))
         if hints:

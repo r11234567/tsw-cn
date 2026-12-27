@@ -964,8 +964,6 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'\bTrafford\s+Park\b', re.I), re.compile(r'特拉福德帕克'), 'Trafford Park 应译作“特拉福德公园”，勿音译为“特拉福德帕克”'),
     (re.compile(r'\bwagon\s+train\b', re.I), re.compile(r'货车列车'), 'wagon train 应译为“货运列车”，勿直译为“货车列车”'),
     (re.compile(r'\bstopped\s+short\s+of\b', re.I), re.compile(r'已在连挂范围内|范围内停车|过近|太近|在连挂距离内'), 'stopped short of 指未到达/提前停车，严禁反译为“已在连挂范围内/范围内停车/过近/太近”'),
-    (re.compile(r'\bRuncorn\b', re.I), re.compile(r'^(?!.*朗科恩).*兰开斯特'), 'Runcorn 应译为“朗科恩”，勿误译为“兰开斯特”'),
-    (re.compile(r'M(?:ö|oe|o)nchengladbach', re.I), re.compile(r'^(?!.*明兴格拉德巴赫).*科布伦茨'), 'Mönchengladbach 应译为“明兴格拉德巴赫”，勿误译为“科布伦茨”'),
     (re.compile(r'\bDunblane\b', re.I), re.compile(r'阿洛厄'), 'Dunblane 应译为“邓布兰”，勿误译为“阿洛厄”'),
     (re.compile(r'\bCardiff\s+Central\b', re.I), re.compile(r'坎顿车库'), 'Cardiff Central 应译为“卡迪夫中央站”，勿误译为“坎顿车库”'),
     (re.compile(r'\bTilbury\b', re.I), re.compile(r'蒂尔堡'), '英国泰晤士河口 Tilbury 应译作“蒂尔伯里”，勿混淆为荷兰“蒂尔堡”（Tilburg）'),
@@ -2514,21 +2512,29 @@ def sanitize_legacy_zh(text: str, pak_name: str = '') -> str:
     if 'br204' in pak_low:
         if stripped in _LEGACY_ZH_BR204_EXACT:
             return f'{lead}{_LEGACY_ZH_BR204_EXACT[stripped]}{trail}'
-        for old, new in _LEGACY_ZH_BR204_SUBS:
-            if old in s:
-                s = s.replace(old, new)
+        s = _LEGACY_ZH_BR204_RE.sub(lambda m: _LEGACY_ZH_BR204_MAP[m.group(0)], s)
         stripped = s.strip()
     if stripped.startswith('入口 - '):
         s = f'{lead}地图边界 - {stripped[5:]}{trail}'
-    for old, new in _LEGACY_ZH_GLOBAL_SUBS:
-        if old in s:
-            s = s.replace(old, new)
+    s = _LEGACY_ZH_GLOBAL_RE.sub(lambda m: _LEGACY_ZH_GLOBAL_MAP[m.group(0)], s)
     if len(stripped) <= 55 and '。' not in stripped and '，' not in stripped:
         for old, new in _LEGACY_ZH_ROUTE_TITLE_SUBS:
             if old in s:
                 s = s.replace(old, new)
     return _normalize_timetable_connectors(s)
 
+
+def _compile_longest_match_sub(pairs: tuple[tuple[str, str], ...]) -> tuple[re.Pattern, dict[str, str]]:
+    """Compile a single-pass longest-match regex so replacements never cascade into tautologies."""
+    mapping: dict[str, str] = {}
+    for old, new in pairs:
+        mapping.setdefault(old, new)
+    ordered = sorted(mapping.keys(), key=len, reverse=True)
+    return re.compile('|'.join(re.escape(k) for k in ordered)), mapping
+
+
+_LEGACY_ZH_GLOBAL_RE, _LEGACY_ZH_GLOBAL_MAP = _compile_longest_match_sub(_LEGACY_ZH_GLOBAL_SUBS)
+_LEGACY_ZH_BR204_RE, _LEGACY_ZH_BR204_MAP = _compile_longest_match_sub(_LEGACY_ZH_BR204_SUBS)
 
 _P1_STOPPED_SHORT_EN_RE = re.compile(r'\bstopped\s+short\s+of\b', re.I)
 _P1_STOPPED_SHORT_ZH_BAD_RE = re.compile(r'已在连挂范围内|范围内停车|过近|太近|在连挂距离内')
@@ -2552,40 +2558,39 @@ _P1_LEFT_ONLY_EN_RE = re.compile(
     re.I,
 )
 _P1_TAUTOLOGY_ZH_RE = re.compile(r'超控控制')
-_P1_RUNCORN_EN_RE = re.compile(r'\bRuncorn\b', re.I)
-_P1_MONCHENGLADBACH_EN_RE = re.compile(r'M(?:ö|oe|o)nchengladbach', re.I)
-_P1_BAKERLOO_HC_RE = re.compile(r'(?<![A-Za-z0-9])(\d{3}[A-Z]?-\d{1,2})(?![A-Za-z0-9])')
-_P1_TABLE_TERM_GROUPS: tuple[tuple[str, re.Pattern, tuple[str, ...]], ...] = (
-    ('Service Retention', re.compile(r'\bService\s+Retention\b', re.I), ('保持运行', '保持制动')),
+_P1_HEADCODE_NUM_RE = re.compile(r'(?<![A-Za-z0-9])(\d{3}[A-Z]?-\d{1,2})(?![A-Za-z0-9])')
+_CTRL_PROMPT_EN_RE = re.compile(
+    r'\b(?i:press|push|hold|release|set|turn|flip|toggle)\s+(?:(?i:the)\s+)?([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,}){1,2})\b[^\n]{0,24}\b(?i:button|switch|lever|key|valve)\b',
 )
+_CTRL_ZH_STOP_RE = re.compile(r'请|按下|按住|按|松开|切换|打开|关闭|取消|按钮|开关|按键|手柄|键|的|将|至|到|。|，|\s+')
 
 
 def check_hard_p1_issues(source: str, zh: str) -> list[str]:
-    """Fast, zero-LLM deterministic P1 gate suitable for scanning all 460k+ fixed & translated keys."""
+    """Fast, zero-LLM universal structural invariant check (no DLC-specific hardcoding)."""
     issues: list[str] = []
     if not isinstance(zh, str):
         return issues
     src = source if isinstance(source, str) else ''
 
-    # 1. Placeholder token mismatch (runs even on non-translatable pure tokens like {Step})
+    # 1. Placeholder / token equality (runs even on pure tokens like {Step})
     if src:
         en_toks = TOKEN.findall(src)
         zh_toks = TOKEN.findall(zh)
         if en_toks and en_toks != zh_toks:
             issues.append('p1_token_mismatch')
 
-    # 2. Self-inflicted post-processing tautology (works even when src is empty)
+    # 2. Post-processing tautology (works even when src is empty)
     if _P1_TAUTOLOGY_ZH_RE.search(zh):
         issues.append('p1_tautology_override')
 
-    # 3. Coupling distance reversal
+    # 3. Coupling distance polarity
     if src:
         if _P1_STOPPED_SHORT_EN_RE.search(src) and _P1_STOPPED_SHORT_ZH_BAD_RE.search(zh):
             issues.append('p1_coupling_reversed')
     elif ('靠近' in zh or '连挂' in zh or '车钩' in zh) and _P1_STOPPED_SHORT_ZH_BAD_RE.search(zh):
         issues.append('p1_coupling_reversed')
 
-    # 4. Circuit breaker open/close reversal
+    # 4. Circuit breaker open/close polarity
     if src:
         if _P1_CB_OPEN_EN_RE.search(src) and _P1_CB_OPEN_ZH_BAD_RE.search(zh):
             issues.append('p1_circuit_breaker_open')
@@ -2600,20 +2605,14 @@ def check_hard_p1_issues(source: str, zh: str) -> list[str]:
     if not src:
         return issues
 
-    # 5. Left/Right directional reversal
+    # 5. Left/Right directional polarity
     if _P1_RIGHT_ONLY_EN_RE.search(src) and '左' in zh and '右' not in zh:
         issues.append('p1_direction_reversed')
     elif _P1_LEFT_ONLY_EN_RE.search(src) and '右' in zh and '左' not in zh:
         issues.append('p1_direction_reversed')
 
-    # 6. Verified station-name confusion
-    if _P1_RUNCORN_EN_RE.search(src) and '兰开斯特' in zh and '朗科恩' not in zh:
-        issues.append('p1_station_mismatch')
-    if _P1_MONCHENGLADBACH_EN_RE.search(src) and '科布伦茨' in zh and '明兴格拉德巴赫' not in zh:
-        issues.append('p1_station_mismatch')
-
-    # 7. Headcode / timetable trip-number drift (e.g. Bakerloo 204-10 -> 240-10)
-    src_hcs = _P1_BAKERLOO_HC_RE.findall(src)
+    # 6. Headcode / numeric trip-ID drift (e.g. 204-10 -> 240-10)
+    src_hcs = _P1_HEADCODE_NUM_RE.findall(src)
     if src_hcs:
         for hc in src_hcs:
             if hc not in zh:
@@ -2624,24 +2623,63 @@ def check_hard_p1_issues(source: str, zh: str) -> list[str]:
 
 
 def check_table_term_consistency(slot: str, rows: list[tuple[str, str, str]]) -> list[dict]:
-    """Detect within-table terminology splits (e.g. Service Retention translated as both 保持运行 and 保持制动)."""
+    """Generic within-table consistency detector: flags exact-EN splits and conflicting control-button terms."""
     warnings: list[dict] = []
-    for label, en_re, variants in _P1_TABLE_TERM_GROUPS:
-        bucket: dict[str, list[tuple[str, str, str]]] = {v: [] for v in variants}
-        for key, src, zh in rows:
-            if not src or not zh or not en_re.search(src):
-                continue
-            for v in variants:
-                if v in zh:
-                    bucket[v].append((key, src, zh))
-        present = [v for v, items in bucket.items() if items]
-        if len(present) > 1:
-            detail = ', '.join(f'{v}({len(bucket[v])})' for v in present)
-            sample_key, sample_src, sample_zh = bucket[present[0]][0]
+    # 1) Exact same EN translated into >= 2 distinct Chinese strings in the same table
+    by_en: dict[str, dict[str, str]] = {}
+    for key, src, zh in rows:
+        s_en = (src or '').strip()
+        s_zh = (zh or '').strip()
+        if len(s_en) < 4 or not s_zh or not HAN.search(s_zh):
+            continue
+        by_en.setdefault(s_en, {})[s_zh] = key
+    for s_en, zh_map in by_en.items():
+        if len(zh_map) > 1:
+            variants = sorted(zh_map.keys())
+            warnings.append({
+                'slot': slot,
+                'key': zh_map[variants[0]],
+                'issues': f'table_exact_en_split:{len(variants)}',
+                'source': s_en,
+                'zh': ' | '.join(variants[:3]),
+            })
+
+    # 2) Shared Title-Case control phrase (e.g. 'Service Retention') translating to disjoint Chinese cores
+    by_ctrl: dict[str, list[tuple[str, str, str, str]]] = {}
+    for key, src, zh in rows:
+        if not src or not zh or not HAN.search(zh):
+            continue
+        m = _CTRL_PROMPT_EN_RE.search(src)
+        if not m:
+            continue
+        phrase = m.group(1).strip()
+        p_words = phrase.split()
+        if len(p_words) >= 3 and p_words[-1].lower() in ('cancel', 'reset', 'release', 'on', 'off'):
+            phrase = ' '.join(p_words[:-1])
+        core = _CTRL_ZH_STOP_RE.sub('', zh)
+        if len(core) >= 2:
+            by_ctrl.setdefault(phrase, []).append((key, src, zh, core))
+    for phrase, items in by_ctrl.items():
+        cores = {it[3] for it in items}
+        if len(cores) <= 1:
+            continue
+        # Check if any two cores differ completely (not substring of each other)
+        core_list = sorted(cores)
+        disjoint = False
+        for i in range(len(core_list)):
+            for j in range(i + 1, len(core_list)):
+                a, b = core_list[i], core_list[j]
+                if a not in b and b not in a:
+                    disjoint = True
+                    break
+            if disjoint:
+                break
+        if disjoint:
+            sample_key, sample_src, sample_zh, _ = items[0]
             warnings.append({
                 'slot': slot,
                 'key': sample_key,
-                'issues': f'table_term_split:{label}:{detail}',
+                'issues': f'table_term_split:{phrase}:{" vs ".join(core_list[:3])}',
                 'source': sample_src,
                 'zh': sample_zh,
             })
