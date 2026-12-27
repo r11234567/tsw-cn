@@ -941,6 +941,10 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'Česká\s+Třebová', re.I), re.compile(r'捷克布杰约维采'), 'Česká Třebová 为“捷克特热博瓦”，非“捷克布杰约维采”'),
     (re.compile(r'\bleft\s+side\b', re.I), re.compile(r'^(?!.*左).*右'), '原文为左侧（left side），译文误作“右”'),
     (re.compile(r'\bright\s+side\b', re.I), re.compile(r'^(?!.*右).*左'), '原文为右侧（right side），译文误作“左”'),
+    (re.compile(r'^(?!.*\bleft\b).*\b(?:passenger\s+doors?\s+right|right\s+arrow\s+key|right\s+(?:passenger\s+)?doors?)\b', re.I), re.compile(r'^(?!.*右).*左'), '原文为右侧/右方向（right），译文误作“左”'),
+    (re.compile(r'^(?!.*\bright\b).*\b(?:passenger\s+doors?\s+left|left\s+arrow\s+key|left\s+(?:passenger\s+)?doors?)\b', re.I), re.compile(r'^(?!.*左).*右'), '原文为左侧/左方向（left），译文误作“右”'),
+    (re.compile(r'\bcircuit\s+breaker\b[^\n]{0,30}\b(?:open(?:ed|s|ing)?|is\s+open)\b|\bopen(?:ed|s|ing)?\b[^\n]{0,20}\bcircuit\s+breaker\b', re.I), re.compile(r'^(?!.*断开).*(?:(?:断路器|断电器)[^\n]{0,6}(?:打开|开启)|(?:打开|开启)[^\n]{0,6}(?:主电路)?(?:断路器|断电器))'), '断路器 open 应译作“断开”，严禁直译为“打开/开启”'),
+    (re.compile(r'\bcircuit\s+breaker\b[^\n]{0,40}\bclos(?:e|ed|ing)\b|\bclos(?:e|ed|ing)\b[^\n]{0,30}\bcircuit\s+breaker\b', re.I), re.compile(r'^(?!.*合上).*(?:关掉|关闭)[^\n]{0,8}(?:主电路)?(?:断路器|断电器)'), '断路器 close 应译作“合上/闭合”，严禁反译为“关掉/关闭”'),
     (re.compile(r'^Class\s+\d+', re.I), re.compile(r'^车型\s*\d+'), '英国铁路 Class XX 应保留“Class XX”编号，禁止译为“车型 XX”或“XX 型”'),
     (re.compile(r'\bCabin\s+Lights\s+(?:On|Off)\b', re.I), re.compile(r'车厢灯'), 'Cabin Lights 应译为“驾驶室照明”以保持与官方一致'),
     (re.compile(r'\bCross[\s-]+City\b', re.I), re.compile(r'交叉城市'), 'Cross City 为“伯明翰跨城线/跨城线”，禁止直译为“交叉城市”'),
@@ -959,7 +963,9 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'\bMedway\s+Valley\b', re.I), re.compile(r'梅德韦谷'), 'Medway Valley 请统一译作“梅德韦河谷”（如“梅德韦河谷线”），勿漏掉“河”字'),
     (re.compile(r'\bTrafford\s+Park\b', re.I), re.compile(r'特拉福德帕克'), 'Trafford Park 应译作“特拉福德公园”，勿音译为“特拉福德帕克”'),
     (re.compile(r'\bwagon\s+train\b', re.I), re.compile(r'货车列车'), 'wagon train 应译为“货运列车”，勿直译为“货车列车”'),
-    (re.compile(r'\bstopped\s+short\s+of\b', re.I), re.compile(r'已在连挂范围内|范围内停车'), 'stopped short of 指未到达/提前停车，严禁反译为“已在连挂范围内/范围内停车”'),
+    (re.compile(r'\bstopped\s+short\s+of\b', re.I), re.compile(r'已在连挂范围内|范围内停车|过近|太近|在连挂距离内'), 'stopped short of 指未到达/提前停车，严禁反译为“已在连挂范围内/范围内停车/过近/太近”'),
+    (re.compile(r'\bRuncorn\b', re.I), re.compile(r'^(?!.*朗科恩).*兰开斯特'), 'Runcorn 应译为“朗科恩”，勿误译为“兰开斯特”'),
+    (re.compile(r'M(?:ö|oe|o)nchengladbach', re.I), re.compile(r'^(?!.*明兴格拉德巴赫).*科布伦茨'), 'Mönchengladbach 应译为“明兴格拉德巴赫”，勿误译为“科布伦茨”'),
     (re.compile(r'\bDunblane\b', re.I), re.compile(r'阿洛厄'), 'Dunblane 应译为“邓布兰”，勿误译为“阿洛厄”'),
     (re.compile(r'\bCardiff\s+Central\b', re.I), re.compile(r'坎顿车库'), 'Cardiff Central 应译为“卡迪夫中央站”，勿误译为“坎顿车库”'),
     (re.compile(r'\bTilbury\b', re.I), re.compile(r'蒂尔堡'), '英国泰晤士河口 Tilbury 应译作“蒂尔伯里”，勿混淆为荷兰“蒂尔堡”（Tilburg）'),
@@ -1038,7 +1044,7 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'^Service\s+\{(?:%|Service)\}$', re.I), re.compile(r'服务'), '制动档位 Service {%}/{Service} 应译作“常用制动”，严禁译作“服务”'),
     (re.compile(r'\bTMD\b', re.I), re.compile(r'机车维修车库'), '英国铁路 TMD（Traction Maintenance Depot）请统一译作“机务检修段”，勿译作“机车维修车库”'),
     (re.compile(r'\bpantographs?\b', re.I), re.compile(r'集电弓'), 'Pantograph 请与大陆铁路规范一致统一译作“受电弓”，禁用“集电弓”'),
-    (re.compile(r'.+'), re.compile(r'制动[—\-/]?制动|站台站台|站车站|站站(?!停)|手柄手柄|执行操纵操作|进行操纵操作|尽量尽可能|发现[^，。；！？\n]{0,12}知识|厕所盥洗室|列车列车长|总风管风管|调车车辆|尽在在'), '译文出现重复词根或明显中文病句（如“站站/站车站/手柄手柄/厕所盥洗室/总风管风管/尽在在”），请改写为自然通顺的简体中文'),
+    (re.compile(r'.+'), re.compile(r'制动[—\-/]?制动|站台站台|站车站|站站(?!停)|手柄手柄|执行操纵操作|进行操纵操作|尽量尽可能|发现[^，。；！？\n]{0,12}知识|厕所盥洗室|列车列车长|总风管风管|调车车辆|尽在在|超控控制'), '译文出现重复词根或明显中文病句（如“站站/站车站/手柄手柄/超控控制/厕所盥洗室/总风管风管/尽在在”），请改写为自然通顺的简体中文'),
 ]
 
 _REASON_HINTS = {
@@ -1121,7 +1127,7 @@ def find_station_consistency_issues(
         if not rec or not zh:
             continue
         src = rec['s']
-        if len(src) < 35 or decompose_service(src) is not None:
+        if len(src) < 8:
             continue
         src_fold = fold_diacritics(src)
         hints: list[str] = []
@@ -2376,6 +2382,8 @@ _LEGACY_ZH_GLOBAL_SUBS: tuple[tuple[str, str], ...] = (
     ('节流阀', '牵引手柄'),
     ('将动力阀调至', '将牵引手柄调至'),
     ('坐在后方车厢的工程师座位上', '坐在后方车厢的司机座椅上'),
+    ('超驰控制', '超控'),
+    ('超控控制', '超控'),
     ('超驰', '超控'),
     ('尽在在', '尽在'),
     ('停在火车上，手动连接耦合器', '停在列车旁，手动连挂车钩'),
@@ -2520,3 +2528,121 @@ def sanitize_legacy_zh(text: str, pak_name: str = '') -> str:
             if old in s:
                 s = s.replace(old, new)
     return _normalize_timetable_connectors(s)
+
+
+_P1_STOPPED_SHORT_EN_RE = re.compile(r'\bstopped\s+short\s+of\b', re.I)
+_P1_STOPPED_SHORT_ZH_BAD_RE = re.compile(r'已在连挂范围内|范围内停车|过近|太近|在连挂距离内')
+_P1_CB_OPEN_EN_RE = re.compile(
+    r'\bcircuit\s+breaker\b[^\n]{0,30}\b(?:open(?:ed|s|ing)?|is\s+open)\b'
+    r'|\bopen(?:ed|s|ing)?\b[^\n]{0,20}\bcircuit\s+breaker\b',
+    re.I,
+)
+_P1_CB_OPEN_ZH_BAD_RE = re.compile(r'^(?!.*断开).*(?:(?:断路器|断电器)[^\n]{0,6}(?:打开|开启)|(?:打开|开启)[^\n]{0,6}(?:主电路)?(?:断路器|断电器))')
+_P1_CB_CLOSE_EN_RE = re.compile(
+    r'\bcircuit\s+breaker\b[^\n]{0,40}\bclos(?:e|ed|ing)\b|\bclos(?:e|ed|ing)\b[^\n]{0,30}\bcircuit\s+breaker\b',
+    re.I,
+)
+_P1_CB_CLOSE_ZH_BAD_RE = re.compile(r'^(?!.*合上).*(?:关掉|关闭)[^\n]{0,8}(?:主电路)?(?:断路器|断电器)')
+_P1_RIGHT_ONLY_EN_RE = re.compile(
+    r'^(?!.*\bleft\b).*\b(?:right\s+side|passenger\s+doors?\s+right|right\s+arrow\s+key|right\s+(?:passenger\s+)?doors?)\b',
+    re.I,
+)
+_P1_LEFT_ONLY_EN_RE = re.compile(
+    r'^(?!.*\bright\b).*\b(?:left\s+side|passenger\s+doors?\s+left|left\s+arrow\s+key|left\s+(?:passenger\s+)?doors?)\b',
+    re.I,
+)
+_P1_TAUTOLOGY_ZH_RE = re.compile(r'超控控制')
+_P1_RUNCORN_EN_RE = re.compile(r'\bRuncorn\b', re.I)
+_P1_MONCHENGLADBACH_EN_RE = re.compile(r'M(?:ö|oe|o)nchengladbach', re.I)
+_P1_BAKERLOO_HC_RE = re.compile(r'(?<![A-Za-z0-9])(\d{3}[A-Z]?-\d{1,2})(?![A-Za-z0-9])')
+_P1_TABLE_TERM_GROUPS: tuple[tuple[str, re.Pattern, tuple[str, ...]], ...] = (
+    ('Service Retention', re.compile(r'\bService\s+Retention\b', re.I), ('保持运行', '保持制动')),
+)
+
+
+def check_hard_p1_issues(source: str, zh: str) -> list[str]:
+    """Fast, zero-LLM deterministic P1 gate suitable for scanning all 460k+ fixed & translated keys."""
+    issues: list[str] = []
+    if not isinstance(zh, str):
+        return issues
+    src = source if isinstance(source, str) else ''
+
+    # 1. Placeholder token mismatch (runs even on non-translatable pure tokens like {Step})
+    if src:
+        en_toks = TOKEN.findall(src)
+        zh_toks = TOKEN.findall(zh)
+        if en_toks and en_toks != zh_toks:
+            issues.append('p1_token_mismatch')
+
+    # 2. Self-inflicted post-processing tautology (works even when src is empty)
+    if _P1_TAUTOLOGY_ZH_RE.search(zh):
+        issues.append('p1_tautology_override')
+
+    # 3. Coupling distance reversal
+    if src:
+        if _P1_STOPPED_SHORT_EN_RE.search(src) and _P1_STOPPED_SHORT_ZH_BAD_RE.search(zh):
+            issues.append('p1_coupling_reversed')
+    elif ('靠近' in zh or '连挂' in zh or '车钩' in zh) and _P1_STOPPED_SHORT_ZH_BAD_RE.search(zh):
+        issues.append('p1_coupling_reversed')
+
+    # 4. Circuit breaker open/close reversal
+    if src:
+        if _P1_CB_OPEN_EN_RE.search(src) and _P1_CB_OPEN_ZH_BAD_RE.search(zh):
+            issues.append('p1_circuit_breaker_open')
+        if _P1_CB_CLOSE_EN_RE.search(src) and _P1_CB_CLOSE_ZH_BAD_RE.search(zh):
+            issues.append('p1_circuit_breaker_close')
+    else:
+        if _P1_CB_OPEN_ZH_BAD_RE.search(zh) and ('断路器' in zh or '断电器' in zh):
+            issues.append('p1_circuit_breaker_open')
+        if _P1_CB_CLOSE_ZH_BAD_RE.search(zh) and ('断路器' in zh or '断电器' in zh):
+            issues.append('p1_circuit_breaker_close')
+
+    if not src:
+        return issues
+
+    # 5. Left/Right directional reversal
+    if _P1_RIGHT_ONLY_EN_RE.search(src) and '左' in zh and '右' not in zh:
+        issues.append('p1_direction_reversed')
+    elif _P1_LEFT_ONLY_EN_RE.search(src) and '右' in zh and '左' not in zh:
+        issues.append('p1_direction_reversed')
+
+    # 6. Verified station-name confusion
+    if _P1_RUNCORN_EN_RE.search(src) and '兰开斯特' in zh and '朗科恩' not in zh:
+        issues.append('p1_station_mismatch')
+    if _P1_MONCHENGLADBACH_EN_RE.search(src) and '科布伦茨' in zh and '明兴格拉德巴赫' not in zh:
+        issues.append('p1_station_mismatch')
+
+    # 7. Headcode / timetable trip-number drift (e.g. Bakerloo 204-10 -> 240-10)
+    src_hcs = _P1_BAKERLOO_HC_RE.findall(src)
+    if src_hcs:
+        for hc in src_hcs:
+            if hc not in zh:
+                issues.append('p1_headcode_drift')
+                break
+
+    return issues
+
+
+def check_table_term_consistency(slot: str, rows: list[tuple[str, str, str]]) -> list[dict]:
+    """Detect within-table terminology splits (e.g. Service Retention translated as both 保持运行 and 保持制动)."""
+    warnings: list[dict] = []
+    for label, en_re, variants in _P1_TABLE_TERM_GROUPS:
+        bucket: dict[str, list[tuple[str, str, str]]] = {v: [] for v in variants}
+        for key, src, zh in rows:
+            if not src or not zh or not en_re.search(src):
+                continue
+            for v in variants:
+                if v in zh:
+                    bucket[v].append((key, src, zh))
+        present = [v for v, items in bucket.items() if items]
+        if len(present) > 1:
+            detail = ', '.join(f'{v}({len(bucket[v])})' for v in present)
+            sample_key, sample_src, sample_zh = bucket[present[0]][0]
+            warnings.append({
+                'slot': slot,
+                'key': sample_key,
+                'issues': f'table_term_split:{label}:{detail}',
+                'source': sample_src,
+                'zh': sample_zh,
+            })
+    return warnings

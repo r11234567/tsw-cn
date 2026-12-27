@@ -1584,6 +1584,14 @@ def general_row(plan, strings, wid, pos, *, review=False):
     rej = rejected.get(('ai', wid))
     if rej and not review:
         row.update(prev_bad=rej['prev_bad'], defect=rej['defect'])
+    elif not review:
+        af_meta = plan.get('audit_force_meta') or {}
+        af = af_meta.get(f'{pak}::{sid}') or af_meta.get(f'{pak.removeprefix("TS2Prototype-WindowsNoEditor-")}::{sid}')
+        if af:
+            if af.get('prev_bad'):
+                row['prev_bad'] = af['prev_bad']
+            if af.get('reason'):
+                row['defect'] = f'官中审计缺陷，请彻底修正：{af["reason"]}'
     return row, saved
 
 
@@ -1688,6 +1696,7 @@ def compute_work_plan(
         if p and s
     }
     audit_force_sids_flat = {str(s).strip() for s in (_meta_dict.get('audit_force_sids') or ()) if s}
+    audit_force_meta = _meta_dict.get('audit_force_meta') or {}
 
     def is_forced_sid(sid: str, pak_name: str | None = None) -> bool:
         if force_all or sid in audit_force_sids_flat:
@@ -2342,6 +2351,7 @@ def compute_work_plan(
         'rejected_cache': rejected_cache,
         'rejected_by_key': rejected_by_key,
         'rejected_counts': rejected_counts,
+        'audit_force_meta': audit_force_meta,
         'imported_slot_key': imported_slot_key,
         'imported_raw_slot_key': imported_raw_slot_key,
         'imported_text_mem': imported_text_mem,
@@ -6288,10 +6298,29 @@ def pack_outputs(
 
     review_rows = []
     qa_counts = Counter()
+    p1_blockers = []
+    table_qa_rows = defaultdict(list)
     missing_total = 0
     missing_rows = []
 
+    _p1_checker = globals().get('check_hard_p1_issues')
+    _table_term_checker = globals().get('check_table_term_consistency')
+    if _p1_checker is None or _table_term_checker is None:
+        from text_ops import check_hard_p1_issues as _p1_checker, check_table_term_consistency as _table_term_checker
+
+    def record_hard_p1(pak_name: str, slot: str, key: str, source: str, zh: str):
+        if not isinstance(zh, str):
+            return
+        p1_issues = _p1_checker(source, zh)
+        if p1_issues:
+            for tag in p1_issues:
+                qa_counts[tag] += 1
+            p1_blockers.append({'pak': pak_name, 'slot': slot, 'key': key, 'issues': '|'.join(p1_issues), 'source': source, 'zh': zh})
+        if source:
+            table_qa_rows[(pak_name, slot)].append((key, source, zh))
+
     def record_qa(pak_name: str, slot: str, key: str, source: str, zh: str):
+        record_hard_p1(pak_name, slot, key, source, zh)
         issues = audit_translation(source, zh)
         if issues:
             for tag in issues:
@@ -6308,7 +6337,10 @@ def pack_outputs(
     def pick_text(slot: str, key: str, literal, sid, pak_name: str, h: int, kind: str):
         nonlocal missing_total
         if sid is None:
-            return sanitize_legacy_zh(literal, pak_name) if isinstance(literal, str) else literal
+            out_zh = sanitize_legacy_zh(literal, pak_name) if isinstance(literal, str) else literal
+            if isinstance(out_zh, str):
+                record_hard_p1(pak_name, slot, key, '', out_zh)
+            return out_zh
         src = strings[sid]['s']
         edits = cur_plan.get('edits', {})
         approved = edits.get((kind,pak_name,src,slot,key,h)) or edits.get((kind,pak_name,src,'','',None))
@@ -6517,6 +6549,22 @@ def pack_outputs(
                 ):
                     continue
                 dlc_extra[rel_path] = raw_bytes
+        for (t_pak, t_slot), t_rows in table_qa_rows.items():
+            for warn in _table_term_checker(t_slot, t_rows):
+                qa_counts['table_term_split'] += 1
+                if len(review_rows) < 5000:
+                    review_rows.append({'pak': t_pak, **warn})
+        if p1_blockers:
+            blocker_path = OUTPUT_DIR / 'p1_blockers.csv'
+            b_buf = io.StringIO(newline='')
+            bw = csv.DictWriter(b_buf, ['pak', 'slot', 'key', 'issues', 'source', 'zh'])
+            bw.writeheader()
+            bw.writerows(p1_blockers)
+            blocker_path.write_bytes(b_buf.getvalue().encode('utf-8-sig'))
+            strict_gate = bool(globals().get('STRICT_P1_GATE', True))
+            print(f'[P1硬QA门禁] 检出 {len(p1_blockers)} 条严重错误，已落盘: {blocker_path}', flush=True)
+            if strict_gate:
+                raise RuntimeError(f'P1 硬 QA 门禁拦截：发现 {len(p1_blockers)} 条严重错误（详情见 {blocker_path}）。如需降级为仅告警请设 STRICT_P1_GATE=False。')
         separate = bool(globals().get('SEPARATE_ASSETS', False))
         if dlc_resources or (dlc_extra and not separate):
             built.append(build_pak_from_resources('TSW7-ZH-DLC.pak', dlc_resources, repak_bin, extra_files=None if separate else dlc_extra or None))

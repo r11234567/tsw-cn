@@ -19,7 +19,7 @@ from pathlib import Path
 from zipfile import ZipFile
 
 from locres import native_hash
-from text_ops import TOKEN, is_translatable
+from text_ops import TOKEN, is_translatable, check_hard_p1_issues
 
 ROOT = Path(__file__).resolve().parent
 
@@ -73,6 +73,7 @@ def import_audit_zip(
 
         clean_ret_keys: list[dict] = []
         retranslate_slot_keys: set[tuple[str, str]] = set()
+        objective_placeholder_fixes: list[tuple[str, str, str, str, str]] = []
         skipped_placeholder = 0
         skipped_k_false = 0
         for pak, items in sorted(raw_retranslate.items()):
@@ -80,15 +81,20 @@ def import_audit_zip(
                 continue
             for it in items:
                 en = str(it.get('en', ''))
+                zh_old = str(it.get('zh', ''))
                 reason = str(it.get('reason', '')).strip()
+                zh_slot = to_zh_slot(str(it.get('slot', '')))
+                loc_key = str(it.get('loc_key', '')).strip()
                 if not is_translatable(en):
+                    en_toks = TOKEN.findall(en)
+                    if zh_old.strip() and en_toks and en_toks != TOKEN.findall(zh_old) and zh_slot and loc_key:
+                        objective_placeholder_fixes.append((pak, zh_slot, loc_key, en, zh_old))
+                        continue
                     skipped_placeholder += 1
                     continue
                 if reason == 'K (替换片段校验未通过)':
                     skipped_k_false += 1
                     continue
-                zh_slot = to_zh_slot(str(it.get('slot', '')))
-                loc_key = str(it.get('loc_key', '')).strip()
                 if not zh_slot or not loc_key:
                     continue
                 retranslate_slot_keys.add((zh_slot, loc_key))
@@ -124,10 +130,22 @@ def import_audit_zip(
             'existing_fix_groups': len(existing_fixes),
             'existing_fix_keys': len(existing_slot_keys),
             'new_fix_keys': 0,
+            'objective_fix_keys': 0,
             'skipped_existing_conflict': 0,
             'skipped_retranslate_mutex': 0,
             'skipped_validation': 0,
         }
+
+        for pak, zh_slot, loc_key, en, old_zh in objective_placeholder_fixes:
+            uid = (zh_slot, loc_key)
+            if uid in existing_slot_keys or uid in seen_new_slot_keys:
+                stats['skipped_existing_conflict'] += 1
+                continue
+            h = native_hash(en)
+            seen_new_slot_keys.add(uid)
+            grouped_new[(pak, zh_slot, h, en, old_zh, en, '占位符损坏还原为原文占位符')].add(loc_key)
+            stats['new_fix_keys'] += 1
+            stats['objective_fix_keys'] += 1
 
         with io.TextIOWrapper(zf.open('03_full_audit_detail.csv'), encoding='utf-8-sig') as f:
             for row in csv.DictReader(f):
@@ -135,10 +153,6 @@ def import_audit_zip(
                     continue
                 pak = (row.get('dlc_pak') or '').strip()
                 if not pak or pak in overhaul_set:
-                    continue
-                find_v = (row.get('find') or '').strip()
-                candidates = rule_by_find.get(find_v)
-                if not candidates:
                     continue
                 en = row.get('en') or ''
                 old_zh = row.get('zh') or ''
@@ -154,16 +168,32 @@ def import_audit_zip(
                     stats['skipped_existing_conflict'] += 1
                     continue
 
-                matched_rule = None
-                for pairs, en_re, why in candidates:
-                    if en_re is not None and not en_re.search(en):
-                        continue
-                    matched_rule = (pairs, why)
-                    break
-                if matched_rule is None:
+                find_v = (row.get('find') or '').strip()
+                repl_v = (row.get('replace') or '').strip()
+                candidates = rule_by_find.get(find_v)
+                new_zh = ''
+                why = ''
+                is_objective = False
+                if candidates:
+                    matched_rule = None
+                    for pairs, en_re, rule_why in candidates:
+                        if en_re is not None and not en_re.search(en):
+                            continue
+                        matched_rule = (pairs, rule_why)
+                        break
+                    if matched_rule is not None:
+                        pairs, why = matched_rule
+                        new_zh = _apply_ordered_replacements(old_zh, pairs)
+                elif find_v and repl_v and find_v in old_zh:
+                    old_p1 = check_hard_p1_issues(en, old_zh)
+                    if old_p1:
+                        cand_zh = old_zh.replace(find_v, repl_v)
+                        if cand_zh != old_zh and not check_hard_p1_issues(en, cand_zh):
+                            new_zh = cand_zh
+                            why = f'客观P1硬错误直通修复({"|".join(old_p1)})'
+                            is_objective = True
+                if not new_zh:
                     continue
-                pairs, why = matched_rule
-                new_zh = _apply_ordered_replacements(old_zh, pairs)
                 if not new_zh.strip() or new_zh == old_zh or TOKEN.findall(en) != TOKEN.findall(new_zh):
                     stats['skipped_validation'] += 1
                     continue
@@ -172,6 +202,8 @@ def import_audit_zip(
                 seen_new_slot_keys.add(uid)
                 grouped_new[(pak, zh_slot, h, en, old_zh, new_zh, why)].add(loc_key)
                 stats['new_fix_keys'] += 1
+                if is_objective:
+                    stats['objective_fix_keys'] += 1
 
     new_groups = [
         {

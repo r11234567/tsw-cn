@@ -643,6 +643,7 @@ def main(argv=None):
     recovered = []
     vehicle_aliases = defaultdict(dict)
     audit_force_pairs: set[tuple[str, str]] = set()
+    audit_force_meta: dict[str, dict[str, str]] = {}
     if include_dlc:
         def _to_zh_slot(s: str) -> str:
             s = (s or '').replace('\\', '/').strip()
@@ -653,6 +654,7 @@ def main(argv=None):
 
         overhaul_targets = [t.strip().lower() for t in (args.overhaul_official_paks or ()) if t and t.strip()]
         audit_retranslate_exact: set[tuple[str, str, str]] = set()
+        audit_retranslate_info: dict[tuple[str, str, str], dict[str, str]] = {}
         if args.audit_retranslate and args.audit_retranslate.is_file():
             raw_audit = json.loads(args.audit_retranslate.read_text(encoding='utf-8'))
             if isinstance(raw_audit, dict) and ('keys' in raw_audit or 'overhaul_paks' in raw_audit):
@@ -665,6 +667,10 @@ def main(argv=None):
                     lk = str(item.get('loc_key', '')).strip()
                     if pk and sl and lk:
                         audit_retranslate_exact.add((pk, sl, lk))
+                        reason = str(item.get('reason', '')).strip()
+                        prev_bad = str(item.get('zh', '')).strip()
+                        if reason or prev_bad:
+                            audit_retranslate_info[(pk, sl, lk)] = {'reason': reason, 'prev_bad': prev_bad}
             elif isinstance(raw_audit, dict):
                 for pk, items in raw_audit.items():
                     pk_clean = str(pk).strip().removeprefix('TS2Prototype-WindowsNoEditor-')
@@ -673,7 +679,11 @@ def main(argv=None):
                         lk = str(item.get('loc_key', '')).strip()
                         if pk_clean and sl and lk:
                             audit_retranslate_exact.add((pk_clean, sl, lk))
-            print(f'[官中审计重翻] 加载精准重翻键 {len(audit_retranslate_exact):,} 个，整包重翻目标 {len(set(overhaul_targets))} 个', flush=True)
+                            reason = str(item.get('reason', '')).strip()
+                            prev_bad = str(item.get('zh', '')).strip()
+                            if reason or prev_bad:
+                                audit_retranslate_info[(pk_clean, sl, lk)] = {'reason': reason, 'prev_bad': prev_bad}
+            print(f'[官中审计重翻] 加载精准重翻键 {len(audit_retranslate_exact):,} 个（含错因 {len(audit_retranslate_info):,} 个），整包重翻目标 {len(set(overhaul_targets))} 个', flush=True)
 
         def _matches_overhaul(pak_name: str, pak_stem: str) -> bool:
             if not overhaul_targets:
@@ -812,6 +822,10 @@ def main(argv=None):
                         sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord)
                         entries_out.append([key, h, None, sid])
                         audit_force_pairs.add((pak_name, sid))
+                        if is_audit_ret:
+                            af_info = audit_retranslate_info.get((pak_name, slot, key))
+                            if af_info:
+                                audit_force_meta.setdefault(f'{pak_name}::{sid}', af_info)
                         if m_info:
                             slot_key_modules[key] = [m_name, m_ord]
                         if is_audit_ret:
@@ -1245,6 +1259,8 @@ def main(argv=None):
         meta['diff_summary'] = diff_summary
     if audit_force_pairs:
         meta['audit_force_items'] = [[p, s] for p, s in sorted(audit_force_pairs)]
+    if audit_force_meta:
+        meta['audit_force_meta'] = audit_force_meta
 
     with ZipFile(out_zip, 'w', compression=ZIP_DEFLATED) as archive:
         zip_write_json(archive, 'meta.json', meta)
