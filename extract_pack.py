@@ -339,6 +339,10 @@ def main(argv=None):
     parser.add_argument('--mode', choices=('all', 'dlc', 'mods'), default='all', help='Extraction scope (default: all)')
     parser.add_argument('--dlc-scope', choices=('missing-and-fixes', 'all-gaps'), default='missing-and-fixes',
                         help='DLC selection scope: unlocalized tables + official-fix/stale keys, or all official gaps')
+    parser.add_argument('--trust-official', action='store_true', default=False,
+                        help='Legacy mode: trust stock official-ZH tables directly instead of routing them through the translation pipeline')
+    parser.add_argument('--trust-official-paks', nargs='+', default=[], metavar='PAK',
+                        help='Optional allowlist of reference-answer DLC PAKs whose stock official-ZH may be kept directly')
     parser.add_argument('--overhaul-official-paks', nargs='+', default=[], metavar='PAK',
                         help='Force full AI retranslation of specified official-zh DLC PAKs (packed separately as TSW7-ZH-OfficialOverhaul.pak)')
     parser.add_argument('--audit-retranslate', type=Path, default=None,
@@ -560,32 +564,51 @@ def main(argv=None):
         slot_classification[slot] = (is_unlocalized, fix_keys)
 
     policy = json.loads(args.reference_policy.read_text(encoding='utf-8'))
+    trusted_official_targets = {
+        t.strip().lower()
+        for t in list(args.trust_official_paks or ()) + list(policy.get('trusted_official_paks') or ())
+        if str(t).strip()
+    }
     exact_fixes, fix_audit = ({}, []) if args.no_stock_fixes else resolve_fixes(
         args.fix_manifest, dlc_catalog, dlc_owners, LOCALES)
     dump_csv(reports/'fix_keys.csv', ['state','pak','slot','key','hash','source','previous','translation','reason'], fix_audit)
-    # Never promote an ambiguous translation by eliminating other variants.
-    official_mem_candidates: dict[str, set[str]] = defaultdict(set)
-    for cat in (dlc_catalog, core_tables):
-        for slot, tables in cat.items():
-            en = select_locales(tables, LOCALES[:3])
-            zh = select_locales(tables, LOCALES[3:])
-            for k, (h, src) in en.items():
-                oz = zh.get(k)
-                if src.strip() and oz and oz[0] == h and HAN.search(oz[1]) and TOKEN.findall(src) == TOKEN.findall(oz[1]):
-                    official_mem_candidates[src].add(oz[1])
-
-    official_memory = {
-        text_sha16(src): next(iter(choices))
-        for src, choices in official_mem_candidates.items()
-        if len(choices) == 1
-        and (text_sha16(src), next(iter(choices))) not in bad_official_pairs
-    }
-
+    # Official-ZH zero-trust mode: unless --trust-official is set or a PAK is in trusted_official_paks,
+    # do not build or ship untrusted Dovetail official memory.
     donors = {}
-    official_memory, reference_summary = build_reference(
-        reports, dlc_catalog, core_tables, dlc_owners, select_locales, LOCALES,
-        slot_classification, official_memory, exact_fixes, policy, keep_db=include_dlc, donors=donors)
-    print('官中筛选', reference_summary['memory'], flush=True)
+    if args.trust_official or trusted_official_targets:
+        official_mem_candidates: dict[str, set[str]] = defaultdict(set)
+        for cat in (dlc_catalog, core_tables):
+            for slot, tables in cat.items():
+                if not args.trust_official and cat is dlc_catalog:
+                    owners_s = dlc_owners.get(slot, ())
+                    if len(owners_s) != 1:
+                        continue
+                    p_stem = next(iter(owners_s)).lower()
+                    p_name = p_stem.removeprefix('ts2prototype-windowsnoeditor-')
+                    if not any(t == p_name or t == p_stem or t in p_name or t in p_stem for t in trusted_official_targets):
+                        continue
+                elif not args.trust_official:
+                    continue
+                en = select_locales(tables, LOCALES[:3])
+                zh = select_locales(tables, LOCALES[3:])
+                for k, (h, src) in en.items():
+                    oz = zh.get(k)
+                    if src.strip() and oz and oz[0] == h and HAN.search(oz[1]) and TOKEN.findall(src) == TOKEN.findall(oz[1]):
+                        official_mem_candidates[src].add(oz[1])
+        official_memory = {
+            text_sha16(src): next(iter(choices))
+            for src, choices in official_mem_candidates.items()
+            if len(choices) == 1
+            and (text_sha16(src), next(iter(choices))) not in bad_official_pairs
+        }
+        official_memory, reference_summary = build_reference(
+            reports, dlc_catalog, core_tables, dlc_owners, select_locales, LOCALES,
+            slot_classification, official_memory, exact_fixes, policy, keep_db=include_dlc, donors=donors)
+        print('官中筛选(白名单)', reference_summary['memory'], flush=True)
+    else:
+        official_memory = {}
+        reference_summary = {'mode': 'zero_trust', 'trusted_official_paks': [], 'memory': {'kept': 0}}
+        print('官中信任已禁用（zero-trust）：全部非白名单官中将进入待译池与双语终检', flush=True)
     strings_map: dict[str, dict] = {}
 
     def _extract_ns(key_str: str, pak_name: str) -> str:
@@ -843,27 +866,45 @@ def main(argv=None):
                     counts['fix_keys'] += 1
                     counts['pending'] += 1
                 elif oz and oz[0] == h:
-                    p1_bad = check_hard_p1_issues(source, oz[1])
-                    if p1_bad:
+                    pn_low, ps_low = pak_name.lower(), pak_stem.lower()
+                    is_trusted_ref = args.trust_official or any(
+                        t == pn_low or t == ps_low or t in pn_low or t in ps_low
+                        for t in trusted_official_targets
+                    )
+                    if not is_trusted_ref:
                         if not is_translatable(source):
                             entries_out.append([key, h, source, None])
-                            counts['stock_p1_autohealed'] += 1
+                            counts['literal'] += 1
                         else:
                             german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
                             sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord)
                             entries_out.append([key, h, None, sid])
-                            audit_force_pairs.add((pak_name, sid))
-                            audit_force_meta.setdefault(f'{pak_name}::{sid}', {
-                                'reason': f'官中提取期体检命中硬错误: {"|".join(p1_bad)}',
-                                'prev_bad': oz[1],
-                            })
                             if m_info:
                                 slot_key_modules[key] = [m_name, m_ord]
-                            counts['stock_p1_kicked'] += 1
+                            counts['official_untrusted'] += 1
                             counts['pending'] += 1
                     else:
-                        entries_out.append([key, h, oz[1], None])
-                        counts['official_zh'] += 1
+                        p1_bad = check_hard_p1_issues(source, oz[1])
+                        if p1_bad:
+                            if not is_translatable(source):
+                                entries_out.append([key, h, source, None])
+                                counts['stock_p1_autohealed'] += 1
+                            else:
+                                german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
+                                sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord)
+                                entries_out.append([key, h, None, sid])
+                                audit_force_pairs.add((pak_name, sid))
+                                audit_force_meta.setdefault(f'{pak_name}::{sid}', {
+                                    'reason': f'官中提取期体检命中硬错误: {"|".join(p1_bad)}',
+                                    'prev_bad': oz[1],
+                                })
+                                if m_info:
+                                    slot_key_modules[key] = [m_name, m_ord]
+                                counts['stock_p1_kicked'] += 1
+                                counts['pending'] += 1
+                        else:
+                            entries_out.append([key, h, oz[1], None])
+                            counts['official_zh'] += 1
                 elif not is_translatable(source):
                     entries_out.append([key, h, source, None])
                     counts['literal'] += 1
@@ -976,7 +1017,9 @@ def main(argv=None):
 
         host_candidates = []
         for slot, tables in sorted(dlc_catalog.items()):
-            if slot in dlc_tables_out or not slot.startswith('TS2Prototype/Plugins/DLC/'):
+            if not slot.startswith('TS2Prototype/Plugins/DLC/'):
+                continue
+            if (args.trust_official or trusted_official_targets) and slot in dlc_tables_out:
                 continue
             is_unlocalized, fix_keys = slot_classification.get(slot, (True, set()))
             if is_unlocalized or fix_keys or any(s == slot for s, k in exact_fixes):

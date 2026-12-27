@@ -1201,12 +1201,12 @@ def resolve_glossary_and_terms(
     glossary: dict,
     term_overrides: dict,
     official_mem: dict | None = None,
-    reuse_official_tm: bool = True,
+    reuse_official_tm: bool = False,
     extra_overrides: dict[str, str] | None = None,
     use_builtin_overrides: bool = True,
 ) -> tuple[dict[str, str], list[tuple[re.Pattern, str, str]]]:
     """
-    Reconcile glossary against official_mem (when reuse_official_tm=True), tiered/curated overrides,
+    Reconcile glossary against official_mem (only when reuse_official_tm=True), tiered/curated overrides,
     and user TERM_OVERRIDES. Returns (exact_glossary_map, compiled_prompt_terms).
     """
     user_override_keys = {k.strip() for k in term_overrides if k.strip()}

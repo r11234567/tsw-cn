@@ -55,6 +55,7 @@ def build_terms(folder, strings, dictionaries, with_db):
     dump_csv(folder/'top_endpoints.csv',['source','services','decision'],
              ([s,n,'station' if s.casefold() in selected and selected[s.casefold()][0]=='station'
                else 'existing_or_review'] for s,n in priorities.most_common(100)))
+    with_db = bool(with_db and (folder / 'official_evidence.sqlite').is_file())
     if with_db:
         words = defaultdict(list)
         for key in selected:

@@ -19,5 +19,6 @@
     ["Throttle", "节流阀", "机车牵引手柄勿译节流阀"],
     ["Coast", "空挡滑行", "铁路术语 Coasting 应为惰行"]
   ],
+  "trusted_official_paks": [],
   "min_paks": 1
 }

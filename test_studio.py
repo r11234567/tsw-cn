@@ -698,7 +698,7 @@ class StudioTests(unittest.TestCase):
                 extract_pack.OUTPUT_DIR = root / 'output'
                 extract_pack.OUTPUT_DIR.mkdir()
                 extract_pack.main([
-                    '--mode', 'dlc', '--dlc-scope', 'missing-and-fixes',
+                    '--mode', 'dlc', '--dlc-scope', 'missing-and-fixes', '--trust-official',
                     '--fix-ref-dir', str(ref_dir),
                     '--core-dir', str(core_dir), '--dlc-dir', str(dlc_dir), '--mod-dir', str(mod_dir),
                     '--out', str(out_zip),
@@ -1508,7 +1508,7 @@ class StudioTests(unittest.TestCase):
                 extract_pack.OUTPUT_DIR = root / 'output'
                 extract_pack.OUTPUT_DIR.mkdir()
                 extract_pack.main([
-                    '--mode', 'all', '--no-fix-ref',
+                    '--mode', 'all', '--no-fix-ref', '--trust-official',
                     '--core-dir', str(core_dir), '--dlc-dir', str(dlc_dir), '--mod-dir', str(mod_dir),
                     '--out', str(out_zip),
                 ])
@@ -2135,7 +2135,7 @@ class StudioTests(unittest.TestCase):
                 extract_pack.OUTPUT_DIR = root / 'output'
                 extract_pack.OUTPUT_DIR.mkdir()
                 extract_pack.main([
-                    '--mode', 'all', '--no-fix-ref',
+                    '--mode', 'all', '--no-fix-ref', '--trust-official',
                     '--core-dir', str(core_dir), '--dlc-dir', str(dlc_dir), '--mod-dir', str(mod_dir),
                     '--out', str(out_zip),
                 ])
