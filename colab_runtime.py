@@ -69,6 +69,7 @@ AI_REVIEW_TIERED = True           # True(推荐): 三级分层二审，把思考
 AI_REVIEW_TIER1_MIN_CHARS = 80    # Tier 1(轻度思考) 最短英文字符数（低于此值归入 Tier 0 免思考极速审）
 AI_REVIEW_TIER1_MIN_WORDS = 12    # Tier 1(轻度思考) 最少英文词数
 AI_REVIEW_ARBITER_ENABLED = True  # True(推荐): Tier0/Tier1 改动命中风险筛查时，启用中度思考二次仲裁（打回/放行/改写）
+AI_REVIEW_ARBITER_BACKFILL = True  # True(推荐): 续跑/重跑时自动从 ai_tm.jsonl 回溯本 RUN_TAG 尚未仲裁的历史二审变更（幂等不重复）
 AI_REVIEW_ARBITER_REASONING_EFFORT = 'medium'  # 仲裁思考档位（与 Tier2 复用同一 medium/1024 服务，无需额外重启）
 AI_REVIEW_ARBITER_REASONING_BUDGET = 1024      # 仲裁思考硬上限（token）
 AI_REVIEW_ARBITER_BATCH_ROWS = 4  # 仲裁小批量，确保中度思考不截断
@@ -4445,12 +4446,7 @@ def run_ai_review(
 
     changes_csv = OUTPUT_DIR / 'ai_review_changes.csv'
     if write_csv:
-        buf = io.StringIO(newline='')
-        w = csv.DictWriter(buf, ['sid', 'ctx', 'note', 'source', 'old_zh', 'new_zh'], extrasaction='ignore')
-        w.writeheader()
-        w.writerows(changes)
-        changes_csv.parent.mkdir(parents=True, exist_ok=True)
-        changes_csv.write_bytes(buf.getvalue().encode('utf-8-sig'))
+        _write_review_changes_csv(changes_csv, changes)
     print(f'[{stage_label}完成] 共审校 {reviewed_total:,} 条 | 修正 {len(changes):,} 条 | 地名漂移提示 {len(drift_map):,} 条' + (f' | 变更明细: {changes_csv}' if write_csv else ''))
     if reviewed_total<len(candidates):
         print(f'未通过审校结构校验 {len(candidates)-reviewed_total} 条，保留原译，可单独续审。')
@@ -4488,6 +4484,92 @@ def partition_review_tiers(
         else:
             tier0_fast.append(wid)
     return tier0_fast, tier1_think
+
+
+def _write_review_changes_csv(
+    path: Path,
+    new_changes: list[dict],
+    *,
+    reverted_keys: set[tuple[str, str]] | None = None,
+    fieldnames: tuple[str, ...] = ('sid', 'ctx', 'note', 'source', 'old_zh', 'new_zh'),
+) -> int:
+    """Merge review changes into CSV by (sid, ctx) without ever clobbering a populated CSV with an empty header."""
+    rev_set = reverted_keys or set()
+    existing: list[dict] = []
+    if path.is_file() and path.stat().st_size > 0:
+        try:
+            existing = list(csv.DictReader(io.StringIO(path.read_text(encoding='utf-8-sig'))))
+        except Exception:
+            existing = []
+    if not new_changes and not rev_set and existing:
+        return len(existing)
+    merged: dict[tuple[str, str], dict] = {}
+    for row in existing:
+        key = (str(row.get('sid') or ''), str(row.get('ctx') or ''))
+        if key not in rev_set:
+            merged[key] = row
+    for row in new_changes:
+        key = (str(row.get('sid') or ''), str(row.get('ctx') or ''))
+        if key not in rev_set:
+            merged[key] = row
+    buf = io.StringIO(newline='')
+    w = csv.DictWriter(buf, list(fieldnames), extrasaction='ignore')
+    w.writeheader()
+    w.writerows(merged.values())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(buf.getvalue().encode('utf-8-sig'))
+    return len(merged)
+
+
+def collect_historical_review_changes(
+    tm_path: Path | None = None,
+    *,
+    run_tag: str | None = None,
+    skip_already_arbitrated: bool = True,
+    arbiter_done_path: Path | None = None,
+) -> list[dict]:
+    """Extract historical stage=='ai_review' changes from ai_tm.jsonl for backfill arbitration (idempotent)."""
+    p = tm_path or AI_TM_PATH
+    if not p.is_file():
+        return []
+    a_done_path = arbiter_done_path or globals().get('AI_ARBITER_DONE_PATH') or (LIB_DIR / 'ai_review_arbiter_done.jsonl')
+    arb_done = load_review_done(a_done_path, run_tag) if skip_already_arbitrated else set()
+
+    history_by_k: dict[str, list[dict]] = defaultdict(list)
+    for rec in _iter_jsonl_tm_records(p):
+        k = rec.get('k') or rec.get('sid')
+        if k and rec.get('s') and rec.get('zh') is not None:
+            history_by_k[str(k)].append(rec)
+
+    out: list[dict] = []
+    for k, recs in history_by_k.items():
+        last_rev_idx = -1
+        for idx, rec in enumerate(recs):
+            if rec.get('stage') == 'ai_review' and (not run_tag or rec.get('run') == run_tag):
+                last_rev_idx = idx
+        if last_rev_idx < 0:
+            continue
+        if skip_already_arbitrated:
+            later = recs[last_rev_idx + 1:]
+            if any(r.get('stage') == 'ai_review_arbiter' for r in later):
+                continue
+        rev_rec = recs[last_rev_idx]
+        new_zh = str(rev_rec.get('zh') or '')
+        if skip_already_arbitrated and (k, text_sha16(new_zh)) in arb_done:
+            continue
+        old_zh = str(recs[last_rev_idx - 1].get('zh') or '') if last_rev_idx > 0 else str(rev_rec.get('s') or '')
+        if old_zh.strip() == new_zh.strip():
+            continue
+        out.append({
+            'wid': k,
+            'sid': str(rev_rec.get('sid') or k),
+            'ctx': str(rev_rec.get('ctx') or ''),
+            'note': str(rev_rec.get('note') or ''),
+            'source': str(rev_rec.get('s') or ''),
+            'old_zh': old_zh,
+            'new_zh': new_zh,
+        })
+    return out
 
 
 def run_review_arbiter(
@@ -4634,7 +4716,9 @@ def run_review_arbiter(
     init_schema = not (a_thinking_on and 'gemma' in model_name.lower())
     arb_state = {'use_json_schema': init_schema}
     arb_writes = _StageWrites(AI_TM_PATH)
+    arbiter_done_path = globals().get('AI_ARBITER_DONE_PATH') or (LIB_DIR / 'ai_review_arbiter_done.jsonl')
     verdicts_by_key: dict[tuple[str, str, str], dict] = {}
+    reverted_keys: set[tuple[str, str]] = set()
     audit_records: list[dict] = []
     counts = {'ACCEPT_NEW': 0, 'KEEP_OLD': 0, 'REWRITE': 0}
 
@@ -4666,12 +4750,16 @@ def run_review_arbiter(
         now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
         tm_updates = []
         done_records = []
+        arb_done_records = []
         local_audit = []
         for fk, res in ans.items():
             f_item = flagged_map[fk]
             sid, pak_name, _reg, _lbl, tm_k = _resolve_meta(f_item)
             verdict = res['verdict']
             final_zh = res['zh']
+            arb_done_records.append({
+                'k': tm_k, 'h': text_sha16(final_zh), 'ok': verdict == 'ACCEPT_NEW', 'run': run_tag, 'ts': now_iso,
+            })
             if verdict in ('KEEP_OLD', 'REWRITE'):
                 tm_updates.append({
                     'k': tm_k, 'sid': sid, 'ctx': pak_name, 's': f_item['source'], 'zh': final_zh,
@@ -4690,10 +4778,14 @@ def run_review_arbiter(
             with _TM_LOCK:
                 counts[verdict] = counts.get(verdict, 0) + 1
                 verdicts_by_key[(f_item['sid'], f_item.get('ctx', ''), f_item['new_zh'])] = res
+                if verdict == 'KEEP_OLD':
+                    reverted_keys.add((f_item['sid'], f_item.get('ctx', '')))
         if tm_updates:
             arb_writes.append(tm_updates)
         if done_records:
             append_review_done(done_records)
+        if arb_done_records:
+            append_review_done(arb_done_records, path=arbiter_done_path)
         with _TM_LOCK:
             audit_records.extend(local_audit)
         return len(ans)
@@ -4718,6 +4810,7 @@ def run_review_arbiter(
     finally:
         arb_writes.finish()
         flush_jsonl_tm(AI_REVIEW_DONE_PATH)
+        flush_jsonl_tm(arbiter_done_path)
 
     updated_changes: list[dict] = []
     for ch in changes:
@@ -4728,12 +4821,10 @@ def run_review_arbiter(
             updated_changes.append({**ch, 'new_zh': ver['zh'], 'note': f'[仲裁改写] {ver["note"]}'})
         # KEEP_OLD: reverted to old_zh -> dropped from net changes
 
-    buf = io.StringIO(newline='')
-    w = csv.DictWriter(buf, ['sid', 'ctx', 'flags', 'verdict', 'source', 'old_zh', 'tier_new_zh', 'final_zh', 'note'])
-    w.writeheader()
-    w.writerows(audit_records)
-    arbiter_csv.parent.mkdir(parents=True, exist_ok=True)
-    arbiter_csv.write_bytes(buf.getvalue().encode('utf-8-sig'))
+    _write_review_changes_csv(
+        arbiter_csv, audit_records,
+        fieldnames=('sid', 'ctx', 'flags', 'verdict', 'source', 'old_zh', 'tier_new_zh', 'final_zh', 'note'),
+    )
     print(
         f'[二审风险仲裁完成] 筛查 {len(flagged):,} 条 | '
         f'放行 {counts["ACCEPT_NEW"]:,} | 打回旧稿 {counts["KEEP_OLD"]:,} | 改写 {counts["REWRITE"]:,} | '
@@ -4744,6 +4835,7 @@ def run_review_arbiter(
         'accepted': counts['ACCEPT_NEW'],
         'reverted': counts['KEEP_OLD'],
         'rewritten': counts['REWRITE'],
+        'reverted_keys': reverted_keys,
         'changes': updated_changes,
         'records': audit_records,
         'arbiter_csv': arbiter_csv,
@@ -5720,32 +5812,37 @@ def run_secondary_review(data, progress):
                 res['changes'].extend(r1.get('changes', []))
             res['tier1'] = r1
 
-        if (tier0_ids or tier1_ids) and res['changes'] and bool(globals().get('AI_REVIEW_ARBITER_ENABLED', True)):
-            flagged_preview = detect_suspicious_review_changes(res['changes'])
-            if flagged_preview:
-                arb_effort = str(globals().get('AI_REVIEW_ARBITER_REASONING_EFFORT', 'medium')).strip().lower()
-                arb_budget = int(globals().get('AI_REVIEW_ARBITER_REASONING_BUDGET', 1024))
-                _ensure_critic_server(arb_effort if arb_effort not in ('off', '', 'none', 'false') else 'low', arb_budget)
-                arb_res = run_review_arbiter(
-                    plan, data[0], res['changes'],
-                    endpoint_url=base_url, model_name=chosen, req_headers=headers,
-                    active_slots=active_slots, reasoning_effort=arb_effort,
-                    run_tag=RUN_TAG, session_id=SESSION_ID, tqdm_cls=progress,
-                )
-                res['arbiter'] = arb_res
-                res['changes'] = arb_res['changes']
-                res['fixed'] = len(res['changes'])
+        reverted_keys: set[tuple[str, str]] = set()
+        if bool(globals().get('AI_REVIEW_ARBITER_ENABLED', True)):
+            arb_pool: list[dict] = list(res['changes'])
+            if bool(globals().get('AI_REVIEW_ARBITER_BACKFILL', True)):
+                seen_pairs = {(c['sid'], c.get('ctx', '')) for c in arb_pool}
+                hist = collect_historical_review_changes(AI_TM_PATH, run_tag=RUN_TAG, skip_already_arbitrated=True)
+                added_hist = [h for h in hist if (h['sid'], h.get('ctx', '')) not in seen_pairs]
+                if added_hist:
+                    arb_pool.extend(added_hist)
+            if arb_pool:
+                flagged_preview = detect_suspicious_review_changes(arb_pool)
+                if flagged_preview:
+                    arb_effort = str(globals().get('AI_REVIEW_ARBITER_REASONING_EFFORT', 'medium')).strip().lower()
+                    arb_budget = int(globals().get('AI_REVIEW_ARBITER_REASONING_BUDGET', 1024))
+                    _ensure_critic_server(arb_effort if arb_effort not in ('off', '', 'none', 'false') else 'low', arb_budget)
+                    arb_res = run_review_arbiter(
+                        plan, data[0], arb_pool,
+                        endpoint_url=base_url, model_name=chosen, req_headers=headers,
+                        active_slots=active_slots, reasoning_effort=arb_effort,
+                        run_tag=RUN_TAG, session_id=SESSION_ID, tqdm_cls=progress,
+                    )
+                    res['arbiter'] = arb_res
+                    res['changes'] = arb_res['changes']
+                    res['fixed'] = len(res['changes'])
+                    reverted_keys = arb_res.get('reverted_keys', set())
 
-        if tier0_ids or tier1_ids:
+        if tier0_ids or tier1_ids or res['changes'] or reverted_keys:
             changes_csv = OUTPUT_DIR / 'ai_review_changes.csv'
-            buf = io.StringIO(newline='')
-            w = csv.DictWriter(buf, ['sid', 'ctx', 'note', 'source', 'old_zh', 'new_zh'], extrasaction='ignore')
-            w.writeheader()
-            w.writerows(res['changes'])
-            changes_csv.parent.mkdir(parents=True, exist_ok=True)
-            changes_csv.write_bytes(buf.getvalue().encode('utf-8-sig'))
+            total_csv_rows = _write_review_changes_csv(changes_csv, res['changes'], reverted_keys=reverted_keys)
             res['changes_csv'] = changes_csv
-            print(f'[分层二审汇总] Tier0+Tier1 共审校 {res["reviewed"]:,} 条 | 净修正 {len(res["changes"]):,} 条 | 变更明细: {changes_csv}')
+            print(f'[分层二审汇总] Tier0+Tier1 共审校 {res["reviewed"]:,} 条 | 本轮净修正 {len(res["changes"]):,} 条 | 累计明细 {total_csv_rows:,} 条: {changes_csv}')
 
         if polish_enabled:
             if res.get('fixed'):

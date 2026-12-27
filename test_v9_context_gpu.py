@@ -1702,6 +1702,102 @@ class V9ContextAndGpuTests(unittest.TestCase):
             self.assertEqual(tm_by_sid[sid_badrew], '补机通信')
             self.assertEqual(tm_by_sid[sid_rew], '后部牵出线工务整修')
 
+    def test_arbiter_bugfixes_junction_pacer_backfill_and_csv_merge(self):
+        import csv
+        import io
+        import text_ops
+
+        # 1) Pacer false friend caught inline in review_regression_reasons
+        self.assertIn(
+            'false_friend_regressed:pacer_train',
+            text_ops.review_regression_reasons(
+                'Drive the Pacer railbus to Cardiff.',
+                '驾驶 Pacer 铁路巴士前往卡迪夫。',
+                '驾驶步行者铁路巴士前往卡迪夫。',
+            ),
+        )
+        self.assertIn(
+            'false_friend_regressed:pacer_train',
+            text_ops.review_regression_reasons(
+                'Class 142 Pacer',
+                'Class 142 Pacer',
+                'Class 142 起搏器',
+            ),
+        )
+
+        # 2) Whole-pak consistent Junction -> 道岔 downgrade caught even when variant count == 1
+        uniform_junc = [
+            {
+                'sid': 'j1', 'ctx': 'BirminghamShrewsbury', 'note': '统一道岔',
+                'source': 'Severn Bridge Junction',
+                'old_zh': '塞文大桥枢纽',
+                'new_zh': '塞文大桥道岔',
+            },
+            {
+                'sid': 'j2', 'ctx': 'BirminghamShrewsbury', 'note': '统一道岔',
+                'source': 'Abbey Foregate Junction',
+                'old_zh': '阿比福盖特枢纽',
+                'new_zh': '阿比福盖特道岔',
+            },
+        ]
+        flagged_j = text_ops.detect_suspicious_review_changes(uniform_junc)
+        self.assertEqual(len(flagged_j), 2)
+        for item in flagged_j:
+            self.assertIn('junction_downgraded', item['flags'])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = load_colab_engine(Path(tmp))
+            tm_path = ns['AI_TM_PATH']
+            arb_done = ns['LIB_DIR'] / 'ai_review_arbiter_done.jsonl'
+            sid_a = text_ops.text_sha16('Severn Bridge Junction')
+            sid_b = text_ops.text_sha16('Bell')
+            sid_c = text_ops.text_sha16('BANKING COMMS')
+
+            # 3) Historical backfill from ai_tm.jsonl + idempotency across ACCEPT_NEW / KEEP_OLD / REWRITE
+            tm_lines = [
+                {'k': sid_a, 'sid': sid_a, 'ctx': 'BirminghamShrewsbury', 's': 'Severn Bridge Junction', 'zh': '塞文大桥枢纽', 'stage': 'translate', 'run': 'run-1'},
+                {'k': sid_a, 'sid': sid_a, 'ctx': 'BirminghamShrewsbury', 's': 'Severn Bridge Junction', 'zh': '塞文大桥道岔', 'stage': 'ai_review', 'note': '改道岔', 'run': 'run-1'},
+                {'k': sid_b, 'sid': sid_b, 'ctx': 'SantaFeGP60M', 's': 'Bell', 'zh': '风笛', 'stage': 'translate', 'run': 'run-1'},
+                {'k': sid_b, 'sid': sid_b, 'ctx': 'SantaFeGP60M', 's': 'Bell', 'zh': '警铃', 'stage': 'ai_review', 'note': '修正风笛', 'run': 'run-1'},
+                # Already arbitrated in ai_tm.jsonl -> must be skipped
+                {'k': sid_c, 'sid': sid_c, 'ctx': 'SantaFeGP60M', 's': 'BANKING COMMS', 'zh': '补机通信', 'stage': 'translate', 'run': 'run-1'},
+                {'k': sid_c, 'sid': sid_c, 'ctx': 'SantaFeGP60M', 's': 'BANKING COMMS', 'zh': '银行通信', 'stage': 'ai_review', 'run': 'run-1'},
+                {'k': sid_c, 'sid': sid_c, 'ctx': 'SantaFeGP60M', 's': 'BANKING COMMS', 'zh': '补机通信', 'stage': 'ai_review_arbiter', 'run': 'run-1'},
+            ]
+            tm_path.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in tm_lines) + '\n', encoding='utf-8')
+            # Mark sid_b as already arbitrated via ACCEPT_NEW in arbiter_done
+            arb_done.write_text(
+                json.dumps({'k': sid_b, 'h': text_ops.text_sha16('警铃'), 'ok': True, 'run': 'run-1'}) + '\n',
+                encoding='utf-8',
+            )
+            hist = ns['collect_historical_review_changes'](tm_path, run_tag='run-1', skip_already_arbitrated=True, arbiter_done_path=arb_done)
+            self.assertEqual([h['sid'] for h in hist], [sid_a])
+            self.assertEqual(hist[0]['old_zh'], '塞文大桥枢纽')
+            self.assertEqual(hist[0]['new_zh'], '塞文大桥道岔')
+
+            # 4) _write_review_changes_csv preserves existing rows on empty resume and merges/drops reverted keys
+            csv_path = ns['OUTPUT_DIR'] / 'ai_review_changes.csv'
+            n1 = ns['_write_review_changes_csv'](csv_path, [
+                {'sid': 's1', 'ctx': 'PakA', 'note': 'n1', 'source': 'Src1', 'old_zh': '旧1', 'new_zh': '新1'},
+                {'sid': 's2', 'ctx': 'PakA', 'note': 'n2', 'source': 'Src2', 'old_zh': '旧2', 'new_zh': '新2'},
+            ])
+            self.assertEqual(n1, 2)
+            # Empty resume call must NOT clobber the CSV to a 38-byte header
+            n2 = ns['_write_review_changes_csv'](csv_path, [])
+            self.assertEqual(n2, 2)
+            rows_after_empty = list(csv.DictReader(io.StringIO(csv_path.read_text(encoding='utf-8-sig'))))
+            self.assertEqual(len(rows_after_empty), 2)
+            # Merging a rewrite + dropping a reverted key
+            n3 = ns['_write_review_changes_csv'](
+                csv_path,
+                [{'sid': 's2', 'ctx': 'PakA', 'note': '[仲裁改写]', 'source': 'Src2', 'old_zh': '旧2', 'new_zh': '改2'}],
+                reverted_keys={('s1', 'PakA')},
+            )
+            self.assertEqual(n3, 1)
+            rows_final = list(csv.DictReader(io.StringIO(csv_path.read_text(encoding='utf-8-sig'))))
+            self.assertEqual(rows_final[0]['sid'], 's2')
+            self.assertEqual(rows_final[0]['new_zh'], '改2')
+
 
 if __name__ == '__main__':
     unittest.main()

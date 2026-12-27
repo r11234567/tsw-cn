@@ -2068,6 +2068,7 @@ _REVIEW_FALSE_FRIEND_RULES: tuple[tuple[str, re.Pattern, re.Pattern], ...] = (
     ('milepost_meter', re.compile(r'\b\d+\s*m\s+\d+\s*yds?\b', re.I), re.compile(r'\d+\s*米')),
     ('proceed_from', re.compile(r'\bproceed\s+from\b', re.I), re.compile(r'通过至')),
     ('arrow_train', re.compile(r'\barrows?\b', re.I), re.compile(r'箭头')),
+    ('pacer_train', re.compile(r'\bpacers?\b', re.I), re.compile(r'步行者|起搏器|配速员')),
     ('street_drive', re.compile(r'\b(?:central|north|south|east|west|park|station|main|high)\s+drive\b', re.I), re.compile(r'驱动')),
     ('track_lead', re.compile(r'\b(?:back|front|yard|siding|branch)\s+lead\b', re.I), re.compile(r'导线')),
 )
@@ -2081,6 +2082,7 @@ _NON_CODE_LATIN_EXEMPT = frozenset({
 })
 
 _SUSPICIOUS_REVIEW_NOTE_RE = re.compile(r'通常不直译|保留英文|无需翻译|保持英文|不建议直译')
+_PROPER_JUNCTION_RE = re.compile(r"\b[A-Z][A-Za-z0-9'\-]+\s+Junction\b")
 
 _ARBITER_INTRA_PAK_FAMILIES: tuple[tuple[str, re.Pattern, tuple[str, ...]], ...] = (
     ('Junction', re.compile(r'\bjunction\b', re.I), ('接线', '接点', '岔线', '道岔', '联络线', '交汇处', '枢纽', '分岔', '线路所')),
@@ -2208,6 +2210,13 @@ def detect_suspicious_review_changes(changes: list[dict]) -> list[dict]:
                 jaccard = len(h_old & h_new) / len(h_old | h_new)
                 if jaccard < 0.20:
                     reasons.append('short_semantic_jump')
+        if (
+            _PROPER_JUNCTION_RE.search(src)
+            and ('枢纽' in old_zh or re.search(r'\bJunction\b', old_zh, re.I))
+            and re.search(r'道岔|岔线|接线', new_zh)
+            and '枢纽' not in new_zh
+        ):
+            reasons.append('junction_downgraded')
         for fam_name, fam_re, _variants in _ARBITER_INTRA_PAK_FAMILIES:
             if len(pak_term_variants.get((ctx, fam_name), ())) >= 2 and fam_re.search(src):
                 if fam_name == 'Release' and _DOOR_RELEASE_EXEMPT_RE.search(src):
