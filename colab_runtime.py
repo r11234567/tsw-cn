@@ -2657,7 +2657,7 @@ def llm_translate_batch(
         rows = _parse_json_rows(content)
         return {r['id']:r['zh'].strip() for r in unique_rows(rows,len(items))
                 if isinstance(r.get('zh'),str) and r['zh'].strip()}
-    backoffs = (2, 5, 10)
+    backoffs = (2, 5)
     resp = None
     for attempt in range(len(backoffs) + 1):
         if _STOP_EVENT.is_set():
@@ -2670,7 +2670,7 @@ def llm_translate_batch(
                 with meter.lock:
                     meter.calls += 1
             resp = _get_http_session().post(
-                endpoint_url + '/v1/chat/completions', headers=req_headers, timeout=(10, 600), json=payload
+                endpoint_url + '/v1/chat/completions', headers=req_headers, timeout=(10, 240), json=payload
             )
             if _STOP_EVENT.is_set():
                 raise KeyboardInterrupt('任务已中断，已关闭在途连接')
@@ -2871,42 +2871,38 @@ def run_parallel_batches(batches_iter, worker_fn, total_items: int, slots: int, 
                 pbar.set_postfix_str(status,refresh=False)
     reset_stop_signal()
     try:
-        if slots <= 1:
-            for b in batches_iter:
-                if _STOP_EVENT.is_set():
-                    break
-                submitted += 1
-                finished(len(b),worker_fn(b))
-        else:
-            pool = ThreadPoolExecutor(max_workers=slots)
-            queue = iter(batches_iter)
-            futures = {}
-            interrupted = False
-            stall_timeout = max(60, int(globals().get('BATCH_STALL_TIMEOUT_SEC', 480)))
-            try:
-                while True:
-                    while len(futures) < slots:
-                        b = next(queue, None)
-                        if b is None:
-                            break
-                        submitted += 1
-                        futures[pool.submit(worker_fn,b)] = len(b)
-                    if not futures:
+        max_w = max(1, slots)
+        pool = ThreadPoolExecutor(max_workers=max_w)
+        queue = iter(batches_iter)
+        futures = {}
+        interrupted = False
+        stall_timeout = max(60, int(globals().get('BATCH_STALL_TIMEOUT_SEC', 480)))
+        try:
+            while True:
+                while len(futures) < max_w:
+                    if _STOP_EVENT.is_set():
                         break
-                    try:
-                        fut = next(as_completed(futures, timeout=stall_timeout))
-                    except TimeoutError:
-                        raise TimeoutError(f'{desc} 连续 {stall_timeout} 秒无任何批次完成，触发看门狗熔断')
-                    finished(futures[fut],fut.result())
-                    del futures[fut]
-            except BaseException:
-                interrupted = True
-                abort_active_http()
-                for f in futures:
-                    f.cancel()
-                raise
-            finally:
-                pool.shutdown(wait=not interrupted, cancel_futures=True)
+                    b = next(queue, None)
+                    if b is None:
+                        break
+                    submitted += 1
+                    futures[pool.submit(worker_fn, b)] = len(b)
+                if not futures:
+                    break
+                try:
+                    fut = next(as_completed(futures, timeout=stall_timeout))
+                except TimeoutError:
+                    raise TimeoutError(f'{desc} 连续 {stall_timeout} 秒无任何批次完成，触发看门狗熔断')
+                finished(futures[fut], fut.result())
+                del futures[fut]
+        except BaseException:
+            interrupted = True
+            abort_active_http()
+            for f in futures:
+                f.cancel()
+            raise
+        finally:
+            pool.shutdown(wait=not interrupted, cancel_futures=True)
     finally:
         if pbar:
             pbar.close()
@@ -3506,6 +3502,7 @@ def execute_translation_plan(
                                 ctx_tp_stats['submitted'] += 1
                                 ctx_tp_stats['completed'] += len(batch)
                                 ctx_tp_stats['accepted'] += len(ans)
+                                ctx_tp_stats['last_progress_ts'] = time.monotonic()
                                 if pbar:
                                     pbar.update(len(batch))
                     finally:
@@ -3513,36 +3510,41 @@ def execute_translation_plan(
 
                 reset_stop_signal()
                 try:
-                    if workers == 1:
-                        for task in module_tasks:
-                            if _STOP_EVENT.is_set():
-                                break
-                            _run_module_task(task)
-                    else:
-                        ex = ThreadPoolExecutor(max_workers=workers)
-                        task_iter = iter(module_tasks)
-                        active_futs: set = set()
-                        interrupted = False
-                        try:
-                            while True:
-                                while len(active_futs) < workers:
-                                    t_next = next(task_iter, None)
-                                    if t_next is None:
-                                        break
-                                    active_futs.add(ex.submit(_run_module_task, t_next))
-                                if not active_futs:
+                    max_w = max(1, workers)
+                    stall_timeout = max(60, int(globals().get('BATCH_STALL_TIMEOUT_SEC', 480)))
+                    poll_step = min(60, stall_timeout)
+                    ctx_tp_stats['last_progress_ts'] = time.monotonic()
+                    ex = ThreadPoolExecutor(max_workers=max_w)
+                    task_iter = iter(module_tasks)
+                    active_futs: set = set()
+                    interrupted = False
+                    try:
+                        while True:
+                            while len(active_futs) < max_w:
+                                if _STOP_EVENT.is_set():
                                     break
-                                done_fut = next(as_completed(active_futs))
-                                active_futs.remove(done_fut)
-                                done_fut.result()
-                        except BaseException:
-                            interrupted = True
-                            abort_active_http()
-                            for f in active_futs:
-                                f.cancel()
-                            raise
-                        finally:
-                            ex.shutdown(wait=not interrupted, cancel_futures=True)
+                                t_next = next(task_iter, None)
+                                if t_next is None:
+                                    break
+                                active_futs.add(ex.submit(_run_module_task, t_next))
+                            if not active_futs:
+                                break
+                            try:
+                                done_fut = next(as_completed(active_futs, timeout=poll_step))
+                            except TimeoutError:
+                                if time.monotonic() - ctx_tp_stats.get('last_progress_ts', ctx_tp_started) >= stall_timeout:
+                                    raise TimeoutError(f'3/3 语境优先翻译连续 {stall_timeout} 秒无任何批次完成，触发看门狗熔断')
+                                continue
+                            active_futs.remove(done_fut)
+                            done_fut.result()
+                    except BaseException:
+                        interrupted = True
+                        abort_active_http()
+                        for f in active_futs:
+                            f.cancel()
+                        raise
+                    finally:
+                        ex.shutdown(wait=not interrupted, cancel_futures=True)
                 finally:
                     if pbar:
                         pbar.close()
@@ -3853,6 +3855,14 @@ def llm_review_batch(
             max_toks = min(3200, max(1280, 1152 + 220 * len(items))) if compact else 3600
         else:
             max_toks = min(2400, max(768, 640 + 160 * len(items))) if compact else 3200
+        _srv_think = globals().get('_SERVING_REVIEW_THINKING')
+        _active_budget = (
+            int(_srv_think[1])
+            if isinstance(_srv_think, tuple) and len(_srv_think) == 2 and _srv_think[0] and _srv_think[1]
+            else int(globals().get('AI_REVIEW_REASONING_BUDGET', 0) or 0)
+        )
+        if _active_budget > 0:
+            max_toks = max(max_toks, _active_budget + 384)
     else:
         chat_kwargs = {'enable_thinking': False}
         temp = 0.15 if temperature is None else temperature
@@ -4178,6 +4188,7 @@ def run_ai_review(
     tqdm_cls=None,
     prepared_review=None,
     stage_label: str = 'AI 二审校对',
+    write_csv: bool = True,
 ) -> dict:
     """Opt-in Pass-2 AI Critic Review: inspects existing translations in context and fixes semantic/contextual errors safely."""
     r_scope = review_scope or globals().get('AI_REVIEW_SCOPE', 'risky')
@@ -4420,13 +4431,14 @@ def run_ai_review(
             flush_jsonl_tm(AI_REVIEW_DONE_PATH)
 
     changes_csv = OUTPUT_DIR / 'ai_review_changes.csv'
-    buf = io.StringIO(newline='')
-    w = csv.DictWriter(buf, ['sid', 'ctx', 'note', 'source', 'old_zh', 'new_zh'])
-    w.writeheader()
-    w.writerows(changes)
-    changes_csv.parent.mkdir(parents=True, exist_ok=True)
-    changes_csv.write_bytes(buf.getvalue().encode('utf-8-sig'))
-    print(f'[AI二审完成] 共审校 {reviewed_total:,} 条 | 修正 {len(changes):,} 条 | 地名漂移提示 {len(drift_map):,} 条 | 变更明细: {changes_csv}')
+    if write_csv:
+        buf = io.StringIO(newline='')
+        w = csv.DictWriter(buf, ['sid', 'ctx', 'note', 'source', 'old_zh', 'new_zh'])
+        w.writeheader()
+        w.writerows(changes)
+        changes_csv.parent.mkdir(parents=True, exist_ok=True)
+        changes_csv.write_bytes(buf.getvalue().encode('utf-8-sig'))
+    print(f'[{stage_label}完成] 共审校 {reviewed_total:,} 条 | 修正 {len(changes):,} 条 | 地名漂移提示 {len(drift_map):,} 条' + (f' | 变更明细: {changes_csv}' if write_csv else ''))
     if reviewed_total<len(candidates):
         print(f'未通过审校结构校验 {len(candidates)-reviewed_total} 条，保留原译，可单独续审。')
     return {'reviewed': reviewed_total, 'pending':len(candidates)-reviewed_total, 'fixed': len(changes), 'changes': changes, 'station_drift_count': len(drift_map), 'changes_csv': changes_csv}
@@ -5207,7 +5219,7 @@ def start_llama_server(
             with log.open('w') as out_f:
                 server = subprocess.Popen(cmd, env=env, stdout=out_f, stderr=subprocess.STDOUT, start_new_session=True)
             _write_server_pidfile(server.pid, port)
-            deadline = time.monotonic() + 45 * 60
+            deadline = time.monotonic() + max(120, int(globals().get('SERVER_START_TIMEOUT_SEC', 360)))
             started = False
             try:
                 while server.poll() is None and time.monotonic() < deadline:
@@ -5341,14 +5353,28 @@ def run_secondary_review(data, progress):
                     res['polish'] = polish_res
         return res
 
-    # --- 三级分层二审：Tier 0 (off) -> Tier 1 (low) + Tier 2 (medium) ---
+    # --- 三级严格互斥分层二审：Tier 0 (off) -> Tier 1 (low/512) -> Tier 2 (medium/1024) ---
     tier0_ids, tier1_ids = partition_review_tiers(
         ids, data[0], plan.get('item_meta', {}),
         min_chars=int(globals().get('AI_REVIEW_TIER1_MIN_CHARS', 80)),
         min_words=int(globals().get('AI_REVIEW_TIER1_MIN_WORDS', 12)),
     )
+    if polish_enabled:
+        all_tier2_set = set(select_long_prose_polish_candidates(
+            plan, data[0],
+            min_chars=int(globals().get('LONG_PROSE_MIN_CHARS', 80)),
+            min_words=int(globals().get('LONG_PROSE_MIN_WORDS', 12)),
+            general_min_chars=gen_min_c,
+            general_min_words=gen_min_w,
+            skip_done=False,
+            done_path=globals().get('AI_POLISH_DONE_PATH') or (LIB_DIR / 'ai_polish_done.jsonl'),
+            review_run=RUN_TAG,
+        ))
+        if all_tier2_set:
+            tier0_ids = [w for w in tier0_ids if w not in all_tier2_set]
+            tier1_ids = [w for w in tier1_ids if w not in all_tier2_set]
     print(
-        f'[分层二审队列] Tier0(免思考极速审) {len(tier0_ids):,} 条 | '
+        f'[分层二审队列(严格互斥)] Tier0(免思考极速审) {len(tier0_ids):,} 条 | '
         f'Tier1(轻度思考逻辑审) {len(tier1_ids):,} 条 | '
         f'Tier2(中度思考长段精润) {len(polish_ids):,} 条 | 模型={critic}'
     )
@@ -5361,7 +5387,7 @@ def run_secondary_review(data, progress):
                 active_slots=active_slots, batch_rows=12, reasoning_effort='off',
                 reuse_drive_tm=REUSE_DRIVE_TM, run_tag=RUN_TAG, session_id=SESSION_ID,
                 tqdm_cls=progress, prepared_review=(plan, tier0_ids, hints, drifts),
-                stage_label='AI 二审 Tier0(免思考)',
+                stage_label='AI 二审 Tier0(免思考)', write_csv=False,
             )
             if isinstance(r0, dict):
                 res['reviewed'] += r0.get('reviewed', 0)
@@ -5370,46 +5396,59 @@ def run_secondary_review(data, progress):
                 res['changes'].extend(r0.get('changes', []))
             res['tier0'] = r0
 
-        if tier1_ids or (polish_enabled and polish_ids):
-            p_effort = str(globals().get('LONG_PROSE_REASONING_EFFORT', 'medium')).strip().lower()
-            p_budget = int(globals().get('LONG_PROSE_REASONING_BUDGET', 1024))
-            _ensure_critic_server(p_effort if p_effort not in ('off', '', 'none', 'false') else 'low', p_budget)
-            if tier1_ids:
-                r1 = run_ai_review(
-                    *data, endpoint_url=base_url, model_name=chosen, req_headers=headers,
-                    active_slots=active_slots, batch_rows=6, reasoning_effort='low',
-                    reuse_drive_tm=REUSE_DRIVE_TM, run_tag=RUN_TAG, session_id=SESSION_ID,
-                    tqdm_cls=progress, prepared_review=(plan, tier1_ids, hints, drifts),
-                    stage_label='AI 二审 Tier1(轻度思考)',
+        if tier1_ids:
+            t1_budget = int(globals().get('AI_REVIEW_REASONING_BUDGET', 512))
+            _ensure_critic_server('low', t1_budget)
+            r1 = run_ai_review(
+                *data, endpoint_url=base_url, model_name=chosen, req_headers=headers,
+                active_slots=active_slots, batch_rows=6, reasoning_effort='low',
+                reuse_drive_tm=REUSE_DRIVE_TM, run_tag=RUN_TAG, session_id=SESSION_ID,
+                tqdm_cls=progress, prepared_review=(plan, tier1_ids, hints, drifts),
+                stage_label='AI 二审 Tier1(轻度思考)', write_csv=False,
+            )
+            if isinstance(r1, dict):
+                res['reviewed'] += r1.get('reviewed', 0)
+                res['pending'] += r1.get('pending', 0)
+                res['fixed'] += r1.get('fixed', 0)
+                res['changes'].extend(r1.get('changes', []))
+            res['tier1'] = r1
+
+        if tier0_ids or tier1_ids:
+            changes_csv = OUTPUT_DIR / 'ai_review_changes.csv'
+            buf = io.StringIO(newline='')
+            w = csv.DictWriter(buf, ['sid', 'ctx', 'note', 'source', 'old_zh', 'new_zh'])
+            w.writeheader()
+            w.writerows(res['changes'])
+            changes_csv.parent.mkdir(parents=True, exist_ok=True)
+            changes_csv.write_bytes(buf.getvalue().encode('utf-8-sig'))
+            res['changes_csv'] = changes_csv
+            print(f'[分层二审汇总] Tier0+Tier1 共审校 {res["reviewed"]:,} 条 | 修正 {len(res["changes"]):,} 条 | 变更明细: {changes_csv}')
+
+        if polish_enabled:
+            if res.get('fixed'):
+                plan = compute_work_plan(*data, reuse_drive_tm=REUSE_DRIVE_TM, auto_heal_drive_tm=True,
+                                         run_tag=RUN_TAG, session_id=SESSION_ID)
+                polish_ids = select_long_prose_polish_candidates(
+                    plan, data[0],
+                    min_chars=int(globals().get('LONG_PROSE_MIN_CHARS', 80)),
+                    min_words=int(globals().get('LONG_PROSE_MIN_WORDS', 12)),
+                    general_min_chars=gen_min_c,
+                    general_min_words=gen_min_w,
+                    skip_done=bool(globals().get('LONG_PROSE_SKIP_DONE', True)),
+                    done_path=globals().get('AI_POLISH_DONE_PATH') or (LIB_DIR / 'ai_polish_done.jsonl'),
+                    review_run=RUN_TAG,
                 )
-                if isinstance(r1, dict):
-                    res['reviewed'] += r1.get('reviewed', 0)
-                    res['pending'] += r1.get('pending', 0)
-                    res['fixed'] += r1.get('fixed', 0)
-                    res['changes'].extend(r1.get('changes', []))
-                res['tier1'] = r1
-            if polish_enabled:
-                if res.get('fixed'):
-                    plan = compute_work_plan(*data, reuse_drive_tm=REUSE_DRIVE_TM, auto_heal_drive_tm=True,
-                                             run_tag=RUN_TAG, session_id=SESSION_ID)
-                    polish_ids = select_long_prose_polish_candidates(
-                        plan, data[0],
-                        min_chars=int(globals().get('LONG_PROSE_MIN_CHARS', 80)),
-                        min_words=int(globals().get('LONG_PROSE_MIN_WORDS', 12)),
-                        general_min_chars=gen_min_c,
-                        general_min_words=gen_min_w,
-                        skip_done=bool(globals().get('LONG_PROSE_SKIP_DONE', True)),
-                        done_path=globals().get('AI_POLISH_DONE_PATH') or (LIB_DIR / 'ai_polish_done.jsonl'),
-                        review_run=RUN_TAG,
-                    )
-                if polish_ids:
-                    polish_res = run_long_prose_polish(
-                        *data, endpoint_url=base_url, model_name=chosen, req_headers=headers,
-                        active_slots=active_slots, reasoning_effort=p_effort,
-                        reuse_drive_tm=REUSE_DRIVE_TM, run_tag=RUN_TAG, session_id=SESSION_ID,
-                        tqdm_cls=progress, prepared_polish=(plan, polish_ids),
-                    )
-                    res['polish'] = polish_res
+            if polish_ids:
+                p_effort = str(globals().get('LONG_PROSE_REASONING_EFFORT', 'medium')).strip().lower()
+                p_budget = int(globals().get('LONG_PROSE_REASONING_BUDGET', 1024))
+                _ensure_critic_server(p_effort if p_effort not in ('off', '', 'none', 'false') else 'low', p_budget)
+                polish_res = run_long_prose_polish(
+                    *data, endpoint_url=base_url, model_name=chosen, req_headers=headers,
+                    active_slots=active_slots, reasoning_effort=p_effort,
+                    reuse_drive_tm=REUSE_DRIVE_TM, run_tag=RUN_TAG, session_id=SESSION_ID,
+                    tqdm_cls=progress, prepared_polish=(plan, polish_ids),
+                )
+                res['polish'] = polish_res
     return res
 
 
@@ -5519,20 +5558,27 @@ if sample_ids:
     print(f'模型试译 {chosen} | {len(jobs)} 批，最多 {min(slots,len(jobs))} 路 | 不写入正式记忆')
     reset_stop_signal()
     with InferenceMeter() as meter:
-        pool = ThreadPoolExecutor(max_workers=slots)
+        max_w = max(1, slots)
+        stall_timeout = max(60, int(globals().get('BATCH_STALL_TIMEOUT_SEC', 480)))
+        pool = ThreadPoolExecutor(max_workers=max_w)
         job_iter = iter(jobs)
         active_futs: set = set()
         interrupted = False
         try:
             while True:
-                while len(active_futs) < slots:
+                while len(active_futs) < max_w:
+                    if _STOP_EVENT.is_set():
+                        break
                     nxt = next(job_iter, None)
                     if nxt is None:
                         break
                     active_futs.add(pool.submit(_preview_worker, nxt))
                 if not active_futs:
                     break
-                done = next(as_completed(active_futs))
+                try:
+                    done = next(as_completed(active_futs, timeout=stall_timeout))
+                except TimeoutError:
+                    raise TimeoutError(f'试译预览连续 {stall_timeout} 秒无任何批次完成，触发看门狗熔断')
                 active_futs.remove(done)
                 ans.update(done.result())
         except BaseException:

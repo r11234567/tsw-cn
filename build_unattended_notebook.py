@@ -93,7 +93,9 @@ def _capture_snapshot() -> str:
             parts.append('GPU: ' + gpu.stdout.strip())
     except Exception:
         pass
-    for log_cand in (LOCAL_CACHE / 'llama_server.log', Path('/tmp/llama_server.log')):
+    log_cands = sorted(LOCAL_CACHE.glob('server-*.log'), key=lambda p: p.stat().st_mtime, reverse=True) if LOCAL_CACHE.is_dir() else []
+    log_cands.extend([LOCAL_CACHE / 'llama_server.log', Path('/tmp/llama_server.log')])
+    for log_cand in log_cands:
         if log_cand.is_file():
             try:
                 tail = log_cand.read_text(encoding='utf-8', errors='replace').splitlines()[-60:]
@@ -185,6 +187,8 @@ def _decide_recovery(stage: str, exc: BaseException, exc_text: str) -> tuple[str
         return ('REPAIR_JSONL', '检测到 JSONL 编码/截断损坏，执行自动备份与坏行剔除')
     if any(k in low for k in ('out of memory', 'cuda error', 'oom', 'ggml_backend_cuda', 'cudamalloc', 'failed to allocate')):
         return ('LOWER_SLOTS', '检测到显存不足/OOM，降低并发槽位并重启推理服务')
+    if '看门狗熔断' in exc_text or 'stall' in low:
+        return ('LOWER_SLOTS', '检测到并发看门狗熔断（长时间零进展），降低并发槽位并重启推理服务')
     if any(k in low for k in ('connectionerror', 'remotedisconnected', 'connection refused', 'broken pipe', 'server exited', 'poll()')):
         return ('LOWER_SLOTS', '检测到推理服务断连或异常退出，降并发重启服务后断点续跑')
     if any(k in low for k in ('timeout', 'readtimeout', '502', '503', '504', 'temporarily unavailable')):
