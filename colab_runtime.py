@@ -3916,8 +3916,9 @@ def llm_review_batch(
             if meter is not None:
                 with meter.lock:
                     meter.calls += 1
+            read_timeout = 360 if thinking_on else 180
             resp = _get_http_session().post(
-                endpoint_url + '/v1/chat/completions', headers=req_headers, timeout=(10, 180), json=payload
+                endpoint_url + '/v1/chat/completions', headers=req_headers, timeout=(10, read_timeout), json=payload
             )
             if _STOP_EVENT.is_set():
                 raise KeyboardInterrupt('审校任务已中断，已关闭在途连接')
@@ -3931,11 +3932,13 @@ def llm_review_batch(
                     raise KeyboardInterrupt('审校任务已中断')
                 continue
             break
-        except (requests.RequestException, OSError):
+        except (requests.RequestException, OSError) as req_err:
             if _STOP_EVENT.is_set():
                 raise KeyboardInterrupt('审校任务已中断，已关闭在途连接')
             if 'server' in globals() and globals()['server'] is not None and globals()['server'].poll() is not None:
                 raise RuntimeError('推理服务进程已意外退出，请重跑第 3 节后继续。')
+            if isinstance(req_err, requests.Timeout) and len(items) > 1:
+                raise
             if attempt >= len(backoffs):
                 raise
             if _STOP_EVENT.wait(backoffs[attempt]):
@@ -4132,6 +4135,10 @@ def _review_with_bisect(
             raise
     except (ValueError, KeyError, TypeError, IndexError):
         _request_state.status = 'invalid_response'
+    except requests.Timeout:
+        _request_state.status = 'read_timeout_bisect'
+        if len(ids) <= 1 or depth >= globals().get('MAX_RETRY_DEPTH', 3):
+            raise
     except (requests.RequestException, RuntimeError) as error:
         _request_state.status = getattr(error, 'failure_reason', type(error).__name__)
         raise

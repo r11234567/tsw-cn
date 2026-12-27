@@ -1813,6 +1813,45 @@ class V9ContextAndGpuTests(unittest.TestCase):
             self.assertEqual(rows_final[0]['sid'], 's2')
             self.assertEqual(rows_final[0]['new_zh'], '改2')
 
+    def test_review_with_bisect_splits_on_read_timeout_instead_of_aborting(self):
+        import requests
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = load_colab_engine(Path(tmp))
+            seen_sizes = []
+
+            def fake_llm(payloads, *_args, **_kwargs):
+                seen_sizes.append(len(payloads))
+                if len(payloads) > 2:
+                    raise requests.ReadTimeout('simulated 360s slow batch')
+                return {p['id']: {'ok': True, 'zh': p['cur'], 'note': ''} for p in payloads}
+
+            ns['llm_review_batch'] = fake_llm
+            ids = ['id1', 'id2', 'id3', 'id4']
+            ans = ns['_review_with_bisect'](
+                ids,
+                lambda item_id, pos: ({'id': pos, 'src': item_id, 'cur': f'译_{item_id}'}, item_id),
+                lambda _item_id, res, _tok: res,
+                'http://127.0.0.1:0', 'gemma4-31b', {},
+                reasoning_effort='medium',
+            )
+            self.assertEqual(seen_sizes, [4, 2, 2])
+            self.assertEqual(set(ans.keys()), set(ids))
+
+            # Single-item ReadTimeout still raises to outer recovery
+            def always_timeout(_payloads, *_args, **_kwargs):
+                raise requests.ReadTimeout('single item stuck')
+
+            ns['llm_review_batch'] = always_timeout
+            with self.assertRaises(requests.ReadTimeout):
+                ns['_review_with_bisect'](
+                    ['solo'],
+                    lambda item_id, pos: ({'id': pos, 'src': item_id, 'cur': '译_solo'}, item_id),
+                    lambda _item_id, res, _tok: res,
+                    'http://127.0.0.1:0', 'gemma4-31b', {},
+                    reasoning_effort='medium',
+                )
+
 
 if __name__ == '__main__':
     unittest.main()
