@@ -29,7 +29,7 @@ RUN_TAG = ('studio-v9-ctx-' if CONTEXT_FIRST_MODE else 'studio-v8-') + (L4_QUANT
 
 # --- 删除/清理与增量拼接 ---
 EXCLUDE_DLC_PAKS = []  # 打包时排除指定 DLC，例如 ['RivieraLine']
-OVERHAUL_OFFICIAL_PAKS = []  # 指定强制全量重译覆盖的官中 DLC 包名（独立输出 TSW7-ZH-OfficialOverhaul_P.pak，可随时卸载）
+OVERHAUL_OFFICIAL_PAKS = []  # 指定强制全量重译覆盖的官中 DLC 包名（独立输出 TSW7-ZH-OfficialOverhaul.pak，可随时卸载）
 EXCLUDE_MOD_PAKS = []  # 打包时排除指定 Mod
 INCLUDE_BINARY_PATCHES = True  # V4 ZIP 将梅德韦资产单独打包，可独立卸载
 PRUNE_LIBRARY_TO_CURRENT = False  # True: 打包前自动备份并清理 ai_tm.jsonl 中已不在当前输入包里的旧条目（安全拦截：仅在 full + all 模式下生效）
@@ -6521,7 +6521,7 @@ def pack_outputs(
         if dlc_resources or (dlc_extra and not separate):
             built.append(build_pak_from_resources('TSW7-ZH-DLC.pak', dlc_resources, repak_bin, extra_files=None if separate else dlc_extra or None))
         if overhaul_resources:
-            built.append(build_pak_from_resources('TSW7-ZH-OfficialOverhaul_P.pak', overhaul_resources, repak_bin))
+            built.append(build_pak_from_resources('TSW7-ZH-OfficialOverhaul.pak', overhaul_resources, repak_bin))
         if separate and dlc_extra:
             built.append(build_pak_from_resources('TSW7-ZH-Assets.pak', {}, repak_bin, extra_files=dlc_extra))
 

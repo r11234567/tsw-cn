@@ -340,7 +340,7 @@ def main(argv=None):
     parser.add_argument('--dlc-scope', choices=('missing-and-fixes', 'all-gaps'), default='missing-and-fixes',
                         help='DLC selection scope: unlocalized tables + official-fix/stale keys, or all official gaps')
     parser.add_argument('--overhaul-official-paks', nargs='+', default=[], metavar='PAK',
-                        help='Force full AI retranslation of specified official-zh DLC PAKs (packed separately as TSW7-ZH-OfficialOverhaul_P.pak)')
+                        help='Force full AI retranslation of specified official-zh DLC PAKs (packed separately as TSW7-ZH-OfficialOverhaul.pak)')
     parser.add_argument('--audit-retranslate', type=Path, default=None,
                         help='Cleaned official-audit retranslate JSON (exact pak/slot/loc_key + overhaul_paks)')
     parser.add_argument('--fix-ref-dir', type=Path,

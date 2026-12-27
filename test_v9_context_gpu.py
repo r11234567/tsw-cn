@@ -340,7 +340,7 @@ class V9ContextAndGpuTests(unittest.TestCase):
         self.assertRegex(src, r'(?m)^REUSE_OFFICIAL_TM\s*=\s*False\b')
         self.assertRegex(src, r'(?m)^USE_OFFICIAL_EXAMPLES\s*=\s*False\b')
         self.assertRegex(src, r'(?m)^OVERHAUL_OFFICIAL_PAKS\s*=\s*\[\]')
-        self.assertIn('TSW7-ZH-OfficialOverhaul_P.pak', src)
+        self.assertIn('TSW7-ZH-OfficialOverhaul.pak', src)
         ext_src = (ROOT / 'extract_pack.py').read_text(encoding='utf-8')
         self.assertIn('--overhaul-official-paks', ext_src)
         # 2) glossary.csv beats official_mem even when reuse_official_tm=True
