@@ -604,7 +604,12 @@ class V9ContextAndGpuTests(unittest.TestCase):
             def __init__(self, status_code=500):
                 self.response = types.SimpleNamespace(status_code=status_code)
 
-        fake_requests = types.SimpleNamespace(HTTPError=_FakeHTTPError, RequestException=_FakeReqErr)
+        class _FakeTimeout(_FakeReqErr):
+            pass
+
+        fake_requests = types.SimpleNamespace(
+            HTTPError=_FakeHTTPError, RequestException=_FakeReqErr, Timeout=_FakeTimeout
+        )
         attempts = {'id1': 0, 'id2': 0, 'id3': 0, 'id4': 0}
         seen_calls = []
 
@@ -1838,8 +1843,11 @@ class V9ContextAndGpuTests(unittest.TestCase):
             self.assertEqual(seen_sizes, [4, 2, 2])
             self.assertEqual(set(ans.keys()), set(ids))
 
-            # Single-item ReadTimeout gracefully preserves original translation instead of crashing the whole stage
-            def always_timeout(_payloads, *_args, **_kwargs):
+            # E2E-A: Single-item ReadTimeout must NOT retry recursively (exact 1 call)
+            solo_calls = []
+
+            def always_timeout(payloads, *_args, **_kwargs):
+                solo_calls.append([p['src'] for p in payloads])
                 raise requests.ReadTimeout('single item stuck')
 
             ns['llm_review_batch'] = always_timeout
@@ -1851,36 +1859,72 @@ class V9ContextAndGpuTests(unittest.TestCase):
                 reasoning_effort='medium',
             )
             self.assertEqual(solo_ans, {})
+            self.assertEqual(solo_calls, [['solo']])
 
-            # translate_with_bisect also bisects on multi-item ReadTimeout and gracefully skips solo timeout
-            t_sizes = []
+            # E2E-B: 2-item batch ['bad', 'ok1'] bisects once and never retries 'bad' a 3rd time
+            pair_calls = []
 
-            def fake_t_llm(payloads, *_args, **_kwargs):
-                t_sizes.append(len(payloads))
-                if len(payloads) > 2:
-                    raise requests.ReadTimeout('translate batch too slow')
+            def bad_and_ok_review(payloads, *_args, **_kwargs):
+                srcs = [p['src'] for p in payloads]
+                pair_calls.append(srcs)
+                if 'bad' in srcs:
+                    raise requests.ReadTimeout('bad item stuck')
+                return {p['id']: {'ok': True, 'zh': f'润_{p["src"]}'} for p in payloads}
+
+            ns['llm_review_batch'] = bad_and_ok_review
+            pair_ans = ns['_review_with_bisect'](
+                ['bad', 'ok1'],
+                lambda item_id, pos: ({'id': pos, 'src': item_id, 'cur': f'译_{item_id}'}, item_id),
+                lambda _item_id, res, _tok: res,
+                'http://127.0.0.1:0', 'gemma4-31b', {},
+                reasoning_effort='medium',
+            )
+            self.assertEqual(pair_calls, [['bad', 'ok1'], ['bad'], ['ok1']])
+            self.assertEqual(set(pair_ans.keys()), {'ok1'})
+
+            # E2E-C: translate_with_bisect also bisects without 3x timeout amplification
+            t_calls = []
+
+            def bad_and_ok_translate(payloads, *_args, **_kwargs):
+                srcs = [p['src'] for p in payloads]
+                t_calls.append(srcs)
+                if 'bad' in srcs:
+                    raise requests.ReadTimeout('translate bad item stuck')
                 return {p['id']: f'译_{p["src"]}' for p in payloads}
 
-            ns['llm_translate_batch'] = fake_t_llm
+            ns['llm_translate_batch'] = bad_and_ok_translate
             t_ans = ns['translate_with_bisect'](
-                ids,
+                ['bad', 'ok1'],
                 lambda item_id, pos: ({'id': pos, 'src': item_id}, item_id),
                 lambda _item_id, zh, _tok: zh,
                 'sys', 'http://127.0.0.1:0', 'qwen3.8-27b', {},
             )
-            self.assertEqual(t_sizes, [4, 2, 2])
-            self.assertEqual(set(t_ans.keys()), set(ids))
+            self.assertEqual(t_calls, [['bad', 'ok1'], ['bad'], ['ok1']])
+            self.assertEqual(set(t_ans.keys()), {'ok1'})
 
-            ns['llm_translate_batch'] = always_timeout
-            self.assertEqual(
-                ns['translate_with_bisect'](
-                    ['solo'],
-                    lambda item_id, pos: ({'id': pos, 'src': item_id}, item_id),
-                    lambda _item_id, zh, _tok: zh,
-                    'sys', 'http://127.0.0.1:0', 'qwen3.8-27b', {},
-                ),
-                {},
-            )
+            # E2E-D: server livelock (all requests ReadTimeout -> 0 accepted batches) must trip watchdog
+            ns['llm_review_batch'] = always_timeout
+
+            def livelock_worker(batch):
+                ans = ns['_review_with_bisect'](
+                    batch,
+                    lambda item_id, pos: ({'id': pos, 'src': item_id, 'cur': f'译_{item_id}'}, item_id),
+                    lambda _item_id, res, _tok: res,
+                    'http://127.0.0.1:0', 'gemma4-31b', {},
+                    reasoning_effort='medium',
+                )
+                return len(ans)
+
+            with self.assertRaises(TimeoutError) as ctx:
+                ns['run_parallel_batches'](
+                    [['b1'], ['b2'], ['b3'], ['b4']],
+                    livelock_worker,
+                    total_items=4,
+                    slots=1,
+                    desc='livelock-test',
+                    tqdm_cls=None,
+                )
+            self.assertIn('活锁', str(ctx.exception))
 
 
 if __name__ == '__main__':

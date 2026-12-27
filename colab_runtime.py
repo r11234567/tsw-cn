@@ -83,7 +83,7 @@ LONG_PROSE_GENERAL_MIN_WORDS = 22   # objective/general 进入 Tier 2 中度思�
 LONG_PROSE_BATCH_ROWS = 4         # 长段润色每批条数（小批量保证中度思考不截断与语序连贯）
 LONG_PROSE_TEMPERATURE = 0.35     # 略高于审校温度，允许自然重组语序与地道意译
 LONG_PROSE_SKIP_DONE = True       # True: 跳过 library/ai_polish_done.jsonl 中已润色条目（支持断线续润）
-BATCH_STALL_TIMEOUT_SEC = 480     # 并发看门狗：连续 8 分钟无任何批次完成则强制熔断，防止挂死空烧 CU
+BATCH_STALL_TIMEOUT_SEC = 900     # 并发看门狗：连续 15 分钟无任何有效产出则强制熔断（覆盖 360s 超时+二分，同时防挂死空烧 CU）
 
 TERM_OVERRIDES = {}  # 例如 {'Strood': '斯特鲁德'}
 SAVE_TO_DRIVE = True
@@ -2772,8 +2772,11 @@ def translate_with_bisect(
     _request_state.status = 'missing_or_duplicate_id'
     _request_state.bad = {}
     reasons = {}
+    timed_out = False
     try:
         raw = llm_translate_batch(payloads, effective_prompt, endpoint_url, model_name, req_headers, temperature=temperature, user_prefix=user_prefix)
+        if '_record_timeout_streak' in globals():
+            _record_timeout_streak(False)
         for pos, zh in raw.items():
             item_id = ids[pos]
             _request_state.reject = 'validation'
@@ -2790,7 +2793,10 @@ def translate_with_bisect(
             raise
     except (ValueError, KeyError, TypeError, IndexError):
         _request_state.status = 'invalid_response'
-    except requests.Timeout:
+    except getattr(requests, 'Timeout', TimeoutError):
+        timed_out = True
+        if '_record_timeout_streak' in globals():
+            _record_timeout_streak(True)
         _request_state.status = 'read_timeout_bisect' if len(ids) > 1 else 'read_timeout'
     except (requests.RequestException, RuntimeError) as error:
         _request_state.status = getattr(error, 'failure_reason', type(error).__name__)
@@ -2801,6 +2807,8 @@ def translate_with_bisect(
 
     missing = [item_id for item_id in ids if item_id not in answers]
     if not missing or depth >= globals().get('MAX_RETRY_DEPTH', 3):
+        return answers
+    if timed_out and len(ids) <= 1:
         return answers
     # Paid calls checkpoint good rows immediately. Retry rejected rows on the next explicit run.
     if globals().get('API_CLIENT') is not None:
@@ -2819,15 +2827,16 @@ def translate_with_bisect(
             prompt_extra=prompt_extra,feedback_fn=feedback_fn,retry_feedback=retry_feedback,user_prefix=user_prefix))
     elif len(missing) > 1:
         mid = len(missing) // 2
+        child_retry = False if timed_out else retry
         answers.update(translate_with_bisect(
             missing[:mid], build_row_fn, validate_fn, system_prompt, endpoint_url, model_name, req_headers,
-            depth=depth+1,
+            retry=child_retry, depth=depth+1,
             temperature=temperature, prompt_extra=prompt_extra, feedback_fn=feedback_fn, retry_feedback=retry_feedback,
             user_prefix=user_prefix,
         ))
         answers.update(translate_with_bisect(
             missing[mid:], build_row_fn, validate_fn, system_prompt, endpoint_url, model_name, req_headers,
-            depth=depth+1,
+            retry=child_retry, depth=depth+1,
             temperature=temperature, prompt_extra=prompt_extra, feedback_fn=feedback_fn, retry_feedback=retry_feedback,
             user_prefix=user_prefix,
         ))
@@ -2842,6 +2851,16 @@ def translate_with_bisect(
             retry_feedback={item_id: (bad_zh, defect)}, user_prefix=user_prefix,
         ))
     return answers
+
+
+_CONSECUTIVE_TIMEOUT_STREAK = 0
+
+
+def _record_timeout_streak(is_timeout: bool) -> int:
+    global _CONSECUTIVE_TIMEOUT_STREAK
+    with _TM_LOCK:
+        _CONSECUTIVE_TIMEOUT_STREAK = (_CONSECUTIVE_TIMEOUT_STREAK + 1) if is_timeout else 0
+        return _CONSECUTIVE_TIMEOUT_STREAK
 
 
 def run_parallel_batches(batches_iter, worker_fn, total_items: int, slots: int, desc: str, tqdm_cls=None):
@@ -2879,13 +2898,17 @@ def run_parallel_batches(batches_iter, worker_fn, total_items: int, slots: int, 
                         status += f'，GPU {util}% {used/1024:.1f}/{total/1024:.1f} GiB'
                 pbar.set_postfix_str(status,refresh=False)
     reset_stop_signal()
+    _record_timeout_streak(False)
     try:
         max_w = max(1, slots)
         pool = ThreadPoolExecutor(max_workers=max_w)
         queue = iter(batches_iter)
         futures = {}
         interrupted = False
-        stall_timeout = max(60, int(globals().get('BATCH_STALL_TIMEOUT_SEC', 480)))
+        stall_timeout = max(60, int(globals().get('BATCH_STALL_TIMEOUT_SEC', 900)))
+        last_progress_at = time.monotonic()
+        zero_result_batches = 0
+        livelock_limit = max(3, max_w)
         try:
             while True:
                 while len(futures) < max_w:
@@ -2898,12 +2921,25 @@ def run_parallel_batches(batches_iter, worker_fn, total_items: int, slots: int, 
                     futures[pool.submit(worker_fn, b)] = len(b)
                 if not futures:
                     break
+                remaining_stall = stall_timeout - (time.monotonic() - last_progress_at)
+                if remaining_stall <= 0:
+                    raise TimeoutError(f'{desc} 连续 {stall_timeout} 秒无任何有效产出，触发看门狗熔断')
                 try:
-                    fut = next(as_completed(futures, timeout=stall_timeout))
+                    fut = next(as_completed(futures, timeout=remaining_stall))
                 except TimeoutError:
-                    raise TimeoutError(f'{desc} 连续 {stall_timeout} 秒无任何批次完成，触发看门狗熔断')
-                finished(futures[fut], fut.result())
+                    raise TimeoutError(f'{desc} 连续 {stall_timeout} 秒无任何有效产出，触发看门狗熔断')
+                res_val = fut.result()
+                finished(futures[fut], res_val)
                 del futures[fut]
+                if type(res_val) is int and res_val == 0:
+                    zero_result_batches += 1
+                    if globals().get('_CONSECUTIVE_TIMEOUT_STREAK', 0) >= livelock_limit:
+                        raise TimeoutError(
+                            f'{desc} 连续 {_CONSECUTIVE_TIMEOUT_STREAK} 次请求超时且连续 {zero_result_batches} 批零产出，疑似推理服务活锁，触发看门狗熔断'
+                        )
+                else:
+                    zero_result_batches = 0
+                    last_progress_at = time.monotonic()
         except BaseException:
             interrupted = True
             abort_active_http()
@@ -3511,16 +3547,22 @@ def execute_translation_plan(
                                 ctx_tp_stats['submitted'] += 1
                                 ctx_tp_stats['completed'] += len(batch)
                                 ctx_tp_stats['accepted'] += len(ans)
-                                ctx_tp_stats['last_progress_ts'] = time.monotonic()
+                                if ans:
+                                    ctx_tp_stats['last_progress_ts'] = time.monotonic()
                                 if pbar:
                                     pbar.update(len(batch))
+                            if not ans and globals().get('_CONSECUTIVE_TIMEOUT_STREAK', 0) >= max(3, workers):
+                                raise TimeoutError(
+                                    f'3/3 语境优先翻译连续 {_CONSECUTIVE_TIMEOUT_STREAK} 次请求超时且本批零产出，疑似推理服务活锁，触发看门狗熔断'
+                                )
                     finally:
                         rolling_pairs.clear()
 
                 reset_stop_signal()
+                _record_timeout_streak(False)
                 try:
                     max_w = max(1, workers)
-                    stall_timeout = max(60, int(globals().get('BATCH_STALL_TIMEOUT_SEC', 480)))
+                    stall_timeout = max(60, int(globals().get('BATCH_STALL_TIMEOUT_SEC', 900)))
                     poll_step = min(60, stall_timeout)
                     ctx_tp_stats['last_progress_ts'] = time.monotonic()
                     ex = ThreadPoolExecutor(max_workers=max_w)
@@ -3920,7 +3962,7 @@ def llm_review_batch(
             if meter is not None:
                 with meter.lock:
                     meter.calls += 1
-            read_timeout = 240 if thinking_on else 180
+            read_timeout = 360 if thinking_on else 180
             resp = _get_http_session().post(
                 endpoint_url + '/v1/chat/completions', headers=req_headers, timeout=(10, read_timeout), json=payload
             )
@@ -4115,6 +4157,7 @@ def _review_with_bisect(
     _request_state.status = 'missing_or_duplicate_id'
     _request_state.bad = {}
     reasons = {}
+    timed_out = False
     try:
         raw = llm_review_batch(
             payloads, system_prompt, endpoint_url, model_name, req_headers,
@@ -4122,6 +4165,8 @@ def _review_with_bisect(
             reasoning_effort=reasoning_effort, use_json_schema=use_json_schema,
             user_prefix=user_prefix,
         )
+        if '_record_timeout_streak' in globals():
+            _record_timeout_streak(False)
         for pos, res in raw.items():
             item_id = ids[pos]
             _request_state.reject = 'review_validation'
@@ -4139,7 +4184,10 @@ def _review_with_bisect(
             raise
     except (ValueError, KeyError, TypeError, IndexError):
         _request_state.status = 'invalid_response'
-    except requests.Timeout:
+    except getattr(requests, 'Timeout', TimeoutError):
+        timed_out = True
+        if '_record_timeout_streak' in globals():
+            _record_timeout_streak(True)
         _request_state.status = 'read_timeout_bisect' if len(ids) > 1 else 'read_timeout'
     except (requests.RequestException, RuntimeError) as error:
         _request_state.status = getattr(error, 'failure_reason', type(error).__name__)
@@ -4153,20 +4201,23 @@ def _review_with_bisect(
     if system_prompt.startswith(_FAST_CRITIC) and _rev_eff in ('off', '', 'none', 'false'):
         # Non-thinking fallback rechecks unresolved items with the standard verbose schema; thinking stays compact.
         system_prompt = SYSTEM_CRITIC + system_prompt[len(_FAST_CRITIC):]
-    if depth >= globals().get('MAX_RETRY_DEPTH',3):
+    if not missing or depth >= globals().get('MAX_RETRY_DEPTH',3):
+        return answers
+    if timed_out and len(ids) <= 1:
         return answers
     if len(missing) > 1:
         mid = len(missing) // 2
+        child_retry = False if timed_out else retry
         answers.update(_review_with_bisect(
             # Keep review retries bounded even for malformed responses.
             missing[:mid], build_row_fn, validate_fn, endpoint_url, model_name, req_headers,
-            depth=depth+1,
+            retry=child_retry, depth=depth+1,
             system_prompt=system_prompt, reasoning_effort=reasoning_effort, use_json_schema=use_json_schema,
             user_prefix=user_prefix, temperature=temperature,
         ))
         answers.update(_review_with_bisect(
             missing[mid:], build_row_fn, validate_fn, endpoint_url, model_name, req_headers,
-            depth=depth+1,
+            retry=child_retry, depth=depth+1,
             system_prompt=system_prompt, reasoning_effort=reasoning_effort, use_json_schema=use_json_schema,
             user_prefix=user_prefix, temperature=temperature,
         ))
@@ -4606,6 +4657,8 @@ def run_review_arbiter(
         }
 
     a_batch = max(1, min(6, int(globals().get('AI_REVIEW_ARBITER_BATCH_ROWS', 4) if batch_rows is None else batch_rows)))
+    if batch_rows is None and globals().get('ACTIVE_GPU_TIER') in ('L4', 'T4'):
+        a_batch = min(a_batch, 2)
     a_effort = (reasoning_effort if reasoning_effort is not None else str(globals().get('AI_REVIEW_ARBITER_REASONING_EFFORT', 'medium'))).strip().lower()
     a_thinking_on = a_effort not in ('off', '', 'none', 'false')
     print(f'[二审风险仲裁启动] 命中风险筛查 {len(flagged):,} / {len(changes):,} 条 | 思考={a_effort} | batch={a_batch} | slots={active_slots}')
@@ -5996,7 +6049,7 @@ if sample_ids:
     reset_stop_signal()
     with InferenceMeter() as meter:
         max_w = max(1, slots)
-        stall_timeout = max(60, int(globals().get('BATCH_STALL_TIMEOUT_SEC', 480)))
+        stall_timeout = max(60, int(globals().get('BATCH_STALL_TIMEOUT_SEC', 900)))
         pool = ThreadPoolExecutor(max_workers=max_w)
         job_iter = iter(jobs)
         active_futs: set = set()
