@@ -4551,7 +4551,7 @@ def collect_historical_review_changes(
             continue
         if skip_already_arbitrated:
             later = recs[last_rev_idx + 1:]
-            if any(r.get('stage') == 'ai_review_arbiter' for r in later):
+            if any(r.get('stage') in ('ai_review_arbiter', 'long_prose_polish') for r in later):
                 continue
         rev_rec = recs[last_rev_idx]
         new_zh = str(rev_rec.get('zh') or '')

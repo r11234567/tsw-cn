@@ -1763,6 +1763,10 @@ class V9ContextAndGpuTests(unittest.TestCase):
                 {'k': sid_c, 'sid': sid_c, 'ctx': 'SantaFeGP60M', 's': 'BANKING COMMS', 'zh': '补机通信', 'stage': 'translate', 'run': 'run-1'},
                 {'k': sid_c, 'sid': sid_c, 'ctx': 'SantaFeGP60M', 's': 'BANKING COMMS', 'zh': '银行通信', 'stage': 'ai_review', 'run': 'run-1'},
                 {'k': sid_c, 'sid': sid_c, 'ctx': 'SantaFeGP60M', 's': 'BANKING COMMS', 'zh': '补机通信', 'stage': 'ai_review_arbiter', 'run': 'run-1'},
+                # Already polished by Tier 2 after ai_review -> must be skipped so backfill never overwrites Tier 2
+                {'k': 'sid_t2', 'sid': 'sid_t2', 'ctx': 'BRClass805', 's': 'Long prose text.', 'zh': '初译长句。', 'stage': 'translate', 'run': 'run-1'},
+                {'k': 'sid_t2', 'sid': 'sid_t2', 'ctx': 'BRClass805', 's': 'Long prose text.', 'zh': '二审长句。', 'stage': 'ai_review', 'run': 'run-1'},
+                {'k': 'sid_t2', 'sid': 'sid_t2', 'ctx': 'BRClass805', 's': 'Long prose text.', 'zh': 'Tier2 润色定稿。', 'stage': 'long_prose_polish', 'run': 'run-1'},
             ]
             tm_path.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in tm_lines) + '\n', encoding='utf-8')
             # Mark sid_b as already arbitrated via ACCEPT_NEW in arbiter_done
