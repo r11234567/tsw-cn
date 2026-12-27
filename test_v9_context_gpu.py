@@ -1745,6 +1745,17 @@ class V9ContextAndGpuTests(unittest.TestCase):
         for item in flagged_j:
             self.assertIn('junction_downgraded', item['flags'])
 
+        # 2b) Style uglification: adding Chinese parens or breaking 河畔地名 -> routed to arbiter
+        ugly_place = text_ops.detect_suspicious_review_changes([{
+            'sid': 'p1', 'ctx': 'Kinzigbahn', 'note': '加括号',
+            'source': 'Frankfurt (Main) Hbf',
+            'old_zh': '美因河畔法兰克福总站',
+            'new_zh': '法兰克福（美因河）总站',
+        }])
+        self.assertEqual(len(ugly_place), 1)
+        self.assertIn('paren_added_in_review', ugly_place[0]['flags'])
+        self.assertIn('river_place_regressed', ugly_place[0]['flags'])
+
         with tempfile.TemporaryDirectory() as tmp:
             ns = load_colab_engine(Path(tmp))
             tm_path = ns['AI_TM_PATH']

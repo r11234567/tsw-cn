@@ -2217,6 +2217,13 @@ def detect_suspicious_review_changes(changes: list[dict]) -> list[dict]:
             and '枢纽' not in new_zh
         ):
             reasons.append('junction_downgraded')
+        if (
+            not re.search(r'[（(]', old_zh)
+            and re.search(r'[（(][^（）()]*[\u3400-\u9fff][^（）()]*[）)]', new_zh)
+        ):
+            reasons.append('paren_added_in_review')
+        if '河畔' in old_zh and '河畔' not in new_zh:
+            reasons.append('river_place_regressed')
         for fam_name, fam_re, _variants in _ARBITER_INTRA_PAK_FAMILIES:
             if len(pak_term_variants.get((ctx, fam_name), ())) >= 2 and fam_re.search(src):
                 if fam_name == 'Release' and _DOOR_RELEASE_EXEMPT_RE.search(src):

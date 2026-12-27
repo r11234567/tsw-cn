@@ -4427,7 +4427,7 @@ def run_ai_review(
                 batches.extend(make_batches(long_by_pak[pak_n], _rev_row, min(5, r_batch), max_chars=3200 if compact else 1400))
         try:
             if r_thinking_on and batches:
-                _rev_worker(batches[0])
+                run_parallel_batches([batches[0]], _rev_worker, len(batches[0]), 1, f'{stage_label}(探测)', tqdm_cls=None)
                 rem_batches = batches[1:]
             else:
                 rem_batches = batches
@@ -4798,7 +4798,7 @@ def run_review_arbiter(
         batches.extend(make_batches(by_pak_keys[pak_n], _arb_row, a_batch, max_chars=2400))
     try:
         if a_thinking_on and batches:
-            _arb_worker(batches[0])
+            run_parallel_batches([batches[0]], _arb_worker, len(batches[0]), 1, 'AI 二审风险仲裁(探测)', tqdm_cls=None)
             rem_batches = batches[1:]
         else:
             rem_batches = batches
@@ -5117,7 +5117,7 @@ def run_long_prose_polish(
             batches.extend(make_batches(pak_wids, _pol_row, p_batch, max_chars=2600))
         try:
             if p_thinking_on and batches:
-                _pol_worker(batches[0])
+                run_parallel_batches([batches[0]], _pol_worker, len(batches[0]), 1, '长段叙事润色(探测)', tqdm_cls=None)
                 rem_batches = batches[1:]
             else:
                 rem_batches = batches
