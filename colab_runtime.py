@@ -5687,8 +5687,14 @@ def run_secondary_review(data, progress):
         )
         if polish_enabled else []
     )
-    if not ids and not polish_ids:
-        print('本批没有待审或待润色条目，跳过审校模型下载。')
+    arbiter_backfill_pool = (
+        collect_historical_review_changes(AI_TM_PATH, run_tag=RUN_TAG, skip_already_arbitrated=True)
+        if bool(globals().get('AI_REVIEW_ARBITER_ENABLED', True)) and bool(globals().get('AI_REVIEW_ARBITER_BACKFILL', True))
+        else []
+    )
+    arbiter_backfill_flagged = detect_suspicious_review_changes(arbiter_backfill_pool) if arbiter_backfill_pool else []
+    if not ids and not polish_ids and not arbiter_backfill_flagged:
+        print('本批没有待审、待回溯仲裁或待润色条目，跳过审校模型下载。')
         return
     critic = AI_REVIEW_MODEL if AI_REVIEW_MODEL not in ('same', '') else MODEL
 
@@ -5775,6 +5781,7 @@ def run_secondary_review(data, progress):
     print(
         f'[分层二审队列(严格互斥)] Tier0(免思考极速审) {len(tier0_ids):,} 条 | '
         f'Tier1(轻度思考逻辑审) {len(tier1_ids):,} 条 | '
+        f'历史回溯仲裁 {len(arbiter_backfill_flagged):,} 条 | '
         f'Tier2(中度思考长段精润) {len(polish_ids):,} 条 | 模型={critic}'
     )
     res = {'reviewed': 0, 'pending': 0, 'fixed': 0, 'changes': [], 'station_drift_count': len(drifts)}
@@ -5815,10 +5822,9 @@ def run_secondary_review(data, progress):
         reverted_keys: set[tuple[str, str]] = set()
         if bool(globals().get('AI_REVIEW_ARBITER_ENABLED', True)):
             arb_pool: list[dict] = list(res['changes'])
-            if bool(globals().get('AI_REVIEW_ARBITER_BACKFILL', True)):
+            if arbiter_backfill_pool:
                 seen_pairs = {(c['sid'], c.get('ctx', '')) for c in arb_pool}
-                hist = collect_historical_review_changes(AI_TM_PATH, run_tag=RUN_TAG, skip_already_arbitrated=True)
-                added_hist = [h for h in hist if (h['sid'], h.get('ctx', '')) not in seen_pairs]
+                added_hist = [h for h in arbiter_backfill_pool if (h['sid'], h.get('ctx', '')) not in seen_pairs]
                 if added_hist:
                     arb_pool.extend(added_hist)
             if arb_pool:
