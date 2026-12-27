@@ -2933,9 +2933,10 @@ def run_parallel_batches(batches_iter, worker_fn, total_items: int, slots: int, 
                 del futures[fut]
                 if type(res_val) is int and res_val == 0:
                     zero_result_batches += 1
-                    if globals().get('_CONSECUTIVE_TIMEOUT_STREAK', 0) >= livelock_limit:
+                    streak = globals().get('_CONSECUTIVE_TIMEOUT_STREAK', 0)
+                    if streak >= livelock_limit:
                         raise TimeoutError(
-                            f'{desc} 连续 {_CONSECUTIVE_TIMEOUT_STREAK} 次请求超时且连续 {zero_result_batches} 批零产出，疑似推理服务活锁，触发看门狗熔断'
+                            f'{desc} 连续 {streak} 次请求超时且连续 {zero_result_batches} 批零产出，疑似推理服务活锁，触发看门狗熔断'
                         )
                 else:
                     zero_result_batches = 0
@@ -3551,9 +3552,28 @@ def execute_translation_plan(
                                     ctx_tp_stats['last_progress_ts'] = time.monotonic()
                                 if pbar:
                                     pbar.update(len(batch))
-                            if not ans and globals().get('_CONSECUTIVE_TIMEOUT_STREAK', 0) >= max(3, workers):
+                                    if hasattr(pbar, 'set_postfix_str') and ctx_tp_stats['completed'] > 0:
+                                        _elapsed = max(.01, time.monotonic() - ctx_tp_started)
+                                        _comp = ctx_tp_stats['completed']
+                                        _acc = ctx_tp_stats['accepted']
+                                        _eta = _elapsed * max(0, len(stage3_queue) - _comp) / _comp
+                                        _status = f'通过 {_acc}/{_comp}，{_acc/_elapsed:.2f} 条/秒，本阶段剩余约 {_eta/60:.1f} 分钟'
+                                        _rate = globals().get('CU_PER_HOUR', 0)
+                                        if _rate > 0:
+                                            _status += f'，约 {_rate*_eta/3600:.2f} CU'
+                                        _m = globals().get('_meter')
+                                        if _m and _m.token_reports:
+                                            _status += f'，{_m.tokens/max(.01, time.monotonic() - _m.started):.1f} token/s'
+                                        if _m:
+                                            _status += f'，未通过 {_comp - _acc}，额外请求 {max(0, _m.calls - ctx_tp_init_calls - ctx_tp_stats["submitted"])}'
+                                            if _m.samples:
+                                                _used, _total, _util = _m.samples[-1]
+                                                _status += f'，GPU {_util}% {_used/1024:.1f}/{_total/1024:.1f} GiB'
+                                        pbar.set_postfix_str(_status, refresh=False)
+                            streak = globals().get('_CONSECUTIVE_TIMEOUT_STREAK', 0)
+                            if not ans and streak >= max(3, workers):
                                 raise TimeoutError(
-                                    f'3/3 语境优先翻译连续 {_CONSECUTIVE_TIMEOUT_STREAK} 次请求超时且本批零产出，疑似推理服务活锁，触发看门狗熔断'
+                                    f'3/3 语境优先翻译连续 {streak} 次请求超时且本批零产出，疑似推理服务活锁，触发看门狗熔断'
                                 )
                     finally:
                         rolling_pairs.clear()
