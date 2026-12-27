@@ -2056,6 +2056,54 @@ _PROTECTED_BRAND_NAMES = (
 )
 
 
+_REVIEW_FALSE_FRIEND_RULES: tuple[tuple[str, re.Pattern, re.Pattern], ...] = (
+    ('coast', re.compile(r'\bcoast\b', re.I), re.compile(r'海岸')),
+    ('banking', re.compile(r'\bbanking\b', re.I), re.compile(r'银行')),
+    (
+        'lead_trail',
+        re.compile(r'\b(?:cut\s+in\s+and\s+lead|cut\s+out\s+and\s+trail|\blead\b.*\btrail\b|\btrail\b.*\blead\b)\b', re.I),
+        re.compile(r'领先|尾随'),
+    ),
+    ('rugby_ball', re.compile(r'\brugby\s+balls?\b', re.I), re.compile(r'拉格比球')),
+    ('milepost_meter', re.compile(r'\b\d+\s*m\s+\d+\s*yds?\b', re.I), re.compile(r'\d+\s*米')),
+    ('proceed_from', re.compile(r'\bproceed\s+from\b', re.I), re.compile(r'通过至')),
+    ('arrow_train', re.compile(r'\barrows?\b', re.I), re.compile(r'箭头')),
+    ('street_drive', re.compile(r'\b(?:central|north|south|east|west|park|station|main|high)\s+drive\b', re.I), re.compile(r'驱动')),
+    ('track_lead', re.compile(r'\b(?:back|front|yard|siding|branch)\s+lead\b', re.I), re.compile(r'导线')),
+)
+
+_NON_CODE_LATIN_EXEMPT = frozenset({
+    'class', 'comm', 'comms', 'acses', 'atcs', 'etcs', 'tpws', 'sifa', 'indusi',
+    'unit', 'diesel', 'electric', 'steam', 'depot', 'loop', 'yard', 'line', 'track', 'rail',
+    'metrorail', 'amtrak', 'arrow', 'arrows', 'acela', 'cityjet', 'talent', 'desiro', 'flirt',
+    'taurus', 'vectron', 'eurostar', 'pendolino', 'voyager', 'meridian', 'electrostar',
+    'turbostar', 'aventra', 'evero', 'azuma', 'sprinter', 'pacer', 'networker',
+})
+
+_SUSPICIOUS_REVIEW_NOTE_RE = re.compile(r'通常不直译|保留英文|无需翻译|保持英文|不建议直译')
+
+_ARBITER_INTRA_PAK_FAMILIES: tuple[tuple[str, re.Pattern, tuple[str, ...]], ...] = (
+    ('Junction', re.compile(r'\bjunction\b', re.I), ('接线', '接点', '岔线', '道岔', '联络线', '交汇处', '枢纽', '分岔', '线路所')),
+    ('Release', re.compile(r'\brelease\b', re.I), ('缓解', '释放', '松开', '解除')),
+    ('Siding', re.compile(r'\bsidings?\b', re.I), ('侧线', '存车线', '岔线', '调车线')),
+    ('Depot', re.compile(r'\bdepot\b', re.I), ('机务段', '车辆段', '车库', '动车所', '车厂')),
+)
+
+
+def _non_code_latin_words(text: str) -> list[str]:
+    if not text:
+        return []
+    out: list[str] = []
+    for w in re.findall(r'[A-Za-z]{4,}', text):
+        wl = w.lower()
+        if wl in _NON_CODE_LATIN_EXEMPT:
+            continue
+        if w.isupper() and len(w) <= 5:
+            continue
+        out.append(w)
+    return out
+
+
 def review_regression_reasons(
     source: str,
     old_zh: str,
@@ -2107,7 +2155,67 @@ def review_regression_reasons(
         if pat.search(source) and pat.search(old_zh) and not pat.search(new_zh):
             reasons.append(f'brand_dropped:{brand}')
             break
+    for ff_name, src_re, bad_re in _REVIEW_FALSE_FRIEND_RULES:
+        if src_re.search(source) and bad_re.search(new_zh) and not bad_re.search(old_zh):
+            reasons.append(f'false_friend_regressed:{ff_name}')
+    if HAN.search(old_zh) and not HAN.search(new_zh) and (len(source.strip()) >= 6 or ' ' in source.strip()):
+        reasons.append('english_regression')
+    if re.search(r'\bSummit\b', source) and re.search(r'\bSummit\b', new_zh):
+        reasons.append('residual_summit_regressed')
     return reasons
+
+
+def detect_suspicious_review_changes(changes: list[dict]) -> list[dict]:
+    """Stage-A deterministic screener over Tier0/Tier1 review edits to route risky changes to the medium-thinking arbiter."""
+    if not changes:
+        return []
+    pak_term_variants: dict[tuple[str, str], set[str]] = {}
+    for row in changes:
+        ctx = str(row.get('ctx') or '')
+        src = str(row.get('source') or '')
+        new_zh = str(row.get('new_zh') or '')
+        if not ctx or not src or not new_zh:
+            continue
+        for fam_name, fam_re, variants in _ARBITER_INTRA_PAK_FAMILIES:
+            if not fam_re.search(src):
+                continue
+            if fam_name == 'Release' and _DOOR_RELEASE_EXEMPT_RE.search(src):
+                continue
+            for v in variants:
+                if v in new_zh:
+                    pak_term_variants.setdefault((ctx, fam_name), set()).add(v)
+                    break
+
+    flagged: list[dict] = []
+    for row in changes:
+        src = str(row.get('source') or '')
+        old_zh = str(row.get('old_zh') or '')
+        new_zh = str(row.get('new_zh') or '')
+        note = str(row.get('note') or '')
+        ctx = str(row.get('ctx') or '')
+        reasons: list[str] = list(review_regression_reasons(src, old_zh, new_zh))
+        if HAN.search(old_zh) and not HAN.search(new_zh) and 'english_regression' not in reasons:
+            reasons.append('english_regression')
+        elif HAN.search(old_zh) and len(_non_code_latin_words(new_zh)) > len(_non_code_latin_words(old_zh)):
+            reasons.append('more_latin_introduced')
+        if _SUSPICIOUS_REVIEW_NOTE_RE.search(note) and len(re.findall(r'[A-Za-z]{2,}', new_zh)) > len(re.findall(r'[A-Za-z]{2,}', old_zh)):
+            reasons.append('suspicious_revert_note')
+        src_words = re.findall(r'[A-Za-z]{2,}', src)
+        if len(src) <= 45 and len(src_words) <= 6 and HAN.search(old_zh) and HAN.search(new_zh):
+            h_old = set(HAN.findall(old_zh))
+            h_new = set(HAN.findall(new_zh))
+            if h_old and h_new:
+                jaccard = len(h_old & h_new) / len(h_old | h_new)
+                if jaccard < 0.20:
+                    reasons.append('short_semantic_jump')
+        for fam_name, fam_re, _variants in _ARBITER_INTRA_PAK_FAMILIES:
+            if len(pak_term_variants.get((ctx, fam_name), ())) >= 2 and fam_re.search(src):
+                if fam_name == 'Release' and _DOOR_RELEASE_EXEMPT_RE.search(src):
+                    continue
+                reasons.append(f'intra_pak_split:{fam_name}')
+        if reasons:
+            flagged.append({**row, 'flags': sorted(dict.fromkeys(reasons))})
+    return flagged
 
 
 _INTRA_ROUTE_TERM_FAMILIES: list[tuple[str, re.Pattern, tuple[str, ...]]] = [

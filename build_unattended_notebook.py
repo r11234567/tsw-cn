@@ -361,7 +361,7 @@ try:
             shutil.copy2(p, dst)
             archived_files.append(f'{dst.name} ({dst.stat().st_size / (1024 * 1024):.2f} MB)')
 
-    for aux_name in ('fallback.csv', 'ai_review_changes.csv', 'ai_polish_changes.csv', 'failure_events.jsonl', 'term_research.csv'):
+    for aux_name in ('fallback.csv', 'ai_review_changes.csv', 'ai_review_arbiter.csv', 'ai_polish_changes.csv', 'failure_events.jsonl', 'term_research.csv'):
         aux_src = OUTPUT_DIR / aux_name
         if aux_src.is_file():
             shutil.copy2(aux_src, _RELEASE_DIR / aux_name)

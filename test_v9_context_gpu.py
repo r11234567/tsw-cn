@@ -1550,6 +1550,158 @@ class V9ContextAndGpuTests(unittest.TestCase):
             self.assertEqual(by_key['/K4']['translation'], '制动已施加')  # Applied accepted
             self.assertNotIn('/REALRET', by_key)  # mutex with retranslate
 
+    def test_review_regression_false_friends_and_english_regression(self):
+        import text_ops
+
+        cases = [
+            ('COAST', 'COAST', '海岸', 'false_friend_regressed:coast'),
+            ('BANKING COMMS', '补机通信', '银行通信', 'false_friend_regressed:banking'),
+            ('Set the Brakes to CUT IN and LEAD', '将制动设置为切入和牵引', '将制动设置为切入和领先', 'false_friend_regressed:lead_trail'),
+            ('Set the Brakes to CUT OUT and TRAIL', '将制动设置为切除和推进', '将制动设置为切除和尾随', 'false_friend_regressed:lead_trail'),
+            ('{Count} / {Num} Rugby Balls Collected', '{Count} / {Num} 橄榄球已收集', '{Count} / {Num} 拉格比球已收集', 'false_friend_regressed:rugby_ball'),
+            ('Lichfield North Junction<br>116m 1540yds', 'Lichfield North Junction<br>116m 1540yds', '利奇菲尔德北岔线<br>116米 1540码', 'false_friend_regressed:milepost_meter'),
+            ('Proceed from Cajon Pass Summit to Victorville.', '从卡洪山口垭口运行至维克多维尔。', '从卡洪山口峰顶通过至维克多维尔。', 'false_friend_regressed:proceed_from'),
+            ('Drive down the route to Hoboken, picking up Arrows on the way.', '沿线路驶向霍博肯，途中接挂 Arrow 列车。', '沿线路驶向霍博肯，途中收集箭头。', 'false_friend_regressed:arrow_train'),
+            ('CENTRAL DRIVE<br> COSELEY TSC', 'CENTRAL DRIVE<br> COSELEY TSC', '中央驱动<br> 考斯利 TSC', 'false_friend_regressed:street_drive'),
+            ('Back Lead MW Rehab', '后部主电机检修', '后导线主电机翻修', 'false_friend_regressed:track_lead'),
+            ('the Fully Fuelled scenario', '满油场景', 'Fully Fuelled', 'english_regression'),
+            ('Continue UP Train LAX from Summit to Victorville.', '继续驾驶 UP 列车 LAX 从 Summit 行驶至维克多维尔。', '继续驾驶 UP LAX 次列车从 Summit 行驶至维克多维尔。', 'residual_summit_regressed'),
+        ]
+        for src, old_zh, new_zh, expected_tag in cases:
+            reasons = text_ops.review_regression_reasons(src, old_zh, new_zh)
+            self.assertIn(expected_tag, reasons, f'Expected {expected_tag} for {src!r} -> {new_zh!r}, got {reasons}')
+
+        # Short acronym like CDP is NOT hard-blocked inline (routed to Stage-B arbiter instead)
+        self.assertNotIn('english_regression', text_ops.review_regression_reasons('CDP', '连续制动', 'CDP'))
+        # Clean Summit -> 峰顶 edit must pass with zero regressions
+        self.assertEqual(
+            text_ops.review_regression_reasons(
+                'Continue UP Train LAX from Summit to Victorville.',
+                '继续驾驶 UP 列车 LAX 从 Summit 行驶至维克多维尔。',
+                '继续驾驶 UP LAX 次列车从峰顶行驶至维克多维尔。',
+            ),
+            [],
+        )
+
+    def test_detect_suspicious_review_changes_stage_a(self):
+        import text_ops
+
+        changes = [
+            # Clean Summit unification -> should NOT be flagged
+            {
+                'sid': 's_clean', 'ctx': 'SantaFeOnCajonPass', 'note': '统一峰顶译名',
+                'source': 'Drive the grain train from Summit to Victorville.',
+                'old_zh': '驾驶谷物列车从垭口驶往维克多维尔。',
+                'new_zh': '驾驶谷物列车从峰顶驶往维克多维尔。',
+            },
+            # Scenario name regressed to English with suspicious note
+            {
+                'sid': 's_eng', 'ctx': 'SandPatchGrade', 'note': '场景名称通常不直译',
+                'source': 'the Fully Fuelled scenario',
+                'old_zh': '满油场景',
+                'new_zh': 'Fully Fuelled 场景',
+            },
+            # Short semantic jump (legitimate or risky -> sent to arbiter)
+            {
+                'sid': 's_jump', 'ctx': 'SantaFeGP60M', 'note': '风笛改警钟',
+                'source': 'Bell',
+                'old_zh': '风笛',
+                'new_zh': '警钟',
+            },
+            # Intra-pak Junction split (接线 vs 接点)
+            {
+                'sid': 's_j1', 'ctx': 'WCMLTrentValley', 'note': '补译',
+                'source': 'Armitage Junction',
+                'old_zh': 'Armitage Junction',
+                'new_zh': '阿米蒂奇接线',
+            },
+            {
+                'sid': 's_j2', 'ctx': 'WCMLTrentValley', 'note': '补译',
+                'source': 'Rugeley Junction',
+                'old_zh': 'Rugeley Junction',
+                'new_zh': '鲁吉利接点',
+            },
+        ]
+        flagged = text_ops.detect_suspicious_review_changes(changes)
+        by_sid = {r['sid']: r['flags'] for r in flagged}
+        self.assertNotIn('s_clean', by_sid)
+        self.assertIn('more_latin_introduced', by_sid['s_eng'])
+        self.assertIn('suspicious_revert_note', by_sid['s_eng'])
+        self.assertIn('short_semantic_jump', by_sid['s_jump'])
+        self.assertIn('intra_pak_split:Junction', by_sid['s_j1'])
+        self.assertIn('intra_pak_split:Junction', by_sid['s_j2'])
+
+    def test_run_review_arbiter_stage_b_verdicts_and_safety(self):
+        import text_ops
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = load_colab_engine(Path(tmp))
+            sid_keep = text_ops.text_sha16('the Fully Fuelled scenario')
+            sid_acc = text_ops.text_sha16('Bell')
+            sid_rew = text_ops.text_sha16('Back Lead MW Rehab')
+            sid_badrew = text_ops.text_sha16('BANKING COMMS')
+
+            strings = {
+                sid_keep: {'s': 'the Fully Fuelled scenario', 'role': 'general', 'slot': '', 'ns': ''},
+                sid_acc: {'s': 'Bell', 'role': 'cab_ui', 'slot': '', 'ns': ''},
+                sid_rew: {'s': 'Back Lead MW Rehab', 'role': 'general', 'slot': '', 'ns': ''},
+                sid_badrew: {'s': 'BANKING COMMS', 'role': 'cab_ui', 'slot': '', 'ns': ''},
+            }
+            plan = {
+                'item_meta': {
+                    sid_keep: (sid_keep, 'SandPatchGrade', 'us', 'SandPatchGrade', sid_keep),
+                    sid_acc: (sid_acc, 'SantaFeGP60M', 'us', 'SantaFeGP60M', sid_acc),
+                    sid_rew: (sid_rew, 'Morristown', 'us', 'Morristown', sid_rew),
+                    sid_badrew: (sid_badrew, 'SantaFeGP60M', 'us', 'SantaFeGP60M', sid_badrew),
+                },
+                'match_terms_for': lambda _s, _r, _p: {},
+            }
+            changes = [
+                {'wid': sid_keep, 'sid': sid_keep, 'ctx': 'SandPatchGrade', 'note': '场景名称通常不直译', 'source': 'the Fully Fuelled scenario', 'old_zh': '满油场景', 'new_zh': 'Fully Fuelled 场景'},
+                {'wid': sid_acc, 'sid': sid_acc, 'ctx': 'SantaFeGP60M', 'note': '修正风笛', 'source': 'Bell', 'old_zh': '风笛', 'new_zh': '警铃'},
+                {'wid': sid_rew, 'sid': sid_rew, 'ctx': 'Morristown', 'note': '重译', 'source': 'Back Lead MW Rehab', 'old_zh': '后部主电机检修', 'new_zh': '后导线主电机翻修'},
+                {'wid': sid_badrew, 'sid': sid_badrew, 'ctx': 'SantaFeGP60M', 'note': '重译', 'source': 'BANKING COMMS', 'old_zh': '补机通信', 'new_zh': '银行通信'},
+            ]
+
+            def fake_llm_review_batch(payloads, *_args, **_kwargs):
+                out = {}
+                for p in payloads:
+                    src = p['src']
+                    if 'Fully Fuelled' in src:
+                        out[p['id']] = {'ok': False, 'zh': '满油场景', 'note': 'KEEP_OLD: 不应退回英文'}
+                    elif src == 'Bell':
+                        out[p['id']] = {'ok': True, 'zh': '警铃', 'note': 'ACCEPT_NEW: Bell为警铃'}
+                    elif 'Back Lead' in src:
+                        out[p['id']] = {'ok': False, 'zh': '后部牵出线工务整修', 'note': 'REWRITE: MW为工务养路'}
+                    elif 'BANKING COMMS' in src:
+                        # Simulate a bad rewrite that still violates false-friend guard -> must safely revert to old_zh!
+                        out[p['id']] = {'ok': False, 'zh': '银行无线通信', 'note': 'bad rewrite'}
+                return out
+
+            ns['llm_review_batch'] = fake_llm_review_batch
+            res = ns['run_review_arbiter'](
+                plan, strings, changes,
+                endpoint_url='http://127.0.0.1:0', model_name='gemma4-31b',
+                req_headers={}, active_slots=1, batch_rows=4, reasoning_effort='medium',
+            )
+            self.assertEqual(res['flagged'], 4)
+            self.assertEqual(res['accepted'], 1)
+            self.assertEqual(res['reverted'], 2)  # sid_keep + sid_badrew safety fallback
+            self.assertEqual(res['rewritten'], 1)  # sid_rew
+            self.assertTrue(res['arbiter_csv'].is_file())
+
+            remaining_by_sid = {c['sid']: c for c in res['changes']}
+            self.assertNotIn(sid_keep, remaining_by_sid)
+            self.assertNotIn(sid_badrew, remaining_by_sid)
+            self.assertEqual(remaining_by_sid[sid_acc]['new_zh'], '警铃')
+            self.assertEqual(remaining_by_sid[sid_rew]['new_zh'], '后部牵出线工务整修')
+
+            tm_rows = [json.loads(line) for line in ns['AI_TM_PATH'].read_text(encoding='utf-8').splitlines() if line.strip()]
+            tm_by_sid = {r['sid']: r['zh'] for r in tm_rows}
+            self.assertEqual(tm_by_sid[sid_keep], '满油场景')
+            self.assertEqual(tm_by_sid[sid_badrew], '补机通信')
+            self.assertEqual(tm_by_sid[sid_rew], '后部牵出线工务整修')
+
 
 if __name__ == '__main__':
     unittest.main()

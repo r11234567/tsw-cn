@@ -94,6 +94,7 @@ def load_colab_engine(work_root: Path):
         'infer_text_role': text_ops.infer_text_role,
         'find_glossary_violations': text_ops.find_glossary_violations,
         'review_regression_reasons': text_ops.review_regression_reasons,
+        'detect_suspicious_review_changes': text_ops.detect_suspicious_review_changes,
         'audit_intra_route_consistency': text_ops.audit_intra_route_consistency,
         'normalize_service_emdash': text_ops.normalize_service_emdash,
         'restore_line_endings': text_ops.restore_line_endings,
