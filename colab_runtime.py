@@ -64,13 +64,21 @@ AI_REVIEW_TEMPERATURE = 0.25   # 二审低思考稳态温度（减少无意义�
 AI_REVIEW_TOP_P = 0.95         # 二审推荐 top_p
 AI_REVIEW_SKIP_DONE = True     # True: 跳过 library/ai_review_done.jsonl 中已审过的条目（支持断线续审）
 
-# --- 长段叙事去翻译腔润色（在 5b 中专门对长段简报/简介/对话/教学句做母语化重构） ---
-LONG_PROSE_POLISH_ENABLED = True  # True(推荐): 对长段叙事执行独立二阶段润色，消除翻译腔与欧化长定语
-LONG_PROSE_MIN_CHARS = 80         # 进入长段润色的最短英文字符数
-LONG_PROSE_MIN_WORDS = 12         # 进入长段润色的最少英文词数
-LONG_PROSE_BATCH_ROWS = 5         # 长段润色每批条数（小批量保证上下文连贯与重构自由度）
+# --- 分层二审与长段叙事精润（Tier0 短项免思考 / Tier1 中长逻辑轻度思考 / Tier2 长段叙事中度思考） ---
+AI_REVIEW_TIERED = True           # True(推荐): 三级分层二审，把思考预算集中到真正易出翻译腔的长段
+AI_REVIEW_TIER1_MIN_CHARS = 80    # Tier 1(轻度思考) 最短英文字符数（低于此值归入 Tier 0 免思考极速审）
+AI_REVIEW_TIER1_MIN_WORDS = 12    # Tier 1(轻度思考) 最少英文词数
+LONG_PROSE_POLISH_ENABLED = True  # True(推荐): Tier 2 长段叙事去翻译腔母语化精润
+LONG_PROSE_REASONING_EFFORT = 'medium'  # Tier 2 思考档位（medium=1024 budget，充分重组欧化长难句）
+LONG_PROSE_REASONING_BUDGET = 1024      # Tier 2 思考硬上限（token）
+LONG_PROSE_MIN_CHARS = 80         # lore/dialogue 进入 Tier 2 的最短英文字符数
+LONG_PROSE_MIN_WORDS = 12         # lore/dialogue 进入 Tier 2 的最少英文词数
+LONG_PROSE_GENERAL_MIN_CHARS = 140  # objective/general 进入 Tier 2 中度思考的最短英文字符数
+LONG_PROSE_GENERAL_MIN_WORDS = 22   # objective/general 进入 Tier 2 中度思考的最少英文词数
+LONG_PROSE_BATCH_ROWS = 4         # 长段润色每批条数（小批量保证中度思考不截断与语序连贯）
 LONG_PROSE_TEMPERATURE = 0.35     # 略高于审校温度，允许自然重组语序与地道意译
 LONG_PROSE_SKIP_DONE = True       # True: 跳过 library/ai_polish_done.jsonl 中已润色条目（支持断线续润）
+BATCH_STALL_TIMEOUT_SEC = 480     # 并发看门狗：连续 8 分钟无任何批次完成则强制熔断，防止挂死空烧 CU
 
 TERM_OVERRIDES = {}  # 例如 {'Strood': '斯特鲁德'}
 SAVE_TO_DRIVE = True
@@ -347,9 +355,9 @@ def detect_gpu_tier(gpu_name: str, free_mib: int, *, requested_tier: str = 'auto
             'fa': 'on',
             'kv_type': 'q8_0',
             'auto_quant_27b': 'Q8_0',
-            'auto_quant_31b': 'Q8_0',
+            'auto_quant_31b': 'Q8_0' if free_mib >= 50000 else 'UD-Q6_K_XL',
             'max_slots_27b': 10 if free_mib >= 50000 else 8,
-            'max_slots_31b': 10 if free_mib >= 50000 else 8,
+            'max_slots_31b': 8 if free_mib >= 50000 else 6,
             'ctx_batch_rows': 48,
             'ctx_max_chars': 4400,
             'fallback_main': None,
@@ -2874,6 +2882,7 @@ def run_parallel_batches(batches_iter, worker_fn, total_items: int, slots: int, 
             queue = iter(batches_iter)
             futures = {}
             interrupted = False
+            stall_timeout = max(60, int(globals().get('BATCH_STALL_TIMEOUT_SEC', 480)))
             try:
                 while True:
                     while len(futures) < slots:
@@ -2884,7 +2893,10 @@ def run_parallel_batches(batches_iter, worker_fn, total_items: int, slots: int, 
                         futures[pool.submit(worker_fn,b)] = len(b)
                     if not futures:
                         break
-                    fut = next(as_completed(futures))
+                    try:
+                        fut = next(as_completed(futures, timeout=stall_timeout))
+                    except TimeoutError:
+                        raise TimeoutError(f'{desc} 连续 {stall_timeout} 秒无任何批次完成，触发看门狗熔断')
                     finished(futures[fut],fut.result())
                     del futures[fut]
             except BaseException:
@@ -3837,7 +3849,10 @@ def llm_review_batch(
         chat_kwargs = {'enable_thinking': True} if 'gemma' in model_name.lower() else {'enable_thinking': True, 'reasoning_effort': effort}
         temp = float(globals().get('AI_REVIEW_TEMPERATURE', 0.25)) if temperature is None else temperature
         tp = float(globals().get('AI_REVIEW_TOP_P', 0.95)) if top_p is None else top_p
-        max_toks = min(2400, max(768, 640 + 160 * len(items))) if compact else 3200
+        if effort == 'medium':
+            max_toks = min(3200, max(1280, 1152 + 220 * len(items))) if compact else 3600
+        else:
+            max_toks = min(2400, max(768, 640 + 160 * len(items))) if compact else 3200
     else:
         chat_kwargs = {'enable_thinking': False}
         temp = 0.15 if temperature is None else temperature
@@ -3865,7 +3880,7 @@ def llm_review_batch(
 
     grammar_err_re = re.compile(r'grammar|schema|think|reason|json', re.I)
     context_err_re = re.compile(r'context|maximum|length|tokens|max_tokens', re.I)
-    backoffs = (2, 5, 10)
+    backoffs = (3,)
     resp = None
     for attempt in range(len(backoffs) + 1):
         if _STOP_EVENT.is_set():
@@ -3878,7 +3893,7 @@ def llm_review_batch(
                 with meter.lock:
                     meter.calls += 1
             resp = _get_http_session().post(
-                endpoint_url + '/v1/chat/completions', headers=req_headers, timeout=(10, 600), json=payload
+                endpoint_url + '/v1/chat/completions', headers=req_headers, timeout=(10, 180), json=payload
             )
             if _STOP_EVENT.is_set():
                 raise KeyboardInterrupt('审校任务已中断，已关闭在途连接')
@@ -4162,6 +4177,7 @@ def run_ai_review(
     repak_bin: Path | None = None,
     tqdm_cls=None,
     prepared_review=None,
+    stage_label: str = 'AI 二审校对',
 ) -> dict:
     """Opt-in Pass-2 AI Critic Review: inspects existing translations in context and fixes semantic/contextual errors safely."""
     r_scope = review_scope or globals().get('AI_REVIEW_SCOPE', 'risky')
@@ -4176,7 +4192,7 @@ def run_ai_review(
                and globals().get('RESPONSE_FORMAT_MODE', 'llama.cpp') == 'llama.cpp'
                and 'gemma-4-31b' in model_name.lower())
     if compact and batch_rows is None:
-        max_fast_batch = 10
+        max_fast_batch = 12 if not r_thinking_on else 10
         r_batch = max(1, min(max_fast_batch, int(globals().get('GEMMA_REVIEW_BATCH_ROWS', max_fast_batch))))
     r_skip = bool(globals().get('AI_REVIEW_SKIP_DONE', True) if skip_done is None else skip_done)
     effective_reuse = bool(globals().get('REUSE_DRIVE_TM', True)) if reuse_drive_tm is None else reuse_drive_tm
@@ -4197,7 +4213,7 @@ def run_ai_review(
     else:
         plan, candidates, hints_by_sid, drift_map = prepared_review
     print(
-        f'[AI二审启动] model={model_name} | scope={r_scope} | thinking={r_effort if r_thinking_on else "off"} | '
+        f'[{stage_label}启动] model={model_name} | scope={r_scope} | thinking={r_effort if r_thinking_on else "off"} | '
         f'batch={r_batch} | slots={active_slots} | compact={compact} | 待审校 {len(candidates):,} 条 (地名统一提醒 {len(drift_map):,} 条)...'
     )
 
@@ -4396,7 +4412,7 @@ def run_ai_review(
                     _rev_worker,
                     sum(len(b) for b in rem_batches),
                     active_slots,
-                    'AI 二审校对',
+                    stage_label,
                     tqdm_cls=tqdm_cls,
                 )
         finally:
@@ -4416,17 +4432,52 @@ def run_ai_review(
     return {'reviewed': reviewed_total, 'pending':len(candidates)-reviewed_total, 'fixed': len(changes), 'changes': changes, 'station_drift_count': len(drift_map), 'changes_csv': changes_csv}
 
 
+def partition_review_tiers(
+    ids: list[str],
+    strings: dict,
+    item_meta: dict,
+    *,
+    min_chars: int = 80,
+    min_words: int = 12,
+) -> tuple[list[str], list[str]]:
+    """Split AI review candidates into Tier 0 (fast no-thinking checks) and Tier 1 (low-thinking complex logic sentences)."""
+    tier0_fast: list[str] = []
+    tier1_think: list[str] = []
+    for wid in ids:
+        sid = item_meta[wid][0] if wid in item_meta else wid
+        rec = strings.get(sid)
+        if not rec:
+            tier0_fast.append(wid)
+            continue
+        src = rec['s']
+        rec_role = rec.get('role') or infer_text_role(src, rec.get('slot', ''), rec.get('ns', ''))
+        word_cnt = len(re.findall(r'[A-Za-z]{2,}', src))
+        is_complex_long = (
+            rec_role not in ('cab_ui', 'timetable')
+            and not is_boilerplate_drive_service_desc(src)
+            and len(src) >= min_chars
+            and word_cnt >= min_words
+        )
+        if is_complex_long:
+            tier1_think.append(wid)
+        else:
+            tier0_fast.append(wid)
+    return tier0_fast, tier1_think
+
+
 def select_long_prose_polish_candidates(
     plan: dict,
     strings: dict,
     *,
     min_chars: int = 80,
     min_words: int = 12,
+    general_min_chars: int | None = None,
+    general_min_words: int | None = None,
     skip_done: bool = True,
     done_path: Path | None = None,
     review_run=None,
 ) -> list[str]:
-    """Select resolved long-form prose items (lore/dialogue/objective/general) for dedicated anti-translationese polish."""
+    """Select resolved long-form prose items for Tier 2 medium-thinking anti-translationese polish."""
     p_done_path = done_path or globals().get('AI_POLISH_DONE_PATH') or (LIB_DIR / 'ai_polish_done.jsonl')
     done_set = load_review_done(p_done_path, review_run) if skip_done else set()
 
@@ -4448,12 +4499,14 @@ def select_long_prose_polish_candidates(
         if wid == sid and plan.get('resolved_layers', {}).get(sid) in ('manual_override', 'curated_override', 'track_assembled', 'formation_composed'):
             continue
         src = strings[sid]['s']
-        if len(src) < min_chars or len(re.findall(r'[A-Za-z]{2,}', src)) < min_words:
-            continue
         if decompose_service(src) is not None or is_boilerplate_drive_service_desc(src):
             continue
         rec_role = strings[sid].get('role') or infer_text_role(src, strings[sid].get('slot', ''), strings[sid].get('ns', ''))
         if rec_role in ('cab_ui', 'timetable'):
+            continue
+        req_c = min_chars if rec_role in ('lore', 'dialogue') or general_min_chars is None else general_min_chars
+        req_w = min_words if rec_role in ('lore', 'dialogue') or general_min_words is None else general_min_words
+        if len(src) < req_c or len(re.findall(r'[A-Za-z]{2,}', src)) < req_w:
             continue
         if skip_done and ((tm_k, text_sha16(cur)) in done_set or (not _route_mode() and wid == sid and (sid, text_sha16(cur)) in done_set)):
             continue
@@ -4498,7 +4551,7 @@ def run_long_prose_polish(
     p_batch = max(1, min(6, int(globals().get('LONG_PROSE_BATCH_ROWS', 5) if batch_rows is None else batch_rows)))
     p_temp = float(globals().get('LONG_PROSE_TEMPERATURE', 0.35) if temperature is None else temperature)
     p_effort = (
-        reasoning_effort if reasoning_effort is not None else str(globals().get('AI_REVIEW_REASONING_EFFORT', 'low'))
+        reasoning_effort if reasoning_effort is not None else str(globals().get('LONG_PROSE_REASONING_EFFORT', globals().get('AI_REVIEW_REASONING_EFFORT', 'medium')))
     ).strip().lower()
     p_thinking_on = p_effort not in ('off', '', 'none', 'false')
     p_skip = bool(globals().get('LONG_PROSE_SKIP_DONE', True) if skip_done is None else skip_done)
@@ -5197,6 +5250,10 @@ def run_secondary_review(data, progress):
         print('已关闭模型二审与长段润色。')
         return
     reset_stop_signal()
+    tiered = bool(globals().get('AI_REVIEW_TIERED', True))
+    gen_min_c = int(globals().get('LONG_PROSE_GENERAL_MIN_CHARS', 140)) if tiered else None
+    gen_min_w = int(globals().get('LONG_PROSE_GENERAL_MIN_WORDS', 22)) if tiered else None
+
     plan = compute_work_plan(*data, reuse_drive_tm=REUSE_DRIVE_TM, auto_heal_drive_tm=True,
                              run_tag=RUN_TAG, session_id=SESSION_ID)
     ids, hints, drifts = (
@@ -5211,6 +5268,8 @@ def run_secondary_review(data, progress):
             plan, data[0],
             min_chars=int(globals().get('LONG_PROSE_MIN_CHARS', 80)),
             min_words=int(globals().get('LONG_PROSE_MIN_WORDS', 12)),
+            general_min_chars=gen_min_c,
+            general_min_words=gen_min_w,
             skip_done=bool(globals().get('LONG_PROSE_SKIP_DONE', True)),
             done_path=globals().get('AI_POLISH_DONE_PATH') or (LIB_DIR / 'ai_polish_done.jsonl'),
             review_run=RUN_TAG,
@@ -5221,51 +5280,136 @@ def run_secondary_review(data, progress):
         print('本批没有待审或待润色条目，跳过审校模型下载。')
         return
     critic = AI_REVIEW_MODEL if AI_REVIEW_MODEL not in ('same', '') else MODEL
-    print(f'待审 {len(ids):,} 条 | 待长段润色 {len(polish_ids):,} 条 | {critic}')
-    if globals().get('serving_model') != critic or globals().get('server') is None or server.poll() is not None:
+
+    def _rev_slots():
         _forced_rev = globals().get('FORCED_REVIEW_SLOTS_CAP')
-        slots = (
-            int(_forced_rev)
-            if _forced_rev is not None
-            else (
-                None
-                if (critic == 'gemma4-31b' and globals().get('ACTIVE_GPU_TIER') in ('G4', 'A100'))
-                else (globals().get('GEMMA_REVIEW_SLOTS', 6) if critic == 'gemma4-31b' else None)
-            )
+        if _forced_rev is not None:
+            return int(_forced_rev)
+        if critic == 'gemma4-31b' and globals().get('ACTIVE_GPU_TIER') in ('G4', 'A100'):
+            return None
+        return globals().get('GEMMA_REVIEW_SLOTS', 6) if critic == 'gemma4-31b' else None
+
+    def _ensure_critic_server(effort: str, budget: int | None = None):
+        global chosen, active_slots
+        want_thinking = str(effort).strip().lower() not in ('off', '', 'none', 'false')
+        cur_mode = globals().get('_SERVING_REVIEW_THINKING')
+        need_restart = (
+            globals().get('serving_model') != critic
+            or globals().get('server') is None
+            or server.poll() is not None
+            or (tiered and cur_mode != (want_thinking, budget if want_thinking else 0))
         )
-        chosen, active_slots = start_llama_server(critic, parallel_slots=slots, reasoning_effort=AI_REVIEW_REASONING_EFFORT)
-    res = None
-    with InferenceMeter():
-        if ids:
-            res = run_ai_review(
-                *data, endpoint_url=base_url, model_name=chosen, req_headers=headers,
-                active_slots=active_slots, reuse_drive_tm=REUSE_DRIVE_TM,
-                run_tag=RUN_TAG, session_id=SESSION_ID, tqdm_cls=progress,
-                prepared_review=(plan, ids, hints, drifts),
+        if need_restart:
+            chosen, active_slots = start_llama_server(
+                critic, parallel_slots=_rev_slots(), reasoning_effort=effort, reasoning_budget=budget
             )
-        if polish_enabled:
-            # Recompute work plan if Pass-2 review made changes so polish sees the latest translations
-            if res and res.get('fixed'):
-                plan = compute_work_plan(*data, reuse_drive_tm=REUSE_DRIVE_TM, auto_heal_drive_tm=True,
-                                         run_tag=RUN_TAG, session_id=SESSION_ID)
-                polish_ids = select_long_prose_polish_candidates(
-                    plan, data[0],
-                    min_chars=int(globals().get('LONG_PROSE_MIN_CHARS', 80)),
-                    min_words=int(globals().get('LONG_PROSE_MIN_WORDS', 12)),
-                    skip_done=bool(globals().get('LONG_PROSE_SKIP_DONE', True)),
-                    done_path=globals().get('AI_POLISH_DONE_PATH') or (LIB_DIR / 'ai_polish_done.jsonl'),
-                    review_run=RUN_TAG,
-                )
-            if polish_ids:
-                polish_res = run_long_prose_polish(
+            globals()['_SERVING_REVIEW_THINKING'] = (want_thinking, budget if want_thinking else 0)
+
+    if not tiered:
+        print(f'待审 {len(ids):,} 条 | 待长段润色 {len(polish_ids):,} 条 | {critic}')
+        _ensure_critic_server(AI_REVIEW_REASONING_EFFORT, int(globals().get('AI_REVIEW_REASONING_BUDGET', 512)))
+        res = None
+        with InferenceMeter():
+            if ids:
+                res = run_ai_review(
                     *data, endpoint_url=base_url, model_name=chosen, req_headers=headers,
                     active_slots=active_slots, reuse_drive_tm=REUSE_DRIVE_TM,
                     run_tag=RUN_TAG, session_id=SESSION_ID, tqdm_cls=progress,
-                    prepared_polish=(plan, polish_ids),
+                    prepared_review=(plan, ids, hints, drifts),
                 )
-                if res is None:
-                    res = {'reviewed': 0, 'pending': 0, 'fixed': 0, 'changes': [], 'station_drift_count': 0}
-                res['polish'] = polish_res
+            if polish_enabled and polish_ids:
+                if res and res.get('fixed'):
+                    plan = compute_work_plan(*data, reuse_drive_tm=REUSE_DRIVE_TM, auto_heal_drive_tm=True,
+                                             run_tag=RUN_TAG, session_id=SESSION_ID)
+                    polish_ids = select_long_prose_polish_candidates(
+                        plan, data[0],
+                        min_chars=int(globals().get('LONG_PROSE_MIN_CHARS', 80)),
+                        min_words=int(globals().get('LONG_PROSE_MIN_WORDS', 12)),
+                        skip_done=bool(globals().get('LONG_PROSE_SKIP_DONE', True)),
+                        done_path=globals().get('AI_POLISH_DONE_PATH') or (LIB_DIR / 'ai_polish_done.jsonl'),
+                        review_run=RUN_TAG,
+                    )
+                if polish_ids:
+                    polish_res = run_long_prose_polish(
+                        *data, endpoint_url=base_url, model_name=chosen, req_headers=headers,
+                        active_slots=active_slots, reuse_drive_tm=REUSE_DRIVE_TM,
+                        run_tag=RUN_TAG, session_id=SESSION_ID, tqdm_cls=progress,
+                        prepared_polish=(plan, polish_ids),
+                    )
+                    if res is None:
+                        res = {'reviewed': 0, 'pending': 0, 'fixed': 0, 'changes': [], 'station_drift_count': 0}
+                    res['polish'] = polish_res
+        return res
+
+    # --- 三级分层二审：Tier 0 (off) -> Tier 1 (low) + Tier 2 (medium) ---
+    tier0_ids, tier1_ids = partition_review_tiers(
+        ids, data[0], plan.get('item_meta', {}),
+        min_chars=int(globals().get('AI_REVIEW_TIER1_MIN_CHARS', 80)),
+        min_words=int(globals().get('AI_REVIEW_TIER1_MIN_WORDS', 12)),
+    )
+    print(
+        f'[分层二审队列] Tier0(免思考极速审) {len(tier0_ids):,} 条 | '
+        f'Tier1(轻度思考逻辑审) {len(tier1_ids):,} 条 | '
+        f'Tier2(中度思考长段精润) {len(polish_ids):,} 条 | 模型={critic}'
+    )
+    res = {'reviewed': 0, 'pending': 0, 'fixed': 0, 'changes': [], 'station_drift_count': len(drifts)}
+    with InferenceMeter():
+        if tier0_ids:
+            _ensure_critic_server('off', 0)
+            r0 = run_ai_review(
+                *data, endpoint_url=base_url, model_name=chosen, req_headers=headers,
+                active_slots=active_slots, batch_rows=12, reasoning_effort='off',
+                reuse_drive_tm=REUSE_DRIVE_TM, run_tag=RUN_TAG, session_id=SESSION_ID,
+                tqdm_cls=progress, prepared_review=(plan, tier0_ids, hints, drifts),
+                stage_label='AI 二审 Tier0(免思考)',
+            )
+            if isinstance(r0, dict):
+                res['reviewed'] += r0.get('reviewed', 0)
+                res['pending'] += r0.get('pending', 0)
+                res['fixed'] += r0.get('fixed', 0)
+                res['changes'].extend(r0.get('changes', []))
+            res['tier0'] = r0
+
+        if tier1_ids or (polish_enabled and polish_ids):
+            p_effort = str(globals().get('LONG_PROSE_REASONING_EFFORT', 'medium')).strip().lower()
+            p_budget = int(globals().get('LONG_PROSE_REASONING_BUDGET', 1024))
+            _ensure_critic_server(p_effort if p_effort not in ('off', '', 'none', 'false') else 'low', p_budget)
+            if tier1_ids:
+                r1 = run_ai_review(
+                    *data, endpoint_url=base_url, model_name=chosen, req_headers=headers,
+                    active_slots=active_slots, batch_rows=6, reasoning_effort='low',
+                    reuse_drive_tm=REUSE_DRIVE_TM, run_tag=RUN_TAG, session_id=SESSION_ID,
+                    tqdm_cls=progress, prepared_review=(plan, tier1_ids, hints, drifts),
+                    stage_label='AI 二审 Tier1(轻度思考)',
+                )
+                if isinstance(r1, dict):
+                    res['reviewed'] += r1.get('reviewed', 0)
+                    res['pending'] += r1.get('pending', 0)
+                    res['fixed'] += r1.get('fixed', 0)
+                    res['changes'].extend(r1.get('changes', []))
+                res['tier1'] = r1
+            if polish_enabled:
+                if res.get('fixed'):
+                    plan = compute_work_plan(*data, reuse_drive_tm=REUSE_DRIVE_TM, auto_heal_drive_tm=True,
+                                             run_tag=RUN_TAG, session_id=SESSION_ID)
+                    polish_ids = select_long_prose_polish_candidates(
+                        plan, data[0],
+                        min_chars=int(globals().get('LONG_PROSE_MIN_CHARS', 80)),
+                        min_words=int(globals().get('LONG_PROSE_MIN_WORDS', 12)),
+                        general_min_chars=gen_min_c,
+                        general_min_words=gen_min_w,
+                        skip_done=bool(globals().get('LONG_PROSE_SKIP_DONE', True)),
+                        done_path=globals().get('AI_POLISH_DONE_PATH') or (LIB_DIR / 'ai_polish_done.jsonl'),
+                        review_run=RUN_TAG,
+                    )
+                if polish_ids:
+                    polish_res = run_long_prose_polish(
+                        *data, endpoint_url=base_url, model_name=chosen, req_headers=headers,
+                        active_slots=active_slots, reasoning_effort=p_effort,
+                        reuse_drive_tm=REUSE_DRIVE_TM, run_tag=RUN_TAG, session_id=SESSION_ID,
+                        tqdm_cls=progress, prepared_polish=(plan, polish_ids),
+                    )
+                    res['polish'] = polish_res
     return res
 
 
