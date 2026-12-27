@@ -2354,6 +2354,9 @@ _LEGACY_ZH_GLOBAL_EXACT = {
     '转轨': '调车',
     'UIC 耦合器配置变更': 'UIC 车钩配置变更',
     '切杆': '提钩杆',
+    'ECML DR Class 47': '东海岸干线 DR Class 47 机车',
+    'ECML DR MK1 BSO (BSO)': '东海岸干线 DR MK1 BSO 车厢',
+    'ECML DR MK1 TSO (TSO)': '东海岸干线 DR MK1 TSO 车厢',
 }
 
 _LEGACY_ZH_GLOBAL_SUBS: tuple[tuple[str, str], ...] = (
@@ -2387,6 +2390,27 @@ _LEGACY_ZH_GLOBAL_SUBS: tuple[tuple[str, str], ...] = (
     ('“运输服务 30%”', '“常用制动 30%”'),
     ('”运输服务 30%"', '“常用制动 30%”'),
     ('返程前需要加注燃料,', '返程前需要加注燃料，'),
+    ('泰晤士支线', '泰晤士河谷支线'),
+    ('贝克街线', '贝克卢线'),
+    ('伦敦维多利亚站到布莱顿站', '伦敦维多利亚站—布莱顿站'),
+)
+
+_LEGACY_ZH_ROUTE_TITLE_SUBS: tuple[tuple[str, str], ...] = (
+    ('克鲁至米尔顿凯恩斯', '克鲁—米尔顿凯恩斯'),
+    ('伯明翰新街至克鲁', '伯明翰新街—克鲁'),
+    ('伯明翰至克鲁', '伯明翰—克鲁'),
+    ('伦敦尤斯顿至米尔顿凯恩斯', '伦敦尤斯顿—米尔顿凯恩斯'),
+    ('伦敦尤斯顿到米尔顿凯恩斯', '伦敦尤斯顿—米尔顿凯恩斯'),
+    ('克鲁至普雷斯顿', '克鲁—普雷斯顿'),
+    ('普雷斯顿至克鲁', '普雷斯顿—克鲁'),
+    ('普雷斯顿至卡莱尔', '普雷斯顿—卡莱尔'),
+    ('纽伦堡至维尔茨堡', '纽伦堡—维尔茨堡'),
+    ('德累斯顿至莱比锡', '德累斯顿—莱比锡'),
+    ('美因茨 - 科布伦茨', '美因茨—科布伦茨'),
+    ('纽约与霍博肯 - 多佛', '纽约与霍博肯—多佛'),
+    ('纽伦堡 - 因戈尔施塔特', '纽伦堡—因戈尔施塔特'),
+    ('纽约 - 斯坦福德', '纽约—斯坦福德'),
+    ('韦尔斯 - 阿尔姆河谷格林瑙', '韦尔斯—阿尔姆河谷格林瑙'),
 )
 
 _GWRHST_NOTCH_RE = re.compile(r'^(\d+\.)节点\s*(\d+)$')
@@ -2465,12 +2489,16 @@ def _normalize_timetable_connectors(s: str) -> str:
 
 def sanitize_legacy_zh(text: str, pak_name: str = '') -> str:
     """Deterministically clean verified Dovetail legacy official ZH defects and NBSP artifacts."""
-    if not isinstance(text, str) or not text or not HAN.search(text):
+    if not isinstance(text, str) or not text:
         return text
     s = text.replace('\u00a0', ' ')
     stripped = s.strip()
     lead = s[:len(s) - len(s.lstrip())]
     trail = s[len(s.rstrip()):] if len(s) != len(s.rstrip()) else ''
+    if stripped in _LEGACY_ZH_GLOBAL_EXACT:
+        return f'{lead}{_LEGACY_ZH_GLOBAL_EXACT[stripped]}{trail}'
+    if not HAN.search(s):
+        return text
     m_notch = _GWRHST_NOTCH_RE.match(stripped)
     if m_notch:
         return f'{lead}{m_notch.group(1)}档位 {m_notch.group(2)}{trail}'
@@ -2482,11 +2510,13 @@ def sanitize_legacy_zh(text: str, pak_name: str = '') -> str:
             if old in s:
                 s = s.replace(old, new)
         stripped = s.strip()
-    if stripped in _LEGACY_ZH_GLOBAL_EXACT:
-        return f'{lead}{_LEGACY_ZH_GLOBAL_EXACT[stripped]}{trail}'
     if stripped.startswith('入口 - '):
         s = f'{lead}地图边界 - {stripped[5:]}{trail}'
     for old, new in _LEGACY_ZH_GLOBAL_SUBS:
         if old in s:
             s = s.replace(old, new)
+    if len(stripped) <= 55 and '。' not in stripped and '，' not in stripped:
+        for old, new in _LEGACY_ZH_ROUTE_TITLE_SUBS:
+            if old in s:
+                s = s.replace(old, new)
     return _normalize_timetable_connectors(s)

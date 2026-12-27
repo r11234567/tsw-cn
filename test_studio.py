@@ -3640,6 +3640,13 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(text_ops.sanitize_legacy_zh('3S01 RHTT 十月至十二月', 'CreweManchester'), '3S01 RHTT 十月至十二月')
         self.assertEqual(text_ops.sanitize_legacy_zh('BSE O - 缓解', 'Liberec_StaraPaka'), 'BSE O - 缓解')
         self.assertEqual(text_ops.sanitize_legacy_zh('1P23 列车到达雷丁后换端。', 'TSW2PaddingtonReading'), '1P23 列车到达雷丁后换端。')
+        # Route title connector normalization + Thames Valley / Bakerloo / ECML DR fixes (with prose guard)
+        self.assertEqual(text_ops.sanitize_legacy_zh('西海岸干线：克鲁至米尔顿凯恩斯', 'WCMLTrentValley'), '西海岸干线：克鲁—米尔顿凯恩斯')
+        self.assertEqual(text_ops.sanitize_legacy_zh('左莱茵河线：美因茨 - 科布伦茨', 'LeftRhine'), '左莱茵河线：美因茨—科布伦茨')
+        self.assertEqual(text_ops.sanitize_legacy_zh('欢迎来到泰晤士支线', 'IT_ThamesBranches_Gameplay'), '欢迎来到泰晤士河谷支线')
+        self.assertEqual(text_ops.sanitize_legacy_zh('伦敦地铁 - 贝克街线', 'SHG_CL-I_Gameplay'), '伦敦地铁 - 贝克卢线')
+        self.assertEqual(text_ops.sanitize_legacy_zh('ECML DR Class 47', 'LE_BR_Class47'), '东海岸干线 DR Class 47 机车')
+        self.assertEqual(text_ops.sanitize_legacy_zh('驾驶这趟客运列车从普雷斯顿至卡莱尔。', 'WCMLPresCar'), '驾驶这趟客运列车从普雷斯顿至卡莱尔。')
 
         # 4) Domain bad rules guard regressions
         self.assertIn('domain_mistranslation', text_ops.hard_rejection_reasons('Junction', '接线盒'))
