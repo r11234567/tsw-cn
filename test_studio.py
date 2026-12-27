@@ -1315,7 +1315,7 @@ class StudioTests(unittest.TestCase):
             self.assertEqual(exact_map['Class 90 DB Blue Light Engine'], '德铁蓝色涂装 Class 90 电力机车（单机）')
             self.assertEqual(exact_map['Class 165 GWR'], '大西铁路 Class 165 动车组')
             self.assertEqual(exact_map['Cross City'], '伯明翰跨城线')
-            self.assertEqual(exact_map['WCML: Crewe to Milton Keynes'], '西海岸干线：克鲁至米尔顿凯恩斯')
+            self.assertEqual(exact_map['WCML: Crewe to Milton Keynes'], '西海岸干线：克鲁—米尔顿凯恩斯')
             self.assertEqual(exact_map['CD 750 Green'], '捷克铁路绿色涂装 750 型机车')
 
             s_c70 = 'Class 70 FL'
