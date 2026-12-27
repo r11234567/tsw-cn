@@ -140,14 +140,16 @@ def audit_paks(
                     'issues': 'missing_table', 'source': '', 'zh': '', 'hint': '缺少 .locres 表',
                 })
                 continue
-            for key, h, literal, sid in tbl_meta['entries']:
+            for entry_row in tbl_meta['entries']:
+                key, h, literal, sid = entry_row[:4]
                 inspect_entry('DLC', tbl_meta['pak'], dlc_map, slot, key, h, sid, literal)
 
     if mods_pak:
         additions_slot = qa_check.detect_mod_additions_slot(mod_map, mod_tables, dlc_tables)
         for mod_name, mod_data in mod_tables.get('mods', {}).items():
             for slot, rows in mod_data.get('native_tables', {}).items():
-                for key, h, literal, sid in rows:
+                for entry_row in rows:
+                    key, h, literal, sid = entry_row[:4]
                     inspect_entry('MOD', mod_name, mod_map, slot, key, h, sid, literal)
             for key, h, sid in mod_data.get('core_additions', []):
                 inspect_entry('MOD', mod_name, mod_map, additions_slot, key, h, sid, None)

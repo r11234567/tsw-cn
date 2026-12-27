@@ -16,7 +16,7 @@ TOKEN = re.compile(
     r'</?[A-Za-z][^<>\r\n]*>|'
     r'&(?:[A-Za-z]+|#\d+|#x[0-9A-Fa-f]+);|'
     r'\\[nrt]|'
-    r'%%|%(?:\d+\$)?[-+#0 ]*\d*(?:\.\d+)?[sdifux]|'
+    r'%%|(?<!\d)%(?:\d+\$)?[-+#0 ]*\d*(?:\.\d+)?[sdifux](?![A-Za-z])|'
     r'\r\n|\r|\n|\t'
 )
 
@@ -1138,6 +1138,54 @@ def find_station_consistency_issues(
     return issues
 
 
+_STATION_FACILITY_HINT_RE = re.compile(
+    r'\b(?:reversing\s+siding|siding|sidings|loop|portal|turnback|stabling|headshunt|wash\s+plant|fuelling\s+point|depot|yard)\b',
+    re.I,
+)
+_STATION_ALLOWED_LATIN_RE = re.compile(r'\b(?:Hbf|Bf|ICE|RER|TGV|DB|BR|JR|UK|US|S-Bahn|U-Bahn|P\d+|Pl\.?\s*\d+)\b', re.I)
+
+
+def assess_station_confidence(
+    en: str,
+    zh: str,
+    *,
+    verified_by_wiki: bool = False,
+    in_locked_dict: bool = False,
+    wiki_checked: bool = False,
+) -> tuple[str, list[str]]:
+    """Score a Stage-1 auto-translated station/endpoint as ('high'|'medium'|'low', reasons)."""
+    if in_locked_dict:
+        return 'high', []
+    en_s = (en or '').strip()
+    zh_s = (zh or '').strip()
+    reasons: list[str] = []
+    han_chars = HAN.findall(zh_s)
+    en_words = re.findall(r'[A-Za-zÀ-ÖØ-öø-ÿ]+', en_s)
+
+    if _STATION_FACILITY_HINT_RE.search(en_s):
+        reasons.append('facility_not_station')
+    if len(en_words) == 1:
+        if len(en_words[0]) >= 5 and len(han_chars) < 2:
+            reasons.append('too_short_zh')
+        elif len(en_words[0]) <= 8 and len(han_chars) >= 6:
+            reasons.append('length_mismatch')
+    elif len(en_words) >= 2 and len(han_chars) < 2:
+        reasons.append('too_short_zh')
+
+    zh_no_allowed = _STATION_ALLOWED_LATIN_RE.sub('', zh_s)
+    if re.search(r'[A-Za-z]{2,}', zh_no_allowed):
+        reasons.append('leftover_latin')
+    if wiki_checked and not verified_by_wiki:
+        reasons.append('wiki_unverified')
+
+    hard_flags = {'too_short_zh', 'length_mismatch', 'leftover_latin'}
+    if any(r in hard_flags for r in reasons) or ('wiki_unverified' in reasons and 'facility_not_station' in reasons):
+        return 'low', reasons
+    if reasons:
+        return 'medium', reasons
+    return 'high', []
+
+
 def has_model_artifact(target: str) -> bool:
     return bool(isinstance(target, str) and _ARTIFACT_RE.search(target))
 
@@ -2110,6 +2158,90 @@ def _non_code_latin_words(text: str) -> list[str]:
     return out
 
 
+_REVIEW_POLARITY_PAIRS: tuple[tuple[str, re.Pattern, re.Pattern, re.Pattern, re.Pattern], ...] = (
+    (
+        'release_apply',
+        re.compile(r'\b(?:release|releasing|released)\b', re.I),
+        re.compile(r'缓解|释放|松开|解除'),
+        re.compile(r'\b(?:apply|applying|applied)\b', re.I),
+        re.compile(r'施加|施闸'),
+    ),
+    (
+        'forward_reverse',
+        re.compile(r'\b(?:forward|forwards)\b', re.I),
+        re.compile(r'前进|向前'),
+        re.compile(r'\b(?:reverse|backward|backwards)\b', re.I),
+        re.compile(r'后退|向后|倒车'),
+    ),
+    (
+        'raise_lower',
+        re.compile(r'\b(?:raise|raising|raised|pan\s+up)\b', re.I),
+        re.compile(r'升起|升弓|抬起|上升|升高'),
+        re.compile(r'\b(?:lower|lowering|lowered|pan\s+down)\b', re.I),
+        re.compile(r'降下|降弓|放下|下降|降低'),
+    ),
+    (
+        'open_close',
+        re.compile(r'\b(?:open|opening|opened)\b', re.I),
+        re.compile(r'断开|打开|开门|开启'),
+        re.compile(r'\b(?:close|closing|closed)\b', re.I),
+        re.compile(r'合上|闭合|关闭|关门'),
+    ),
+    (
+        'left_right',
+        re.compile(r'\bleft\b', re.I),
+        re.compile(r'左'),
+        re.compile(r'(?<!all )\bright\b(?!\s+(?:now|away|here|there|back|in|on|at|to)\b)', re.I),
+        re.compile(r'右'),
+    ),
+    (
+        'increase_decrease',
+        re.compile(r'\b(?:increase|increasing|increased)\b', re.I),
+        re.compile(r'增加|上调|提高|增大|加大|升高'),
+        re.compile(r'\b(?:decrease|decreasing|decreased|reduce|reducing|reduced)\b', re.I),
+        re.compile(r'减小|下调|降低|减少|下降'),
+    ),
+    (
+        'activate_deactivate',
+        re.compile(r'\b(?:activate|activating|activated|enable|enabling|enabled|turn\s+on|switch\s+on|power\s+on)\b', re.I),
+        re.compile(r'激活|启用|开启|打开|接通'),
+        re.compile(r'\b(?:deactivate|deactivating|deactivated|disable|disabling|disabled|turn\s+off|switch\s+off|power\s+off)\b', re.I),
+        re.compile(r'停用|禁用|关闭|断开|切除'),
+    ),
+    (
+        'isolate_unisolate',
+        re.compile(r'\b(?:isolate|isolating|isolated|cut\s+out)\b', re.I),
+        re.compile(r'隔离|切除'),
+        re.compile(r'\b(?:unisolate|un-isolate|cut\s+in)\b', re.I),
+        re.compile(r'解除隔离|恢复|投入'),
+    ),
+    (
+        'couple_uncouple',
+        re.compile(r'\b(?:couple|coupling|coupled)\b', re.I),
+        re.compile(r'连挂|挂钩'),
+        re.compile(r'\b(?:uncouple|uncoupling|uncoupled)\b', re.I),
+        re.compile(r'解挂|摘钩|解钩'),
+    ),
+)
+_REVIEW_EN_NEG_RE = re.compile(
+    r"\b(?:not|never|don't|do\s+not|doesn't|does\s+not|didn't|did\s+not|cannot|can't|couldn't|won't|wouldn't|shouldn't|must\s+not|mustn't|without|no\s+longer)\b",
+    re.I,
+)
+_REVIEW_EN_NEG_BROAD_RE = re.compile(
+    r"\b(?:no|none|neither|nor|n't|fail|failed|unable|prohibit|forbid|avoid|prevent|stop|off|empty|zero)\b",
+    re.I,
+)
+_REVIEW_ZH_NEG_RE = re.compile(r'不|未|勿|严禁|不得|不要|无|没有|并非|尚未|切勿|禁止|别')
+_REVIEW_ZH_PROHIBIT_RE = re.compile(r'严禁|不得|不要|不可|切勿|禁止')
+_REVIEW_NUM_RE = re.compile(r'(?<![A-Za-z0-9_.\-])\d+(?:\.\d+)?(?![A-Za-z0-9_.])')
+_REVIEW_UNIT_LOCKS: tuple[tuple[str, re.Pattern, re.Pattern, tuple[re.Pattern, re.Pattern]], ...] = (
+    ('mph_vs_kmh', re.compile(r'\bmph\b', re.I), re.compile(r'英里/小时|mph', re.I), (re.compile(r'\b(?:km/h|kmh|kph)\b', re.I), re.compile(r'公里/小时|千米/小时|km/h|kph', re.I))),
+    ('kmh_vs_mph', re.compile(r'\b(?:km/h|kmh|kph)\b', re.I), re.compile(r'公里/小时|千米/小时|km/h|kph', re.I), (re.compile(r'\bmph\b', re.I), re.compile(r'英里/小时|mph', re.I))),
+    ('bar_vs_psi', re.compile(r'\bbar\b', re.I), re.compile(r'巴|bar', re.I), (re.compile(r'\bpsi\b', re.I), re.compile(r'psi|磅/平方英寸', re.I))),
+    ('psi_vs_bar', re.compile(r'\bpsi\b', re.I), re.compile(r'psi|磅/平方英寸', re.I), (re.compile(r'\bbar\b', re.I), re.compile(r'巴|bar', re.I))),
+)
+
+
 def review_regression_reasons(
     source: str,
     old_zh: str,
@@ -2168,6 +2300,36 @@ def review_regression_reasons(
         reasons.append('english_regression')
     if re.search(r'\bSummit\b', source) and re.search(r'\bSummit\b', new_zh):
         reasons.append('residual_summit_regressed')
+    # Hard deterministic operational polarity lock (replaces small-model self-verification)
+    for pol_name, en_a, zh_a, en_b, zh_b in _REVIEW_POLARITY_PAIRS:
+        has_a = bool(en_a.search(source))
+        has_b = bool(en_b.search(source))
+        if has_a and not has_b:
+            if zh_a.search(old_zh) and not zh_b.search(old_zh) and (zh_b.search(new_zh) or not zh_a.search(new_zh)):
+                reasons.append(f'polarity_flipped:{pol_name}')
+                break
+        elif has_b and not has_a:
+            if zh_b.search(old_zh) and not zh_a.search(old_zh) and (zh_a.search(new_zh) or not zh_b.search(new_zh)):
+                reasons.append(f'polarity_flipped:{pol_name}')
+                break
+    # Hard deterministic negation polarity lock
+    src_has_neg = bool(_REVIEW_EN_NEG_RE.search(source))
+    if src_has_neg and _REVIEW_ZH_NEG_RE.search(old_zh) and not _REVIEW_ZH_NEG_RE.search(new_zh):
+        reasons.append('negation_dropped')
+    elif not src_has_neg and not _REVIEW_EN_NEG_BROAD_RE.search(source) and not _REVIEW_ZH_PROHIBIT_RE.search(old_zh) and _REVIEW_ZH_PROHIBIT_RE.search(new_zh):
+        reasons.append('negation_hallucinated')
+    # Hard deterministic number & physical unit lock
+    src_nums = _REVIEW_NUM_RE.findall(source)
+    if src_nums:
+        old_nums = _REVIEW_NUM_RE.findall(old_zh)
+        new_nums = _REVIEW_NUM_RE.findall(new_zh)
+        if sorted(old_nums) == sorted(src_nums) and sorted(new_nums) != sorted(src_nums):
+            reasons.append('number_regressed')
+    for unit_name, en_u, zh_u, conflict_u in _REVIEW_UNIT_LOCKS:
+        if en_u.search(source) and not conflict_u[0].search(source):
+            if zh_u.search(old_zh) and not conflict_u[1].search(old_zh) and conflict_u[1].search(new_zh):
+                reasons.append(f'unit_regressed:{unit_name}')
+                break
     return reasons
 
 
@@ -2537,7 +2699,7 @@ _LEGACY_ZH_GLOBAL_RE, _LEGACY_ZH_GLOBAL_MAP = _compile_longest_match_sub(_LEGACY
 _LEGACY_ZH_BR204_RE, _LEGACY_ZH_BR204_MAP = _compile_longest_match_sub(_LEGACY_ZH_BR204_SUBS)
 
 _P1_STOPPED_SHORT_EN_RE = re.compile(r'\bstopped\s+short\s+of\b', re.I)
-_P1_STOPPED_SHORT_ZH_BAD_RE = re.compile(r'已在连挂范围内|范围内停车|过近|太近|在连挂距离内')
+_P1_STOPPED_SHORT_ZH_BAD_RE = re.compile(r'(?<![不未没非])(?<!没有)(?<!并非)(?<!尚未)已在连挂范围内|(?<![不未没非])(?<!没有)(?<!并非)(?<!尚未)在连挂距离内|范围内停车|过近|太近')
 _P1_CB_OPEN_EN_RE = re.compile(
     r'\bcircuit\s+breaker\b[^\n]{0,30}\b(?:open(?:ed|s|ing)?|is\s+open)\b'
     r'|\bopen(?:ed|s|ing)?\b[^\n]{0,20}\bcircuit\s+breaker\b',

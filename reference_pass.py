@@ -337,6 +337,11 @@ _WIKI_NOISE_RE = re.compile(
     r'fußball|sänger|schauspieler|fotbal|zpěvák|herec|chanteur|acteur)\b',
     re.I,
 )
+_WIKI_DISAMBIG_RE = re.compile(
+    r'\((?:disambiguation|begriffsklärung|homonymie|rozcestník|曖昧さ回避)\)'
+    r'|\b(?:may\s+refer\s+to|can\s+refer\s+to|steht\s+für|bezeichnet\s+folgende|désigne\s+notamment|může\s+označovat)\b',
+    re.I,
+)
 _REGION_WIKI = {
     'de_at': ('de', 'Eisenbahn'),
     'ch': ('de', 'Eisenbahn Schweiz'),
@@ -352,6 +357,89 @@ _UNTRUSTED_CTRL_RE = re.compile(
     r'<\|[^|<>]{1,32}\|?>|\[/?INST\]|</?(?:think|thought|system|user|assistant|wiki_context|recent_module_translations|start_of_turn|end_of_turn)[^>]*>',
     re.I,
 )
+DOSSIER_SCHEMA_VERSION = 2
+_COMMON_DIACRITIC_STOPWORDS = {
+    'über', 'für', 'zurück', 'prüfung', 'überwachung', 'führerstand', 'straße', 'größe', 'höhe',
+    'länge', 'nähe', 'während', 'können', 'müssen', 'drücken', 'öffnen', 'schließen', 'lösen',
+    'störung', 'türen', 'übergang', 'gültig', 'möglich', 'nächste', 'nächster', 'nächstes',
+    'später', 'früher', 'höher', 'größer', 'vollständig', 'zusätzlich', 'überbrückung',
+    'très', 'après', 'départ', 'arrêt', 'fermé', 'système', 'sécurité', 'électrique',
+    'vérifier', 'régulateur', 'accélération', 'décélération', 'numéro', 'général', 'spécial',
+}
+_GENERIC_FACILITY_PREFIX_STOP = {
+    'north', 'south', 'east', 'west', 'up', 'down', 'main', 'old', 'new', 'upper', 'lower',
+    'inner', 'outer', 'fast', 'slow', 'relief', 'goods', 'freight', 'passenger', 'carriage',
+    'loco', 'engine', 'train', 'branch', 'line', 'track', 'platform', 'central', 'high', 'low',
+}
+_PAK_SUFFIX_STRIP_RE = re.compile(
+    r'(?:[_-]+(?:route|gameplay|locomotive|loco|rollingstock|scenarios|timetable|audio|core|dlc|pack|v\d+))+$',
+    re.I,
+)
+_PAK_INTERNAL_PREFIX_RE = re.compile(
+    r'^[A-Z]{2,5}[_-]+(?=(?:DBB?|OBB|ÖBB|SBB|SNCF|BR|GWR|LNER|LMS|LIRR|NJ|CSX|UP|BNSF|NS|CN|CP|Amtrak|Class|ICE|TGV|Vectron|Taurus|Talent|Flirt|Desiro|Doppelstock|BR\d))',
+)
+_TITLE_GENERIC_STOP = {
+    'the', 'of', 'and', 'to', 'in', 'on', 'at', 'by', 'for', 'a', 'an', 'der', 'die', 'das', 'und',
+    'de', 'la', 'le', 'les', 'du', 'des', 'railway', 'railroad', 'rail', 'line', 'station', 'class',
+    'baureihe', 'bahnstrecke', 'bahnhof', 'gare', 'ligne', 'uk', 'us', 'british', 'deutsche', 'bahn',
+}
+
+
+def _clean_pak_query(pak: str) -> str:
+    """Strip internal DLC prefixes/suffixes and convert CamelCase/underscores to a clean railway/loco query."""
+    s = (pak or '').strip()
+    s = re.sub(r'^TS2Prototype-WindowsNoEditor-', '', s, flags=re.I)
+    s = _PAK_SUFFIX_STRIP_RE.sub('', s)
+    s = _PAK_INTERNAL_PREFIX_RE.sub('', s)
+    s = re.sub(r'^DBB[_-]', 'DB ', s)
+    s = re.sub(r'([A-Z]+)([A-Z][a-z])', r'\1 \2', s)
+    s = re.sub(r'([a-z])([A-Z])', r'\1 \2', s)
+    s = re.sub(r'([A-Za-z])(\d)', r'\1 \2', s)
+    s = re.sub(r'(?<=\d)[_-]\d+$', '', s)
+    s = re.sub(r'[_-]+', ' ', s)
+    return re.sub(r'\s+', ' ', s).strip()
+
+
+def _is_generic_facility_phrase(phrase: str) -> bool:
+    parts = [p.lower() for p in re.findall(r'[A-Za-z]+', phrase)]
+    if len(parts) <= 1:
+        return True
+    return all(p in _GENERIC_FACILITY_PREFIX_STOP for p in parts[:-1])
+
+
+def _norm_wiki_tokens(text: str) -> list[str]:
+    cleaned = re.sub(r'\([^)]*\)', ' ', (text or '').casefold())
+    return [t for t in re.findall(r'[a-z0-9äöüßáéíóúýčďěňřšťůžàâæçéèêëîïôœùûüÿ]+', cleaned) if len(t) >= 2 or t.isdigit()]
+
+
+def _title_matches_term(term: str, title: str, *, redirected_from: str = '') -> bool:
+    """Verify that a Wikipedia page title (or its redirect source) genuinely refers to the queried term."""
+    if not term or not title:
+        return False
+    t_norm = ' '.join(_norm_wiki_tokens(term))
+    ti_norm = ' '.join(_norm_wiki_tokens(title))
+    if not t_norm or not ti_norm:
+        return False
+    if t_norm == ti_norm or t_norm in ti_norm:
+        return True
+    if redirected_from:
+        r_norm = ' '.join(_norm_wiki_tokens(redirected_from))
+        if r_norm and (r_norm == t_norm or t_norm in r_norm):
+            return True
+    term_toks = _norm_wiki_tokens(term)
+    title_toks = set(_norm_wiki_tokens(title))
+    title_joined = ''.join(title_toks)
+    # Every numeric model/class identifier in the query (e.g. 146, 390, 423) must appear in the title
+    term_nums = [tok for tok in term_toks if tok.isdigit()]
+    if term_nums and not all(n in title_toks or n in title_joined for n in term_nums):
+        return False
+    core_toks = [tok for tok in term_toks if tok not in _TITLE_GENERIC_STOP]
+    if not core_toks:
+        core_toks = term_toks
+    hits = sum(1 for tok in core_toks if tok in title_toks or (len(tok) >= 4 and tok in title_joined))
+    if len(core_toks) == 1:
+        return hits == 1
+    return hits >= max(1, (len(core_toks) + 1) // 2)
 
 
 def _sanitize_untrusted_text(text: str, max_len: int = 220) -> str:
@@ -408,46 +496,13 @@ def extract_unknown_route_terms(plan, strings, *, min_freq: int = 1, max_per_rou
     return out
 
 
-def _wiki_lookup_local(term: str, region: str, get) -> dict:
-    """Query local-language Wikipedia (de/cs/fr/en) for a concise 1-2 sentence factual lead summary (never zh langlinks)."""
-    lang, q_ctx = _REGION_WIKI.get((region or '').lower(), ('en', 'railway'))
-    api_url = 'https://' + lang + '.wikipedia.org/w/api.php'
-    headers = {'User-Agent': 'TSWLocStudio/7 (https://github.com/r11234567/tsw-cn)'}
-    resp = get(
-        api_url,
-        params=dict(action='query', list='search', srsearch=f'"{term}" {q_ctx}', srlimit=3, srprop='snippet', format='json'),
-        headers=headers,
-        timeout=(3, 6),
-        allow_redirects=False,
-    )
-    resp.raise_for_status()
-    hits = resp.json().get('query', {}).get('search', [])
-    if not hits:
-        return {'lang': lang, 'title': '', 'summary': '', 'url': '', 'snippet': ''}
-    top = None
-    term_cf = term.strip().casefold()
-    for cand in hits:
-        title_s = (cand.get('title') or '').strip()
-        snip_s = re.sub(r'<[^>]+>', '', cand.get('snippet', '')).strip()
-        comb = f'{title_s} {snip_s}'
-        if _WIKI_NOISE_RE.search(comb) and not _WIKI_RAIL_RE.search(comb):
-            continue
-        if _WIKI_RAIL_RE.search(comb) or title_s.casefold() == term_cf:
-            top = cand
-            break
-    if top is None:
-        return {'lang': lang, 'title': '', 'summary': '', 'url': '', 'snippet': ''}
-    pageid = int(top['pageid'])
-    title = _sanitize_untrusted_text(top.get('title') or '', max_len=120)
-    url = 'https://' + lang + '.wikipedia.org/?curid=' + str(pageid)
-    snippet = _sanitize_untrusted_text(re.sub(r'<[^>]+>', '', top.get('snippet', '')), max_len=180)
-    summary = ''
+def _wiki_extract_page(api_url: str, pageid: int, lang: str, headers: dict, get) -> str:
     try:
         r_ex = get(
             api_url,
             params=dict(
                 action='query', pageids=str(pageid), prop='extracts',
-                exintro='1', explaintext='1', exsentences='2', exchars='240', format='json',
+                exintro='1', explaintext='1', exsentences='4', exchars='520', format='json',
             ),
             headers=headers,
             timeout=(3, 6),
@@ -456,10 +511,106 @@ def _wiki_lookup_local(term: str, region: str, get) -> dict:
         r_ex.raise_for_status()
         pages = r_ex.json().get('query', {}).get('pages', {})
         raw_ex = (pages.get(str(pageid), {}).get('extract') or '').strip()
-        summary = _sanitize_untrusted_text(raw_ex, max_len=220)
+        if _WIKI_DISAMBIG_RE.search(raw_ex):
+            return ''
+        return _sanitize_untrusted_text(raw_ex, max_len=480)
+    except Exception:
+        return ''
+
+
+def _wiki_lookup_single_lang(term: str, lang: str, q_ctx: str, get) -> dict:
+    """Multi-strategy Wikipedia lookup for a single language: exact title (+redirects) -> intitle -> contextual search."""
+    empty = {'lang': lang, 'title': '', 'summary': '', 'url': '', 'snippet': ''}
+    clean_term = re.sub(r'\s+', ' ', (term or '').strip())
+    if not clean_term:
+        return empty
+    api_url = 'https://' + lang + '.wikipedia.org/w/api.php'
+    headers = {'User-Agent': 'TSWLocStudio/7 (https://github.com/r11234567/tsw-cn)'}
+
+    # Strategy 1: Direct title + redirect resolution (zero full-text false matches)
+    try:
+        r_dir = get(
+            api_url,
+            params=dict(
+                action='query', titles=clean_term, redirects='1', prop='extracts',
+                exintro='1', explaintext='1', exsentences='4', exchars='520', format='json',
+            ),
+            headers=headers,
+            timeout=(3, 6),
+            allow_redirects=False,
+        )
+        r_dir.raise_for_status()
+        q_obj = r_dir.json().get('query', {})
+        pages = q_obj.get('pages', {})
+        redirects = q_obj.get('redirects') or []
+        redir_from = redirects[0].get('from', '') if redirects else ''
+        for pid_s, pdata in pages.items():
+            if str(pid_s).startswith('-') or not isinstance(pdata, dict) or 'missing' in pdata:
+                continue
+            title_s = (pdata.get('title') or '').strip()
+            raw_ex = (pdata.get('extract') or '').strip()
+            comb = f'{title_s} {raw_ex}'
+            if not raw_ex or _WIKI_DISAMBIG_RE.search(comb):
+                continue
+            if _WIKI_NOISE_RE.search(comb) and not _WIKI_RAIL_RE.search(comb):
+                continue
+            if _WIKI_RAIL_RE.search(comb) and _title_matches_term(clean_term, title_s, redirected_from=redir_from):
+                summary = _sanitize_untrusted_text(raw_ex, max_len=480)
+                title = _sanitize_untrusted_text(title_s, max_len=120)
+                url = 'https://' + lang + '.wikipedia.org/?curid=' + str(int(pid_s))
+                return {'lang': lang, 'title': title, 'summary': summary, 'url': url, 'snippet': summary}
     except Exception:
         pass
-    return {'lang': lang, 'title': title, 'summary': summary or snippet, 'url': url, 'snippet': summary or snippet}
+
+    # Strategy 2 & 3: intitle search first, then contextual full-text search — both strictly enforce title overlap
+    for srsearch in (f'intitle:"{clean_term}" {q_ctx}', f'"{clean_term}" {q_ctx}'):
+        resp = get(
+            api_url,
+            params=dict(action='query', list='search', srsearch=srsearch, srlimit=5, srprop='snippet', format='json'),
+            headers=headers,
+            timeout=(3, 6),
+            allow_redirects=False,
+        )
+        resp.raise_for_status()
+        hits = resp.json().get('query', {}).get('search', [])
+        for cand in hits:
+            title_s = (cand.get('title') or '').strip()
+            snip_s = re.sub(r'<[^>]+>', '', cand.get('snippet', '')).strip()
+            comb = f'{title_s} {snip_s}'
+            if _WIKI_DISAMBIG_RE.search(comb):
+                continue
+            if _WIKI_NOISE_RE.search(comb) and not _WIKI_RAIL_RE.search(comb):
+                continue
+            if not _title_matches_term(clean_term, title_s):
+                continue
+            if not (_WIKI_RAIL_RE.search(comb) or title_s.casefold() == clean_term.casefold()):
+                continue
+            pageid = int(cand['pageid'])
+            title = _sanitize_untrusted_text(title_s, max_len=120)
+            url = 'https://' + lang + '.wikipedia.org/?curid=' + str(pageid)
+            snippet = _sanitize_untrusted_text(snip_s, max_len=240)
+            summary = _wiki_extract_page(api_url, pageid, lang, headers, get)
+            if not summary:
+                if _WIKI_DISAMBIG_RE.search(snippet):
+                    continue
+                summary = snippet
+            if summary and (_WIKI_RAIL_RE.search(f'{title} {summary}') or title_s.casefold() == clean_term.casefold()):
+                return {'lang': lang, 'title': title, 'summary': summary, 'url': url, 'snippet': summary}
+    return empty
+
+
+def _wiki_lookup_local(term: str, region: str, get) -> dict:
+    """Query local-language Wikipedia (de/cs/fr/ja/en) with strict title validation and English fallback enrichment."""
+    lang, q_ctx = _REGION_WIKI.get((region or '').lower(), ('en', 'railway'))
+    primary = _wiki_lookup_single_lang(term, lang, q_ctx, get)
+    if lang != 'en' and len(primary.get('summary') or '') < 80:
+        try:
+            en_fallback = _wiki_lookup_single_lang(term, 'en', 'railway', get)
+            if len(en_fallback.get('summary') or '') > len(primary.get('summary') or ''):
+                return en_fallback
+        except Exception:
+            pass
+    return primary
 
 
 _wiki_lookup_with_zh = _wiki_lookup_local
@@ -546,8 +697,10 @@ def build_pak_dossier(
     limit: int = 12,
     get=None,
     save_cache: bool = True,
+    llm_plan_fn=None,
+    llm_verify_fn=None,
 ) -> dict:
-    """Build or load a per-pak terminology & background dossier (with optional Wikipedia lookup)."""
+    """Build or load a v2 per-pak terminology & background dossier (with cleaned search + optional AI plan/verify)."""
     import requests
     get = get or requests.get
     safe_pak = re.sub(r'[^A-Za-z0-9._-]+', '_', pak).strip('_') or 'global'
@@ -561,17 +714,21 @@ def build_pak_dossier(
         except (OSError, ValueError):
             cached = {}
 
-    # Keep only new-format local-language wiki_notes (evict legacy zh_wiki polluted entries automatically)
+    cached_ver = int(cached.get('schema_version') or 0)
+    route_brief = ''
     wiki_notes: dict[str, dict] = {}
-    for k, v in (cached.get('wiki_notes') or {}).items():
-        if not isinstance(v, dict) or k in _ACRONYM_STOP or not v.get('lang') or not v.get('summary'):
-            continue
-        clean_sum = _sanitize_untrusted_text(v.get('summary', ''), max_len=220)
-        clean_title = _sanitize_untrusted_text(v.get('title', ''), max_len=120)
-        comb = f'{k} {clean_title} {clean_sum}'
-        if not clean_sum or (_WIKI_NOISE_RE.search(comb) and not _WIKI_RAIL_RE.search(comb)):
-            continue
-        wiki_notes[k] = {**v, 'title': clean_title, 'summary': clean_sum, 'snippet': clean_sum}
+    # Only trust cached wiki_notes / route_brief from schema v2+ (automatically evict legacy unverified cache when offline or online)
+    if cached_ver >= DOSSIER_SCHEMA_VERSION:
+        route_brief = _sanitize_untrusted_text(cached.get('route_brief') or '', max_len=640)
+        for k, v in (cached.get('wiki_notes') or {}).items():
+            if not isinstance(v, dict) or k in _ACRONYM_STOP or not v.get('summary'):
+                continue
+            clean_sum = _sanitize_untrusted_text(v.get('summary', ''), max_len=480)
+            clean_title = _sanitize_untrusted_text(v.get('title', ''), max_len=120)
+            comb = f'{k} {clean_title} {clean_sum}'
+            if not clean_sum or _WIKI_DISAMBIG_RE.search(comb) or (_WIKI_NOISE_RE.search(comb) and not _WIKI_RAIL_RE.search(comb)):
+                continue
+            wiki_notes[k] = {**v, 'title': clean_title, 'summary': clean_sum, 'snippet': clean_sum, 'verified': True}
 
     # Filter locked_terms + UK-only VERIFIED strictly to terms that actually hit this pak's texts, ranked by frequency
     region_l = (region or '').lower()
@@ -593,7 +750,6 @@ def build_pak_dossier(
     ]
     term_hits: Counter = Counter()
     term_val: dict[str, str] = {}
-    # Strict query whitelist: only facility proper nouns, foreign diacritic words, and non-English rail abbreviations
     allow_acronym_lookup = region_l in ('de_at', 'cz', 'fr', 'ch', 'nl')
     cand_counts: Counter = Counter()
     for src in sources:
@@ -604,9 +760,11 @@ def build_pak_dossier(
                 term_hits[orig_k] += 1
                 term_val[orig_k] = meaning
         for phrase in set(_PLACE_PHRASE_RE.findall(src)):
-            cand_counts[phrase] += 1
+            if not _is_generic_facility_phrase(phrase):
+                cand_counts[phrase] += 1
         for tok in set(_DIACRITIC_CAND_RE.findall(src)):
-            cand_counts[tok] += 1
+            if tok.casefold() not in _COMMON_DIACRITIC_STOPWORDS:
+                cand_counts[tok] += 1
         if allow_acronym_lookup:
             for tok in set(_ACRONYM_CAND_RE.findall(src)):
                 if tok not in _ACRONYM_STOP and not tok.isdigit() and not re.fullmatch(r'\d[A-Z]\d{2}', tok):
@@ -614,32 +772,10 @@ def build_pak_dossier(
 
     terms_out: dict[str, str] = {k: term_val[k] for k, _ in term_hits.most_common(60)}
     if not save_cache and isinstance(cached.get('terms'), dict):
-        # Read-only callers (e.g. Pass-2 review) preserve full cached pak terms instead of shrinking to candidate subset
         merged_terms = dict(cached['terms'])
         merged_terms.update(terms_out)
         terms_out = dict(list(merged_terms.items())[:60])
     known_terms_cf = {k.casefold() for k in term_pool}
-
-    budget = max(0, min(20, int(limit))) if online else 0
-    if budget > 0:
-        # Query local-language Wikipedia for pak/route name + strict proper-noun candidates (read-only background only)
-        pak_clean = re.sub(r'[_-]+v?\d+$', '', pak, flags=re.I)
-        pak_query = re.sub(r'([A-Z]+)([A-Z][a-z])', r'\1 \2', pak_clean)
-        pak_query = re.sub(r'([a-z])([A-Z])', r'\1 \2', pak_query)
-        pak_query = re.sub(r'([A-Za-z])(\d)', r'\1 \2', pak_query).replace('_', ' ').strip()
-        queries = [pak_query] + [t for t, _ in cand_counts.most_common(budget) if t.casefold() not in known_terms_cf]
-        for q in queries:
-            if not q or q in wiki_notes or budget <= 0:
-                continue
-            budget -= 1
-            try:
-                info = _wiki_lookup_local(q, region, get)
-                if info.get('summary'):
-                    wiki_notes[q] = info
-            except (requests.RequestException, ValueError, KeyError, TypeError, OSError):
-                break
-            if get is requests.get:
-                time.sleep(0.35)
 
     stations_out = dict(cached.get('stations') or {})
     if station_map:
@@ -647,7 +783,6 @@ def build_pak_dossier(
             if k and v:
                 stations_out[k] = v
     if stations_out and sources and (save_cache or not cached.get('stations')):
-        # Rank stations by frequency in this pak's texts so M-Z hubs are never dropped by alphabetical slicing
         sta_hits: Counter = Counter()
         sta_pats = [(k, re.compile(r'(?<!\w)' + re.escape(k) + r'(?!\w)', re.I)) for k in stations_out]
         for src in sources:
@@ -662,12 +797,104 @@ def build_pak_dossier(
     else:
         ranked_stations = dict(list(stations_out.items())[:80])
 
+    budget = max(0, min(20, int(limit))) if online else 0
+    need_web_build = budget > 0 and not (cached_ver >= DOSSIER_SCHEMA_VERSION and (route_brief or wiki_notes))
+    if need_web_build:
+        pak_query = _clean_pak_query(pak)
+        raw_cands = [t for t, _ in cand_counts.most_common(max(budget, 15)) if t.casefold() not in known_terms_cf]
+        planned_bg: list[str] = []
+        planned_terms: list[str] = []
+        used_ai_plan = False
+        if callable(llm_plan_fn):
+            try:
+                plan_res = llm_plan_fn(
+                    pak, region, pak_query,
+                    list(ranked_stations.keys())[:25],
+                    raw_cands[:20],
+                    [s[:140] for s in sources[:12] if s],
+                )
+                if isinstance(plan_res, dict):
+                    for k_bg in ('route_queries', 'rolling_stock_queries'):
+                        for q in (plan_res.get(k_bg) or ()):
+                            if isinstance(q, str) and q.strip():
+                                planned_bg.append(q.strip())
+                    for q in (plan_res.get('term_queries') or ()):
+                        if isinstance(q, str) and q.strip() and q.strip().casefold() not in known_terms_cf:
+                            planned_terms.append(q.strip())
+                    used_ai_plan = True
+            except Exception:
+                used_ai_plan = False
+        if not used_ai_plan:
+            if pak_query:
+                planned_bg = [pak_query]
+            planned_terms = raw_cands[:budget]
+
+        fetched_bg: dict[str, dict] = {}
+        fetched_terms: dict[str, dict] = {}
+        seen_q: set[str] = set()
+        for is_bg, q_list in ((True, planned_bg), (False, planned_terms)):
+            for q in q_list:
+                q_cf = q.casefold()
+                if not q or q_cf in seen_q or budget <= 0:
+                    continue
+                seen_q.add(q_cf)
+                budget -= 1
+                try:
+                    info = _wiki_lookup_local(q, region, get)
+                    if info.get('summary'):
+                        if is_bg:
+                            fetched_bg[q] = info
+                        else:
+                            fetched_terms[q] = info
+                except (requests.RequestException, ValueError, KeyError, TypeError, OSError):
+                    budget = 0
+                    break
+                if get is requests.get:
+                    time.sleep(0.35)
+
+        all_fetched = {**fetched_bg, **fetched_terms}
+        verified_by_ai = False
+        if callable(llm_verify_fn) and all_fetched:
+            try:
+                ver_res = llm_verify_fn(pak, region, list(ranked_stations.keys())[:25], all_fetched)
+                if isinstance(ver_res, dict):
+                    ai_brief = _sanitize_untrusted_text(ver_res.get('route_brief') or '', max_len=640)
+                    if ai_brief:
+                        route_brief = ai_brief
+                    ver_notes = ver_res.get('verified_notes') or {}
+                    if isinstance(ver_notes, dict):
+                        for q, info in all_fetched.items():
+                            v_entry = ver_notes.get(q)
+                            if isinstance(v_entry, dict) and v_entry.get('usable') is True:
+                                refined = _sanitize_untrusted_text(v_entry.get('summary') or info.get('summary') or '', max_len=360)
+                                if refined:
+                                    wiki_notes[q] = {**info, 'summary': refined, 'snippet': refined, 'verified': True}
+                        verified_by_ai = True
+            except Exception:
+                verified_by_ai = False
+
+        if not verified_by_ai:
+            if fetched_bg and not route_brief:
+                brief_lines = []
+                for q, info in list(fetched_bg.items())[:3]:
+                    t_lbl = info.get('title') or q
+                    s_txt = _sanitize_untrusted_text(info.get('summary') or '', max_len=200)
+                    if s_txt:
+                        brief_lines.append(f'{t_lbl}: {s_txt}')
+                route_brief = _sanitize_untrusted_text('\n'.join(brief_lines), max_len=640)
+            for q, info in fetched_terms.items():
+                wiki_notes[q] = {**info, 'verified': True}
+            for q, info in fetched_bg.items():
+                wiki_notes.setdefault(q, {**info, 'verified': True})
+
     dossier = {
+        'schema_version': DOSSIER_SCHEMA_VERSION,
         'pak': pak,
         'region': region,
+        'route_brief': route_brief,
         'stations': ranked_stations,
         'terms': terms_out,
-        'wiki_notes': {k: v for k, v in list(wiki_notes.items())[:15]},
+        'wiki_notes': {k: v for k, v in list(wiki_notes.items())[:18]},
     }
     if dossier_path is not None and save_cache:
         try:
@@ -678,8 +905,22 @@ def build_pak_dossier(
     return dossier
 
 
+def _term_in_batch_text(term: str, joined_src: str, joined_low: str) -> bool:
+    q_s = str(term or '').strip()
+    if not q_s:
+        return False
+    q_low = q_s.lower()
+    if q_low in joined_low and re.search(r'(?<!\w)' + re.escape(q_s) + r'(?!\w)', joined_src, re.I):
+        return True
+    # Also match normalized spacing/hyphen variants (e.g. 'BR 146' <-> 'BR146' or 'BR 146-2')
+    q_compact = re.sub(r'[\s_-]+', '', q_low)
+    if len(q_compact) >= 4 and q_compact in re.sub(r'[\s_-]+', '', joined_low):
+        return True
+    return False
+
+
 def format_pak_wiki_context(dossier: dict | None, batch_sources: list[str] | None = None) -> str:
-    """Render untrusted local-language Wikipedia summaries fenced in <wiki_context> for user-side injection only.
+    """Render verified per-term Wikipedia summaries fenced in <wiki_context> for user-side injection.
 
     When batch_sources is provided, only include entries whose term actually appears in the batch.
     """
@@ -692,17 +933,15 @@ def format_pak_wiki_context(dossier: dict | None, batch_sources: list[str] | Non
     for q, info in wiki_notes.items():
         if not isinstance(info, dict):
             continue
-        if joined_low is not None:
-            q_s = str(q or '').strip()
-            if not q_s or q_s.lower() not in joined_low or not re.search(r'(?<!\w)' + re.escape(q_s) + r'(?!\w)', joined_src, re.I):
-                continue
-        summary = _sanitize_untrusted_text(info.get('summary') or info.get('snippet') or '', max_len=140)
+        if joined_low is not None and not _term_in_batch_text(q, joined_src, joined_low):
+            continue
+        summary = _sanitize_untrusted_text(info.get('summary') or info.get('snippet') or '', max_len=220)
         lang = _sanitize_untrusted_text(info.get('lang') or '', max_len=8)
         q_clean = _sanitize_untrusted_text(q, max_len=60)
         if summary and q_clean:
             tag = f'[{lang}] ' if lang else ''
             lines.append(f'{q_clean}: {tag}{summary}')
-            if len(lines) >= 5:
+            if len(lines) >= 6:
                 break
     if not lines:
         return ''
@@ -715,7 +954,7 @@ def format_pak_dossier_prompt(
     prev_pairs: list[tuple[str, str]] | None = None,
     include_wiki: bool = False,
 ) -> str:
-    """Render a compact trusted per-pak dossier block for System Prompt injection (excludes untrusted wiki by default)."""
+    """Render a trusted per-pak dossier block for System Prompt injection (always includes verified route_brief)."""
     if not dossier and not prev_pairs:
         return ''
     parts: list[str] = []
@@ -724,6 +963,9 @@ def format_pak_dossier_prompt(
         region = dossier.get('region', '')
         if pak:
             parts.append(f'【当前独立包】{pak}（区域：{region or "global"}）。本包内译名必须前后完全一致，跨包不沿用。')
+        route_brief = _sanitize_untrusted_text(dossier.get('route_brief') or '', max_len=640)
+        if route_brief:
+            parts.append('【本包线路与车型背景】\n' + route_brief)
         stations = dossier.get('stations') or {}
         if stations:
             st_items = [f'{k}={v}' for k, v in list(stations.items())[:45]]
@@ -740,3 +982,75 @@ def format_pak_dossier_prompt(
         recent = [{'en': en[:120], 'zh': zh[:120]} for en, zh in prev_pairs[-10:]]
         parts.append('<recent_module_translations>\n' + json.dumps(recent, ensure_ascii=False, separators=(',', ':')) + '\n</recent_module_translations>')
     return ('\n' + '\n'.join(parts)) if parts else ''
+
+
+def lookup_station_wiki_hints(
+    station_items: list[tuple[str, str]],
+    *,
+    cache_path: Path | None = None,
+    online: bool = False,
+    limit: int = 30,
+    get=None,
+) -> dict[tuple[str, str], dict]:
+    """Batch-lookup geographic/station Wikipedia hints for Stage-1 stations with persistent disk cache."""
+    import requests
+    get = get or requests.get
+    cache: dict[str, dict] = {}
+    if cache_path is not None and cache_path.is_file():
+        try:
+            loaded = json.loads(cache_path.read_text(encoding='utf8'))
+            if isinstance(loaded, dict):
+                cache = loaded
+        except (OSError, ValueError):
+            cache = {}
+
+    budget = max(0, min(60, int(limit))) if online else 0
+    results: dict[tuple[str, str], dict] = {}
+    dirty = False
+
+    def _station_queries(region: str, name: str) -> list[str]:
+        r = (region or '').lower()
+        n = name.strip()
+        if not n:
+            return []
+        if r in ('de_at', 'ch'):
+            return [f'Bahnhof {n}', n]
+        if r == 'fr':
+            return [f'Gare de {n}', n]
+        if r == 'cz':
+            return [f'{n} (nádraží)', n]
+        return [f'{n} railway station', f'{n} station', n]
+
+    for region, name in station_items:
+        ep = (name or '').strip()
+        reg = (region or 'global').lower()
+        if not ep or len(ep) < 3:
+            continue
+        ck = f'{reg}::{ep}'
+        info = cache.get(ck)
+        if info is None and budget > 0:
+            budget -= 1
+            found = {'lang': '', 'title': '', 'summary': '', 'url': '', 'snippet': ''}
+            try:
+                for q in _station_queries(reg, ep):
+                    cand = _wiki_lookup_local(q, reg, get)
+                    if cand.get('summary'):
+                        found = cand
+                        break
+            except (requests.RequestException, ValueError, KeyError, TypeError, OSError):
+                budget = 0
+            cache[ck] = found
+            info = found
+            dirty = True
+            if get is requests.get:
+                time.sleep(0.25)
+        if isinstance(info, dict) and info.get('summary'):
+            results[(reg, ep)] = info
+
+    if dirty and cache_path is not None:
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(json.dumps(cache, ensure_ascii=False, indent=2) + '\n', encoding='utf8')
+        except OSError:
+            pass
+    return results

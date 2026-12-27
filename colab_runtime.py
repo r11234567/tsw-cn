@@ -1129,13 +1129,15 @@ def load_imported_paks(import_dir: Path, repak_bin: Path, dlc_tables: dict, mod_
     sid_covered_occ = Counter()
 
     for slot, tbl in dlc_tables.items():
-        for key, h, literal, sid in tbl['entries']:
+        for entry_row in tbl['entries']:
+            key, h, literal, sid = entry_row[:4]
+            fixed_src = entry_row[4] if len(entry_row) > 4 else ''
             if sid:
                 sid_total_occ[sid] += 1
             hit = by_slot_key.get((slot, key))
             if not hit or hit[0] != h:
                 continue
-            src = strings[sid]['s'] if sid else (literal or '')
+            src = strings[sid]['s'] if sid else (fixed_src or literal or '')
             if src and is_valid_translation(src, hit[1]) and not _blocked_pair(src, hit[1]):
                 imported_slot_key[(slot, key)] = hit[1]
                 if sid:
@@ -1144,12 +1146,14 @@ def load_imported_paks(import_dir: Path, repak_bin: Path, dlc_tables: dict, mod_
 
     for mod_data in mod_tables.get('mods', {}).values():
         for slot, rows in mod_data.get('native_tables', {}).items():
-            for key, h, literal, sid in rows:
+            for entry_row in rows:
+                key, h, literal, sid = entry_row[:4]
+                fixed_src = entry_row[4] if len(entry_row) > 4 else ''
                 if sid:
                     sid_total_occ[sid] += 1
                 hit = by_slot_key.get((slot, key))
                 if hit and hit[0] == h:
-                    src = strings[sid]['s'] if sid else (literal or '')
+                    src = strings[sid]['s'] if sid else (fixed_src or literal or '')
                     if src and is_valid_translation(src, hit[1]) and not _blocked_pair(src, hit[1]):
                         imported_slot_key[(slot, key)] = hit[1]
                         if sid:
@@ -3128,8 +3132,25 @@ def execute_translation_plan(
     def _gate(src_text: str, zh_text: str, mode: str) -> bool:
         return not _blocked_pair(src_text, zh_text) and is_acceptable_translation(src_text, zh_text, mode=mode)
 
-    # Stage 1: Stations / Endpoints
+    # Stage 1: Stations / Endpoints (with optional Wikipedia geographic lookup & confidence audit)
+    _sta_wiki_hints: dict[tuple[str, str], dict] = {}
+    _sta_wiki_checked = bool(globals().get('WEB_LOOKUP', False))
     if plan['station_queue']:
+        _sta_wiki_fn = globals().get('lookup_station_wiki_hints')
+        if callable(_sta_wiki_fn):
+            try:
+                _sta_pairs = [
+                    (station_scopes.get(ep_id, ('global', '', 'GLOBAL'))[0], plan['station_texts'][ep_id])
+                    for ep_id in plan['station_queue']
+                ]
+                _sta_wiki_hints = _sta_wiki_fn(
+                    _sta_pairs,
+                    cache_path=LIB_DIR / 'station_wiki_cache.json',
+                    online=_sta_wiki_checked,
+                    limit=int(globals().get('WEB_STATION_LIMIT', 30)),
+                )
+            except Exception:
+                _sta_wiki_hints = {}
         station_writes = _StageWrites(STATION_TM_PATH)
         @memoize_row_builder
         def _sta_row(ep_id, pos):
@@ -3140,6 +3161,9 @@ def execute_translation_plan(
             terms = match_terms_for(masked, st_reg, st_pak)
             if terms:
                 row['terms'] = terms
+            w_hint = _sta_wiki_hints.get(((st_reg or 'global').lower(), ep.strip()))
+            if w_hint and w_hint.get('summary'):
+                row['wiki'] = f"{w_hint.get('title') or ep}: {w_hint['summary'][:160]}"
             rej = rejected_by_key.get(('station', ep_id))
             if rej:
                 row['prev_bad'] = rej['prev_bad']
@@ -3217,6 +3241,60 @@ def execute_translation_plan(
 
     # Stage 1 -> Stage 3 feedback: inject translated station names into Stage 3 scoped term matchers
     plan['add_stage1_station_terms'](plan['station_resolved'])
+
+    # Stage 1 confidence audit: export scannable CSV (low -> medium -> high) and flag low-confidence stations for Pass-2 review
+    _assess_sta_fn = globals().get('assess_station_confidence')
+    if _assess_sta_fn is None:
+        try:
+            from text_ops import assess_station_confidence as _assess_sta_fn
+        except Exception:
+            _assess_sta_fn = None
+    if callable(_assess_sta_fn) and plan.get('station_resolved'):
+        _sta_audit_rows = []
+        _low_ep_keys: set[str] = set()
+        _user_ovr_cf = {k.strip().casefold() for k in (globals().get('TERM_OVERRIDES') or {}) if str(k).strip()}
+        for ep_id, zh_s in plan['station_resolved'].items():
+            ep_en = plan.get('station_texts', {}).get(ep_id, '')
+            if not ep_en or not zh_s:
+                continue
+            st_reg, st_pak, _ = station_scopes.get(ep_id, ('global', '', 'GLOBAL'))
+            _ts_map = trusted_stations(st_pak) if st_pak else {}
+            _is_locked = ep_en.strip().casefold() in _user_ovr_cf or ep_en in _ts_map
+            w_info = _sta_wiki_hints.get(((st_reg or 'global').lower(), ep_en.strip()))
+            conf, reasons = _assess_sta_fn(
+                ep_en, zh_s,
+                verified_by_wiki=bool(w_info and w_info.get('summary')),
+                in_locked_dict=_is_locked,
+                wiki_checked=_sta_wiki_checked,
+            )
+            if conf == 'low':
+                _low_ep_keys.add(ep_id)
+            _sta_audit_rows.append((conf, st_pak, st_reg, ep_en, zh_s, '|'.join(reasons), (w_info or {}).get('title', '')))
+        if _sta_audit_rows:
+            _order = {'low': 0, 'medium': 1, 'high': 2}
+            _sta_audit_rows.sort(key=lambda r: (_order.get(r[0], 9), r[1], r[3]))
+            try:
+                OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+                with (OUTPUT_DIR / 'stage1_stations_review.csv').open('w', encoding='utf-8-sig', newline='') as f:
+                    w = csv.writer(f)
+                    w.writerow(['confidence', 'pak', 'region', 'en', 'zh', 'reasons', 'wiki_title'])
+                    w.writerows(_sta_audit_rows)
+            except OSError:
+                pass
+            _n_low = sum(1 for r in _sta_audit_rows if r[0] == 'low')
+            _n_med = sum(1 for r in _sta_audit_rows if r[0] == 'medium')
+            if _n_low or _n_med:
+                print(f'[Stage 1 站名审计] 共 {len(_sta_audit_rows)} 个站名 | 低置信 {_n_low} | 标黄待扫 {_n_med} -> 已导出 stage1_stations_review.csv', flush=True)
+        if _low_ep_keys:
+            _af_pairs = plan.setdefault('audit_force_pairs', set())
+            _af_meta = plan.setdefault('audit_force_meta', {})
+            for sid, parts in (plan.get('decomposed') or {}).items():
+                pak_n = item_meta[sid][1]
+                o_k = endpoint_key(pak_n, parts['origin'])
+                d_k = endpoint_key(pak_n, parts['destination'])
+                if o_k in _low_ep_keys or d_k in _low_ep_keys:
+                    _af_pairs.add((pak_n.lower(), item_meta[sid][0]))
+                    _af_meta.setdefault(f'{pak_n}::{item_meta[sid][0]}', {'reason': 'Stage 1 低置信度站名复核'})
 
     # Stage 2: Template Representatives
     tpl_fallback = []
@@ -3370,6 +3448,73 @@ def execute_translation_plan(
                 stage1_sta = plan.get('stage1_station_terms') or {}
                 dossiers_dir = LIB_DIR / 'dossiers'
 
+                def _dossier_llm_json(sys_p: str, user_obj: dict, max_tokens: int = 900) -> dict | None:
+                    try:
+                        payload = {
+                            'model': model_name,
+                            'temperature': 0.1,
+                            'max_tokens': max_tokens,
+                            'messages': [
+                                {'role': 'system', 'content': sys_p},
+                                {'role': 'user', 'content': json.dumps(user_obj, ensure_ascii=False)},
+                            ],
+                        }
+                        if globals().get('API_CLIENT') is not None:
+                            raw_txt = API_CLIENT.complete(payload, None)
+                        else:
+                            r = _get_http_session().post(
+                                endpoint_url + '/v1/chat/completions',
+                                headers=req_headers,
+                                timeout=(10, 90),
+                                json=payload,
+                            )
+                            r.raise_for_status()
+                            raw_txt = ((r.json().get('choices') or [{}])[0].get('message') or {}).get('content') or ''
+                        cleaned = re.sub(r'<think>.*?</think>', '', raw_txt, flags=re.S).strip()
+                        cleaned = re.sub(r'^```(?:json)?\s*|\s*```$', '', cleaned, flags=re.S).strip()
+                        m_obj = re.search(r'\{.*\}', cleaned, flags=re.S)
+                        if not m_obj:
+                            return None
+                        parsed = json.loads(m_obj.group(0))
+                        return parsed if isinstance(parsed, dict) else None
+                    except Exception:
+                        return None
+
+                def _make_dossier_ai_hooks():
+                    if not bool(globals().get('WEB_LOOKUP', False)):
+                        return None, None
+                    def _plan_fn(pak_n, reg_n, pak_q, sta_list, raw_cands, sample_srcs):
+                        sys_p = (
+                            '你是铁路模拟游戏《Train Sim World》本地化资料研究员。'
+                            '根据 DLC 包名、区域、站名和文本样本，决定需要去维基百科查证的实体。'
+                            '只输出严格 JSON：{"route_queries":[],"rolling_stock_queries":[],"term_queries":[]}。'
+                            '规则：1) route_queries 填 0-2 个标准铁路线维基词条名（去游戏内部前缀，优先母语或英文正式线名）；'
+                            '2) rolling_stock_queries 填 0-3 个标准机车/动车组维基词条名（如 "DB-Baureihe 146", "British Rail Class 390"）；'
+                            '3) term_queries 仅填 0-6 个真正需要查证的生僻铁路设施/专名/缩写，日常词或无需查证的直接跳过返回空数组。'
+                        )
+                        return _dossier_llm_json(sys_p, {
+                            'pak': pak_n, 'region': reg_n, 'clean_pak_query': pak_q,
+                            'stations': sta_list, 'candidates': raw_cands, 'samples': sample_srcs,
+                        }, max_tokens=600)
+                    def _verify_fn(pak_n, reg_n, sta_list, fetched_map):
+                        sys_p = (
+                            '你是铁路本地化事实核查员。逐条检查抓取到的维基百科候选摘要是否真正对应当前 TSW DLC 的线路、车型或铁路专名。'
+                            '严禁采纳同名异地、隔壁线路、非铁路或年代车型不符的错配词条。'
+                            '只输出严格 JSON：{"route_brief":"...","verified_notes":{"<原查询词>":{"usable":true/false,"summary":"精炼中文或双语对照事实"}}}。'
+                            '其中 route_brief 用 3-5 行高密度中文（保留关键外文原名/型号/信号制式）总结该 DLC 的真实线路起终点、运营公司、供电/信号制式与主力车型；'
+                            '若所有候选均不可用，route_brief 留空字符串。'
+                        )
+                        compact_cands = {
+                            k: {'lang': v.get('lang', ''), 'title': v.get('title', ''), 'summary': (v.get('summary') or '')[:420]}
+                            for k, v in fetched_map.items()
+                        }
+                        return _dossier_llm_json(sys_p, {
+                            'pak': pak_n, 'region': reg_n, 'stations': sta_list, 'candidates': compact_cands,
+                        }, max_tokens=1100)
+                    return _plan_fn, _verify_fn
+
+                _ai_plan_fn, _ai_verify_fn = _make_dossier_ai_hooks()
+
                 # 1) Build isolated per-pak dossiers (parallelized when multiple paks) and chunk every module
                 pak_items = sorted(by_pak.items())
                 def _build_one_dossier(item):
@@ -3389,6 +3534,8 @@ def execute_translation_plan(
                             cache_dir=dossiers_dir,
                             online=bool(globals().get('WEB_LOOKUP', False)),
                             limit=int(globals().get('WEB_LIMIT', 12)),
+                            llm_plan_fn=_ai_plan_fn,
+                            llm_verify_fn=_ai_verify_fn,
                         )
                     return (region, pak_name), {'pak': pak_name, 'region': region, 'stations': stage1_sta.get(pak_name, {})}
 
@@ -4405,6 +4552,11 @@ def run_ai_review(
             guards = issues & {'number_mismatch','unsolicited_paren_gloss','token_mismatch','tag_dropped'}
             for reg_tag in review_regression_reasons(src, cur_raw, fixed, row_terms):
                 guards.add(reg_tag)
+            _p1_fn = globals().get('check_hard_p1_issues')
+            if _p1_fn is None:
+                from text_ops import check_hard_p1_issues as _p1_fn
+            for p1_tag in _p1_fn(src, fixed):
+                guards.add(p1_tag)
             for name, canonical in plan.get('tiered_dicts',{}).get('L3',{}).get(pak_n,{}).items():
                 if len(name) >= 5 and name in src and canonical in cur_raw and canonical not in fixed:
                     guards.add('confirmed_term_changed')
@@ -4417,9 +4569,9 @@ def run_ai_review(
                 return None
             return {'ok': False, 'zh': fixed, 'note': res['note'] or 'AI二审修正'}
 
-        # Pre-load read-only per-pak dossiers (offline from LIB_DIR/dossiers) so Pass-2 review has full station/term/wiki context
+        # Pre-load read-only per-pak dossiers (offline from LIB_DIR/dossiers) so Pass-2 review has full station/term/route_brief + batch-matched wiki context
         _rev_dossier_sys: dict[str, str] = {}
-        _rev_wiki_prefix: dict[str, str] = {}
+        _rev_dossiers: dict[str, dict] = {}
         dossier_fn = globals().get('build_pak_dossier')
         fmt_dossier_fn = globals().get('format_pak_dossier_prompt')
         fmt_wiki_fn = globals().get('format_pak_wiki_context')
@@ -4444,10 +4596,9 @@ def run_ai_review(
                     online=False,
                     save_cache=False,
                 )
-                if dos.get('stations') or dos.get('terms'):
+                _rev_dossiers[pak_n] = dos
+                if dos.get('stations') or dos.get('terms') or dos.get('route_brief'):
                     _rev_dossier_sys[pak_n] = fmt_dossier_fn(dos, prev_pairs=None, include_wiki=False)
-                if callable(fmt_wiki_fn):
-                    _rev_wiki_prefix[pak_n] = fmt_wiki_fn(dos)
 
         # Gemma 4 + thinking conflicts with llama.cpp GBNF json_schema regardless of compact mode; start with plain JSON
         init_schema = not (r_thinking_on and 'gemma' in model_name.lower())
@@ -4461,7 +4612,8 @@ def run_ai_review(
             batch_paks = {item_meta[w][1] for w in batch}
             batch_pak = next(iter(batch_paks)) if len(batch_paks) == 1 else ''
             dossier_suffix = _rev_dossier_sys.get(batch_pak, '')
-            wiki_prefix = _rev_wiki_prefix.get(batch_pak, '')
+            batch_srcs = [strings[item_meta[w][0]]['s'] for w in batch]
+            wiki_prefix = fmt_wiki_fn(_rev_dossiers.get(batch_pak), batch_sources=batch_srcs) if (callable(fmt_wiki_fn) and batch_pak in _rev_dossiers) else ''
             sys_prompt = (_FAST_CRITIC if fast else SYSTEM_CRITIC)
             if not use_schema and not fast:
                 sys_prompt += SYSTEM_CRITIC_PLAIN_JSON_SUFFIX
@@ -4798,7 +4950,7 @@ def run_review_arbiter(
         return {'ok': False, 'verdict': 'REWRITE', 'zh': fixed, 'note': res.get('note') or '仲裁中思考改写'}
 
     _arb_dossier_sys: dict[str, str] = {}
-    _arb_wiki_prefix: dict[str, str] = {}
+    _arb_dossiers: dict[str, dict] = {}
     dossier_fn = globals().get('build_pak_dossier')
     fmt_dossier_fn = globals().get('format_pak_dossier_prompt')
     fmt_wiki_fn = globals().get('format_pak_wiki_context')
@@ -4824,10 +4976,9 @@ def run_review_arbiter(
                 online=False,
                 save_cache=False,
             )
-            if dos.get('stations') or dos.get('terms'):
+            _arb_dossiers[pak_n] = dos
+            if dos.get('stations') or dos.get('terms') or dos.get('route_brief'):
                 _arb_dossier_sys[pak_n] = fmt_dossier_fn(dos, prev_pairs=None, include_wiki=False)
-            if callable(fmt_wiki_fn):
-                _arb_wiki_prefix[pak_n] = fmt_wiki_fn(dos)
 
     init_schema = not (a_thinking_on and 'gemma' in model_name.lower())
     arb_state = {'use_json_schema': init_schema}
@@ -4844,7 +4995,8 @@ def run_review_arbiter(
         batch_paks = {_resolve_meta(flagged_map[fk])[1] for fk in batch}
         batch_pak = next(iter(batch_paks)) if len(batch_paks) == 1 else ''
         dossier_suffix = _arb_dossier_sys.get(batch_pak, '')
-        wiki_prefix = _arb_wiki_prefix.get(batch_pak, '')
+        batch_srcs = [flagged_map[fk]['source'] for fk in batch]
+        wiki_prefix = fmt_wiki_fn(_arb_dossiers.get(batch_pak), batch_sources=batch_srcs) if (callable(fmt_wiki_fn) and batch_pak in _arb_dossiers) else ''
         sys_prompt = SYSTEM_REVIEW_ARBITER + ('' if use_schema else SYSTEM_CRITIC_PLAIN_JSON_SUFFIX) + dossier_suffix
         try:
             ans = _review_with_bisect(
@@ -5082,12 +5234,17 @@ def run_long_prose_polish(
         item_meta = plan['item_meta']
         resolved_scoped = plan['resolved_scoped']
 
+        _pol_af_meta = plan.get('audit_force_meta') or {}
+
         @memoize_row_builder
         def _pol_row(wid, pos):
             sid, pak_name, *_ = item_meta[wid]
             row, src_saved = general_row(plan, strings, wid, pos, review=True)
             cur_raw = resolved_scoped.get((pak_name, sid)) or plan['resolved'][sid]
             row['cur'], _ = mask_protected(cur_raw, include_rail_codes=False)
+            af_info = _pol_af_meta.get(f'{pak_name}::{sid}') or _pol_af_meta.get(f'{pak_name.removeprefix("TS2Prototype-WindowsNoEditor-")}::{sid}')
+            if isinstance(af_info, dict) and af_info.get('reason'):
+                row['hint'] = f'审计重点复核：{af_info["reason"]}'
             return row, (src_saved, cur_raw)
 
         def _pol_val(wid, res, tok):
@@ -5119,6 +5276,11 @@ def run_long_prose_polish(
             guards = issues & {'number_mismatch', 'unsolicited_paren_gloss', 'token_mismatch', 'tag_dropped'}
             for reg_tag in review_regression_reasons(src, cur_raw, fixed, row_terms):
                 guards.add(reg_tag)
+            _p1_fn = globals().get('check_hard_p1_issues')
+            if _p1_fn is None:
+                from text_ops import check_hard_p1_issues as _p1_fn
+            for p1_tag in _p1_fn(src, fixed):
+                guards.add(p1_tag)
             for name, canonical in plan.get('tiered_dicts', {}).get('L3', {}).get(pak_n, {}).items():
                 if len(name) >= 5 and name in src and canonical in cur_raw and canonical not in fixed:
                     guards.add('confirmed_term_changed')
@@ -5131,7 +5293,7 @@ def run_long_prose_polish(
             return {'ok': False, 'zh': fixed, 'note': res['note'] or '长段去翻译腔润色'}
 
         _pol_dossier_sys: dict[str, str] = {}
-        _pol_wiki_prefix: dict[str, str] = {}
+        _pol_dossiers: dict[str, dict] = {}
         dossier_fn = globals().get('build_pak_dossier')
         fmt_dossier_fn = globals().get('format_pak_dossier_prompt')
         fmt_wiki_fn = globals().get('format_pak_wiki_context')
@@ -5156,10 +5318,9 @@ def run_long_prose_polish(
                     online=False,
                     save_cache=False,
                 )
-                if dos.get('stations') or dos.get('terms'):
+                _pol_dossiers[pak_n] = dos
+                if dos.get('stations') or dos.get('terms') or dos.get('route_brief'):
                     _pol_dossier_sys[pak_n] = fmt_dossier_fn(dos, prev_pairs=None, include_wiki=False)
-                if callable(fmt_wiki_fn):
-                    _pol_wiki_prefix[pak_n] = fmt_wiki_fn(dos)
 
         init_schema = not (p_thinking_on and 'gemma' in model_name.lower())
         polish_state = {'use_json_schema': init_schema}
@@ -5171,7 +5332,8 @@ def run_long_prose_polish(
             batch_paks = {item_meta[w][1] for w in batch}
             batch_pak = next(iter(batch_paks)) if len(batch_paks) == 1 else ''
             dossier_suffix = _pol_dossier_sys.get(batch_pak, '')
-            wiki_prefix = _pol_wiki_prefix.get(batch_pak, '')
+            batch_srcs = [strings[item_meta[w][0]]['s'] for w in batch]
+            wiki_prefix = fmt_wiki_fn(_pol_dossiers.get(batch_pak), batch_sources=batch_srcs) if (callable(fmt_wiki_fn) and batch_pak in _pol_dossiers) else ''
             sys_prompt = SYSTEM_LONG_PROSE_POLISH + ('' if use_schema else SYSTEM_CRITIC_PLAIN_JSON_SUFFIX) + dossier_suffix
             try:
                 ans = _review_with_bisect(
@@ -6358,12 +6520,12 @@ def pack_outputs(
             writer.writerow(['scope', 'pak', 'slot', 'key', 'hash', 'source', 'zh'])
             writer.writerows(missing_rows)
 
-    def pick_text(slot: str, key: str, literal, sid, pak_name: str, h: int, kind: str):
+    def pick_text(slot: str, key: str, literal, sid, pak_name: str, h: int, kind: str, fixed_src: str = ''):
         nonlocal missing_total
         if sid is None:
             out_zh = sanitize_legacy_zh(literal, pak_name) if isinstance(literal, str) else literal
             if isinstance(out_zh, str):
-                record_hard_p1(pak_name, slot, key, '', out_zh)
+                record_hard_p1(pak_name, slot, key, fixed_src or '', out_zh)
             return out_zh
         src = strings[sid]['s']
         edits = cur_plan.get('edits', {})
@@ -6536,8 +6698,10 @@ def pack_outputs(
             if pak_is_excluded(pak_name, excl_dlc):
                 continue
             entries = {}
-            for key, h, literal, sid in tbl['entries']:
-                entries[key] = (h, pick_text(slot, key, literal, sid, pak_name, h, 'dlc'))
+            for entry_row in tbl['entries']:
+                key, h, literal, sid = entry_row[:4]
+                fixed_src = entry_row[4] if len(entry_row) > 4 else ''
+                entries[key] = (h, pick_text(slot, key, literal, sid, pak_name, h, 'dlc', fixed_src=fixed_src))
             if tbl.get('overhaul') or _matches_overhaul_pak(pak_name):
                 overhaul_resources[slot] = entries
             else:
@@ -6628,9 +6792,11 @@ def pack_outputs(
             native_built = {}
             for slot, rows in mod_data.get('native_tables', {}).items():
                 built_rows = []
-                for key, h, literal, sid in rows:
-                    src = strings[sid]['s'] if sid else (literal or '')
-                    zh = pick_text(slot, key, literal, sid, mod_name, h, 'mod')
+                for entry_row in rows:
+                    key, h, literal, sid = entry_row[:4]
+                    fixed_src = entry_row[4] if len(entry_row) > 4 else ''
+                    src = strings[sid]['s'] if sid else (fixed_src or literal or '')
+                    zh = pick_text(slot, key, literal, sid, mod_name, h, 'mod', fixed_src=fixed_src)
                     built_rows.append([key, h, sid, src, zh])
                 native_built[slot] = built_rows
             core_built = [

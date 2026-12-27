@@ -176,6 +176,300 @@ class TestWorkflowP1Fixes(unittest.TestCase):
             self.assertEqual(by_src['{Step}'], '{Step}')
             self.assertEqual(by_src['Open/Close Passenger Doors Right'], '打开/关闭右侧乘客门')
 
+    def test_token_printf_no_percent_false_positive(self):
+        en = 'This train accelerates 30% faster than the older model.'
+        zh = '这列火车比旧型号加速快 30%。'
+        self.assertEqual(text_ops.TOKEN.findall(en), [])
+        self.assertEqual(text_ops.check_hard_p1_issues(en, zh), [])
+        # Real printf specifiers must still be captured and enforced
+        self.assertEqual(text_ops.TOKEN.findall('Speed: %d km/h (%.1f mph)'), ['%d', '%.1f'])
+        self.assertIn('p1_token_mismatch', text_ops.check_hard_p1_issues('Speed: %d km/h', '速度：公里/小时'))
+
+    def test_stopped_short_negated_coupling_not_false_positive(self):
+        en = "You've stopped short of the couple range. Release the brakes and apply power to move closer."
+        for good in (
+            '你目前还不在连挂距离内。请缓解制动并施加牵引以向前靠近。',
+            '你尚未在连挂距离内，请向前移动。',
+            '你没有已在连挂范围内，请向前靠近。',
+        ):
+            self.assertEqual(text_ops.check_hard_p1_issues(en, good), [])
+        self.assertIn(
+            'p1_coupling_reversed',
+            text_ops.check_hard_p1_issues(en, '你已在连挂范围内，请向前移动。'),
+        )
+
+    def test_review_regression_reasons_polarity_negation_numbers_units(self):
+        polarity_cases = [
+            ('release_apply', 'Release the brakes', '缓解制动', '施加制动'),
+            ('forward_reverse', 'Set Reverser to Forward', '将反向器设为前进', '将反向器设为后退'),
+            ('raise_lower', 'Raise the pantograph', '升起受电弓', '降下受电弓'),
+            ('open_close', 'Close the main circuit breaker', '合上主电路断路器', '断开主电路断路器'),
+            ('left_right', 'Open the left passenger doors', '打开左侧车门', '打开右侧车门'),
+            ('increase_decrease', 'Increase throttle to notch 3', '增加牵引至 3 档', '减小牵引至 3 档'),
+            ('activate_deactivate', 'Activate the master key', '开启主钥匙', '关闭主钥匙'),
+            ('isolate_unisolate', 'Isolate the brake cylinder', '隔离制动缸', '解除隔离制动缸'),
+            ('couple_uncouple', 'Couple to the freight consist', '与货运编组连挂', '与货运编组解挂'),
+        ]
+        for label, src, old_zh, bad_zh in polarity_cases:
+            reasons = text_ops.review_regression_reasons(src, old_zh, bad_zh)
+            self.assertIn(f'polarity_flipped:{label}', reasons)
+
+        # Legitimate fix when old_zh had wrong polarity must be allowed
+        self.assertEqual(
+            text_ops.review_regression_reasons('Release the brakes', '施加制动', '缓解制动'),
+            [],
+        )
+
+        # Negation drop & hallucination
+        self.assertIn(
+            'negation_dropped',
+            text_ops.review_regression_reasons('Do not exceed 40 mph', '切勿超过 40 英里/小时', '请超过 40 英里/小时'),
+        )
+        self.assertIn(
+            'negation_hallucinated',
+            text_ops.review_regression_reasons('Apply full service brake', '施加常用全制动', '切勿施加常用全制动'),
+        )
+
+        # Number & unit regressions
+        self.assertIn(
+            'number_regressed',
+            text_ops.review_regression_reasons(
+                'Proceed to Platform 3 at 40 mph',
+                '以 40 英里/小时驶向 3 号站台',
+                '以 50 英里/小时驶向 3 号站台',
+            ),
+        )
+        self.assertIn(
+            'unit_regressed:mph_vs_kmh',
+            text_ops.review_regression_reasons(
+                'Speed limit is 60 mph',
+                '限速为 60 英里/小时',
+                '限速为 60 公里/小时',
+            ),
+        )
+
+    def test_official_fixes_manifest_passes_p1_gate_and_rejects_bad_entry(self):
+        import locres
+        import official_sources
+
+        # 1) resolve_fixes must reject any entry failing check_hard_p1_issues
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_manifest = Path(tmp) / 'bad_fixes.json'
+            src = 'Close the Main Circuit Breaker'
+            bad_manifest.write_text(
+                json.dumps([{
+                    'pak': 'TestDLC',
+                    'slot': 'Test/zh/Test.locres',
+                    'native_hash': locres.native_hash(src),
+                    'source': src,
+                    'previous': '关闭主电路断路器',
+                    'translation': '关闭主电路断路器',
+                    'reason': 'bad',
+                    'keys': ['/K1'],
+                }], ensure_ascii=False),
+                encoding='utf-8',
+            )
+            with self.assertRaises(ValueError):
+                official_sources.resolve_fixes(bad_manifest, {}, {}, ('en', 'en-GB', 'en-US', 'zh-Hans', 'zh-CN', 'zh'))
+
+        # 2) Real official_fixes.json in repo must have zero hard-P1 violations
+        manifest_path = Path(__file__).resolve().parent / 'official_fixes.json'
+        if manifest_path.exists():
+            entries = json.loads(manifest_path.read_text(encoding='utf-8'))
+            failures = []
+            for idx, group in enumerate(entries):
+                bad = text_ops.check_hard_p1_issues(group['source'], group['translation'])
+                if bad:
+                    failures.append((idx, group['pak'], bad, group['source'], group['translation']))
+            self.assertEqual(failures, [], f'official_fixes.json contains hard-P1 violations: {failures[:5]}')
+
+    def test_module3_pak_cleaning_title_match_and_wiki_lookup_fallback(self):
+        import reference_pass
+
+        self.assertEqual(reference_pass._clean_pak_query('DLG_DB_BR146-2'), 'DB BR 146')
+        self.assertEqual(reference_pass._clean_pak_query('SHB_DB_BR423'), 'DB BR 423')
+        self.assertEqual(reference_pass._clean_pak_query('Mittenwaldbahn_Route_Gameplay'), 'Mittenwaldbahn')
+        self.assertTrue(reference_pass._is_generic_facility_phrase('North Siding'))
+        self.assertFalse(reference_pass._is_generic_facility_phrase('Bletchley Yard'))
+
+        # Strict title overlap: reject unrelated main-line or wrong locomotive class
+        self.assertFalse(reference_pass._title_matches_term('Runcorn', 'West Coast Main Line'))
+        self.assertFalse(reference_pass._title_matches_term('DB BR 146', 'DB Class 185'))
+        self.assertTrue(reference_pass._title_matches_term('DB BR 146', 'DB-Baureihe 146'))
+        self.assertTrue(reference_pass._title_matches_term('DB BR 146', 'DB Class 146'))
+
+        # Mocked Wikipedia: de.wiki returns disambiguation / missing, en.wiki direct title returns real railway summary
+        class _FakeResp:
+            def __init__(self, data):
+                self._data = data
+            def raise_for_status(self):
+                return None
+            def json(self):
+                return self._data
+
+        def _fake_get(url, params=None, headers=None, timeout=None, allow_redirects=False):
+            params = params or {}
+            if 'de.wikipedia.org' in url:
+                if 'titles' in params:
+                    return _FakeResp({'query': {'pages': {'-1': {'missing': ''}}}})
+                return _FakeResp({'query': {'search': [{'pageid': 11, 'title': 'Mittenwaldbahn (Begriffsklärung)', 'snippet': 'Mittenwaldbahn steht für Eisenbahn'}]}})
+            if 'en.wikipedia.org' in url and 'titles' in params:
+                return _FakeResp({
+                    'query': {
+                        'pages': {
+                            '99': {
+                                'title': 'Mittenwald Railway',
+                                'extract': 'The Mittenwald Railway is an electrified railway line linking Innsbruck in Austria with Garmisch-Partenkirchen in Germany.',
+                            }
+                        }
+                    }
+                })
+            return _FakeResp({'query': {'search': []}})
+
+        info = reference_pass._wiki_lookup_local('Mittenwald Railway', 'de_at', _fake_get)
+        self.assertEqual(info['lang'], 'en')
+        self.assertIn('electrified railway line', info['summary'])
+
+    def test_module3_dossier_v2_cache_hygiene_and_ai_plan_verify(self):
+        import reference_pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            # 1) Legacy v1 cache (no schema_version) must have dirty wiki_notes evicted when offline
+            (cache_dir / 'DresdenLeipzig.json').write_text(
+                json.dumps({
+                    'pak': 'DresdenLeipzig',
+                    'region': 'de_at',
+                    'stations': {'Dresden Hbf': '德累斯顿中央车站'},
+                    'terms': {'PZB': 'PZB'},
+                    'wiki_notes': {
+                        'DirtyTerm': {'lang': 'de', 'title': 'Wrong Line', 'summary': 'Some wrong railway article'},
+                    },
+                }, ensure_ascii=False),
+                encoding='utf-8',
+            )
+            offline_dos = reference_pass.build_pak_dossier(
+                'DresdenLeipzig', 'de_at', ['Proceed to Dresden Hbf'],
+                cache_dir=cache_dir, online=False, save_cache=False,
+            )
+            self.assertEqual(offline_dos['wiki_notes'], {})
+            self.assertEqual(offline_dos['route_brief'], '')
+            self.assertIn('Dresden Hbf', offline_dos['stations'])
+
+            # 2) Online build with AI planner & verifier: persists schema_version=2, keeps only usable=True, sets route_brief
+            class _FakeResp:
+                def __init__(self, data):
+                    self._data = data
+                def raise_for_status(self):
+                    return None
+                def json(self):
+                    return self._data
+
+            def _fake_get(url, params=None, headers=None, timeout=None, allow_redirects=False):
+                params = params or {}
+                title_q = params.get('titles', '')
+                if title_q == 'Leipzig–Dresden railway':
+                    return _FakeResp({'query': {'pages': {'101': {'title': 'Leipzig–Dresden railway', 'extract': 'The Leipzig–Dresden railway is a 15 kV AC electrified railway line operated by Deutsche Bahn.'}}}})
+                if title_q == 'BadTerm':
+                    return _FakeResp({'query': {'pages': {'102': {'title': 'BadTerm', 'extract': 'BadTerm is a railway museum in another country.'}}}})
+                return _FakeResp({'query': {'pages': {'-1': {'missing': ''}}, 'search': []}})
+
+            def _plan_fn(pak_n, reg_n, pak_q, sta_list, raw_cands, samples):
+                return {'route_queries': ['Leipzig–Dresden railway'], 'rolling_stock_queries': [], 'term_queries': ['BadTerm']}
+
+            def _verify_fn(pak_n, reg_n, sta_list, fetched):
+                return {
+                    'route_brief': '线路：莱比锡—德累斯顿铁路（Leipzig–Dresden railway），DB 运营，15 kV 交流接触网，PZB/LZB 信号。',
+                    'verified_notes': {
+                        'Leipzig–Dresden railway': {'usable': True, 'summary': '德国莱比锡—德累斯顿干线铁路'},
+                        'BadTerm': {'usable': False, 'summary': ''},
+                    },
+                }
+
+            online_dos = reference_pass.build_pak_dossier(
+                'DresdenLeipzig', 'de_at', ['Welcome to Leipzig–Dresden railway'],
+                cache_dir=cache_dir, online=True, save_cache=True,
+                get=_fake_get, llm_plan_fn=_plan_fn, llm_verify_fn=_verify_fn,
+            )
+            self.assertEqual(online_dos['schema_version'], 2)
+            self.assertIn('15 kV', online_dos['route_brief'])
+            self.assertIn('Leipzig–Dresden railway', online_dos['wiki_notes'])
+            self.assertNotIn('BadTerm', online_dos['wiki_notes'])
+
+            # System prompt always includes route_brief; wiki_context only includes batch-matched terms
+            sys_blk = reference_pass.format_pak_dossier_prompt(online_dos, include_wiki=False)
+            self.assertIn('本包线路与车型背景', sys_blk)
+            self.assertIn('15 kV', sys_blk)
+            self.assertEqual(reference_pass.format_pak_wiki_context(online_dos, batch_sources=['Release the brakes']), '')
+            self.assertIn('莱比锡', reference_pass.format_pak_wiki_context(online_dos, batch_sources=['Welcome to Leipzig–Dresden railway']))
+
+    def test_stage1_station_confidence_and_wiki_hints(self):
+        import reference_pass
+
+        # Locked dict always high
+        self.assertEqual(text_ops.assess_station_confidence('Runcorn', '朗科恩', in_locked_dict=True), ('high', []))
+        # Clean wiki-verified station -> high
+        self.assertEqual(
+            text_ops.assess_station_confidence('Runcorn', '朗科恩', verified_by_wiki=True, wiki_checked=True),
+            ('high', []),
+        )
+        # Unverified non-station facility -> low
+        conf_fac, reasons_fac = text_ops.assess_station_confidence(
+            'North Reversing Siding', '北折返侧线', verified_by_wiki=False, wiki_checked=True,
+        )
+        self.assertEqual(conf_fac, 'low')
+        self.assertIn('facility_not_station', reasons_fac)
+        self.assertIn('wiki_unverified', reasons_fac)
+        # Leftover Latin or severe length mismatch -> low
+        conf_lat, reasons_lat = text_ops.assess_station_confidence('Runcorn', 'Runcorn站')
+        self.assertEqual(conf_lat, 'low')
+        self.assertIn('leftover_latin', reasons_lat)
+        conf_len, reasons_len = text_ops.assess_station_confidence('Runcorn', '兰开斯特大中央总站')
+        self.assertEqual(conf_len, 'low')
+        self.assertIn('length_mismatch', reasons_len)
+
+        # Station wiki lookup + cache persistence
+        class _FakeResp:
+            def __init__(self, data):
+                self._data = data
+            def raise_for_status(self):
+                return None
+            def json(self):
+                return self._data
+
+        calls = []
+        def _fake_get(url, params=None, headers=None, timeout=None, allow_redirects=False):
+            params = params or {}
+            calls.append(params.get('titles') or params.get('srsearch'))
+            if params.get('titles') == 'Runcorn railway station':
+                return _FakeResp({
+                    'query': {
+                        'pages': {
+                            '501': {
+                                'title': 'Runcorn railway station',
+                                'extract': 'Runcorn railway station serves the town of Runcorn in Cheshire, England, on the West Coast Main Line.',
+                            }
+                        }
+                    }
+                })
+            return _FakeResp({'query': {'pages': {'-1': {'missing': ''}}, 'search': []}})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp) / 'station_wiki_cache.json'
+            hints = reference_pass.lookup_station_wiki_hints(
+                [('uk', 'Runcorn')], cache_path=cache_path, online=True, limit=5, get=_fake_get,
+            )
+            self.assertIn(('uk', 'Runcorn'), hints)
+            self.assertIn('Cheshire', hints[('uk', 'Runcorn')]['summary'])
+            self.assertTrue(cache_path.is_file())
+            # Offline second read hits cache without network calls
+            prev_calls = len(calls)
+            hints2 = reference_pass.lookup_station_wiki_hints(
+                [('uk', 'Runcorn')], cache_path=cache_path, online=False, get=_fake_get,
+            )
+            self.assertEqual(len(calls), prev_calls)
+            self.assertIn(('uk', 'Runcorn'), hints2)
+
 
 if __name__ == '__main__':
     unittest.main()

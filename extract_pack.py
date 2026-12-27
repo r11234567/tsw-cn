@@ -855,7 +855,7 @@ def main(argv=None):
                             counts['fix_keys'] += 1
                         counts['pending'] += 1
                 elif (slot, key) in exact_fixes:
-                    entries_out.append([key, h, exact_fixes[slot,key], None])
+                    entries_out.append([key, h, exact_fixes[slot,key], None, source])
                     counts['stock_corrected'] += 1
                 elif key in fix_keys:
                     german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
@@ -903,7 +903,7 @@ def main(argv=None):
                                 counts['stock_p1_kicked'] += 1
                                 counts['pending'] += 1
                         else:
-                            entries_out.append([key, h, oz[1], None])
+                            entries_out.append([key, h, oz[1], None, source])
                             counts['official_zh'] += 1
                 elif not is_translatable(source):
                     entries_out.append([key, h, source, None])

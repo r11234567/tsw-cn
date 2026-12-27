@@ -111,7 +111,8 @@ def inspect_pak(input_zip: Path, pak_path: Path, repak_bin: Path = REPAK) -> tup
         summary['pak_kind_mods'] = 1
         for mod_name, mod_data in mod_tables.get('mods', {}).items():
             for slot, rows in mod_data.get('native_tables', {}).items():
-                for key, h, literal, sid in rows:
+                for entry_row in rows:
+                    key, h, literal, sid = entry_row[:4]
                     check_entry(mod_name, slot, key, h, sid, literal)
             for key, h, sid in mod_data.get('core_additions', []):
                 check_entry(mod_name, additions_slot, key, h, sid, None)
@@ -122,7 +123,8 @@ def inspect_pak(input_zip: Path, pak_path: Path, repak_bin: Path = REPAK) -> tup
                 summary['missing_table'] += 1
                 issues_out.append({'pak': tbl_meta['pak'], 'slot': slot, 'key': '', 'issues': 'missing_table', 'source': '', 'zh': ''})
                 continue
-            for key, h, literal, sid in tbl_meta['entries']:
+            for entry_row in tbl_meta['entries']:
+                key, h, literal, sid = entry_row[:4]
                 check_entry(tbl_meta['pak'], slot, key, h, sid, literal)
 
     inconsistent = {st: sorted(vars_set) for st, vars_set in station_variants.items() if len(vars_set) > 1}
