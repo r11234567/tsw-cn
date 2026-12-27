@@ -4983,10 +4983,44 @@ def _ensure_hf_gguf(repo: str, filenames: list[str], *, revision: str | None = N
         need = max(0, required_bytes - cached_bytes)
         if shutil.disk_usage(LOCAL_CACHE).free < need:
             raise RuntimeError(f'Colab 虚拟机磁盘空间不足 (下载 {repo} 需要约 {need / 1e9:.1f} GB 可用空间)。')
-    weights = [
-        hf_hub_download(repo, name, revision=revision, cache_dir=model_cache, token=False)
-        for name in filenames
-    ]
+    hf_tok: str | bool = os.environ.get('HF_TOKEN') or os.environ.get('HUGGING_FACE_HUB_TOKEN') or False
+    if not hf_tok and IN_COLAB:
+        try:
+            from google.colab import userdata as _colab_ud
+            _sec = _colab_ud.get('HF_TOKEN')
+            if _sec:
+                hf_tok = _sec
+        except Exception:
+            pass
+    weights: list[str] = []
+    for name in filenames:
+        backoffs = (12, 25, 45)
+        last_exc: Exception | None = None
+        for attempt in range(len(backoffs) + 1):
+            try:
+                weights.append(hf_hub_download(repo, name, revision=revision, cache_dir=model_cache, token=hf_tok))
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                msg = str(exc).lower()
+                is_transient = any(
+                    k in msg
+                    for k in ('429', 'too many requests', 'cas client error', 'file reconstruction error', 'timeout', '502', '503', '504', 'connection')
+                )
+                if not is_transient or attempt >= len(backoffs):
+                    raise
+                if any(k in msg for k in ('429', 'too many requests', 'cas client error', 'file reconstruction error')):
+                    os.environ['HF_HUB_DISABLE_XET'] = '1'
+                wait_s = backoffs[attempt]
+                print(
+                    f'[HF下载重试] {name} 遇到临时限流/网络波动 ({type(exc).__name__})，'
+                    f'已切换标准 HTTP 断点续传并等待 {wait_s}s 后第 {attempt + 2} 次尝试...',
+                    flush=True,
+                )
+                time.sleep(wait_s)
+        if last_exc is not None:
+            raise last_exc
     return weights[0]
 
 

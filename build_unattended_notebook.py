@@ -191,6 +191,9 @@ def _decide_recovery(stage: str, exc: BaseException, exc_text: str) -> tuple[str
         return ('LOWER_SLOTS', '检测到并发看门狗熔断（长时间零进展），降低并发槽位并重启推理服务')
     if any(k in low for k in ('connectionerror', 'remotedisconnected', 'connection refused', 'broken pipe', 'server exited', 'poll()')):
         return ('LOWER_SLOTS', '检测到推理服务断连或异常退出，降并发重启服务后断点续跑')
+    if any(k in low for k in ('429', 'too many requests', 'cas client error', 'file reconstruction error')):
+        os.environ['HF_HUB_DISABLE_XET'] = '1'
+        return ('RETRY_SAME', '检测到 HuggingFace CDN 429 限流/分片重建失败，已关闭 Xet 改用标准 HTTP 退避续传')
     if any(k in low for k in ('timeout', 'readtimeout', '502', '503', '504', 'temporarily unavailable')):
         return ('RETRY_SAME', '检测到临时超时/网关波动，重启服务后退避重试')
     return _ask_model_diagnose(stage, exc_text, _capture_snapshot())
@@ -215,7 +218,7 @@ def _apply_recovery(action: str):
         time.sleep(5)
     elif action == 'RETRY_SAME':
         stop_server()
-        time.sleep(8)
+        time.sleep(15)
 
 
 def _run_stage_with_recovery(stage_name: str, fn):
@@ -271,31 +274,36 @@ try:
     _log_event(f'启动无人值守全量流程 | RUN_TAG={RUN_TAG} | 输入包={INPUT_FILE.name} | 归档目录={_RELEASE_DIR}')
 
     # --- 阶段 1：一译 + 自动补漏循环 ---
-    confirmed_stubborn = False
+    _review_only_mode = bool(globals().get('REVIEW_ONLY', False))
+    confirmed_stubborn = _review_only_mode
     stall_rounds = 0
 
-    for heal_round in range(1, UNATTENDED_MAX_HEAL_ROUNDS + 1):
-        rem_before, total_sel, _ = _count_remaining()
-        _log_event(f'[一译/补漏 第 {heal_round}/{UNATTENDED_MAX_HEAL_ROUNDS} 轮] 当前待译/待补 {rem_before:,} / {total_sel:,}')
-        if rem_before == 0:
-            _log_event('[一译完成] 待补已清零，直接进入二审与长段润色。')
-            break
-        _run_stage_with_recovery(f'translate_round_{heal_round}', _do_translate_pass)
-        flush_jsonl_tm()
-        rem_after, total_sel, _ = _count_remaining()
-        _log_event(f'[一译/补漏 第 {heal_round} 轮结束] 剩余待补 {rem_after:,} / {total_sel:,}')
-        if rem_after == 0:
-            _log_event('[一译完成] 所有条目已全部补齐。')
-            break
-        if rem_after >= rem_before:
-            stall_rounds += 1
-            _log_event(f'[补漏停滞] 连续停滞第 {stall_rounds} 轮（剩余 {rem_after:,} 条无减少）')
-            if stall_rounds >= 2:
-                confirmed_stubborn = True
-                _log_event(f'[确认顽固] 连续 2 轮零进展，确认剩余 {rem_after:,} 条为顽固失败项，停止继续空转补漏。')
+    if _review_only_mode:
+        rem_ro, total_ro, _ = _count_remaining()
+        _log_event(f'[续审直通] REVIEW_ONLY=True，跳过一译与补漏（当前待补 {rem_ro:,} / {total_ro:,}），直接进入二审与打包。')
+    else:
+        for heal_round in range(1, UNATTENDED_MAX_HEAL_ROUNDS + 1):
+            rem_before, total_sel, _ = _count_remaining()
+            _log_event(f'[一译/补漏 第 {heal_round}/{UNATTENDED_MAX_HEAL_ROUNDS} 轮] 当前待译/待补 {rem_before:,} / {total_sel:,}')
+            if rem_before == 0:
+                _log_event('[一译完成] 待补已清零，直接进入二审与长段润色。')
                 break
-        else:
-            stall_rounds = 0
+            _run_stage_with_recovery(f'translate_round_{heal_round}', _do_translate_pass)
+            flush_jsonl_tm()
+            rem_after, total_sel, _ = _count_remaining()
+            _log_event(f'[一译/补漏 第 {heal_round} 轮结束] 剩余待补 {rem_after:,} / {total_sel:,}')
+            if rem_after == 0:
+                _log_event('[一译完成] 所有条目已全部补齐。')
+                break
+            if rem_after >= rem_before:
+                stall_rounds += 1
+                _log_event(f'[补漏停滞] 连续停滞第 {stall_rounds} 轮（剩余 {rem_after:,} 条无减少）')
+                if stall_rounds >= 2:
+                    confirmed_stubborn = True
+                    _log_event(f'[确认顽固] 连续 2 轮零进展，确认剩余 {rem_after:,} 条为顽固失败项，停止继续空转补漏。')
+                    break
+            else:
+                stall_rounds = 0
 
     # --- 阶段 2：Gemma 4 31B 异构二审 + Pass-2b 长段去翻译腔润色 ---
     _log_event('[二审/润色] 开始执行 Gemma 4 31B 高危审校与长段叙事润色...')
@@ -324,7 +332,7 @@ try:
     elif confirmed_stubborn and rem_final <= UNATTENDED_STUBBORN_FALLBACK_MAX:
         allow_partial_pack = True
         _log_event(
-            f'[门禁放行-顽固Fallback] 已连续复跑确认剩余 {rem_final} 条为顽固项'
+            f'[门禁放行-顽固Fallback] 已确认剩余 {rem_final} 条为顽固项'
             f'（<= 上限 {UNATTENDED_STUBBORN_FALLBACK_MAX}），允许带 fallback.csv 打包导出。'
         )
     else:
@@ -499,6 +507,12 @@ def build_unattended():
     - **报错自愈**：遇 OOM / 服务断连 / JSONL 坏行 / 超时自动诊断并重试（每阶段最多 2 次）；非崩溃异常会交由在线模型自诊断；若仍失败则写入 `ERROR_DIAGNOSIS.md` 到 Drive 后硬报错并销毁 Runtime，不空烧算力。
     ''')
 
+    preview_guarded = (
+        "if globals().get('REVIEW_ONLY'):\n"
+        "    print('[续审直通] REVIEW_ONLY=True，跳过 Qwen 试译，Cell 2 将直接进入 Gemma 4 31B 三级二审与打包。')\n"
+        "else:\n"
+        + '\n'.join(('    ' + ln if ln.strip() else '') for ln in rt['preview'].splitlines())
+    )
     cell1_code = '\n\n'.join([
         _patch_config_for_unattended(rt['config']),
         rt['load'],
@@ -510,7 +524,7 @@ def build_unattended():
         rt['backend'],
         bench,
         calibrate,
-        rt['preview'],
+        preview_guarded,
     ])
     add('markdown', '## Cell 1：全自动初始化、挂载 Drive、启动模型并试译')
     add('code', cell1_code)
