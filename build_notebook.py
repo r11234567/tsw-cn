@@ -129,7 +129,7 @@ if (CALIBRATE or COMPARE_QUANTS) and not REVIEW_ONLY:
 def build_pilot(
     paks: list[str] | None = None,
     out_path: Path | None = None,
-    run_tag: str = 'studio-v9-pilot-fresh',
+    run_tag: str = 'studio-v931-pilot-fresh',
 ):
     """Build a ready-to-upload fresh pilot Colab notebook (zero historical TM reuse) without altering the generic repo notebook."""
     if not NOTEBOOK_OUT.is_file():

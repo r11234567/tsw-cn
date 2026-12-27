@@ -10,6 +10,7 @@ import zipfile
 from pathlib import Path
 
 import import_official_audit
+import reference_pass
 import text_ops
 
 
@@ -469,6 +470,162 @@ class TestWorkflowP1Fixes(unittest.TestCase):
             )
             self.assertEqual(len(calls), prev_calls)
             self.assertIn(('uk', 'Runcorn'), hints2)
+
+    def test_design_review_regression_fixes(self):
+        # 1. Unified coupling distance rule passes BOTH hard_rejection_reasons and check_hard_p1_issues
+        src_couple = "You've stopped short of coupling distance"
+        zh_couple = "你目前还不在连挂距离内"
+        self.assertEqual(text_ops.hard_rejection_reasons(src_couple, zh_couple, mode='general'), [])
+        self.assertEqual(text_ops.check_hard_p1_issues(src_couple, zh_couple), [])
+        # Genuine mistranslation still blocked in both
+        self.assertTrue(text_ops.hard_rejection_reasons(src_couple, '你已在连挂范围内', mode='general'))
+        self.assertTrue(text_ops.check_hard_p1_issues(src_couple, '你已在连挂范围内'))
+
+        # 2. Expanded review_regression_reasons: before/after, at least/at most, dual-polarity order swap, number order
+        self.assertTrue(any('polarity_flipped:before_after' in r for r in text_ops.review_regression_reasons(
+            'Apply brakes before entering the tunnel',
+            '进入隧道前施加制动',
+            '进入隧道后施加制动',
+        )))
+        self.assertTrue(any('polarity_flipped:at_least_at_most' in r for r in text_ops.review_regression_reasons(
+            'Wait at least 30 seconds',
+            '至少等待 30 秒',
+            '最多等待 30 秒',
+        )))
+        self.assertTrue(any('polarity_order_swapped:release_apply' in r for r in text_ops.review_regression_reasons(
+            'Release the brake and apply throttle',
+            '缓解制动并施加牵引',
+            '施加牵引并缓解制动',
+        )))
+        self.assertTrue(any('polarity_order_swapped:brake_throttle' in r for r in text_ops.review_regression_reasons(
+            'Move the brake handle then the throttle',
+            '先操作制动手柄再操作牵引手柄',
+            '先操作牵引手柄再操作制动手柄',
+        )))
+        self.assertTrue(any('number_order_regressed' in r for r in text_ops.review_regression_reasons(
+            'Reduce speed from 60 to 30 mph',
+            '将速度从 60 降至 30 英里/小时',
+            '将速度从 30 降至 60 英里/小时',
+        )))
+
+        # 3. Strict _title_matches_term: reject York -> New York and Class 15 -> Class 150
+        self.assertFalse(reference_pass._title_matches_term('York', 'New York railway station'))
+        self.assertTrue(reference_pass._title_matches_term('York', 'York railway station'))
+        self.assertFalse(reference_pass._title_matches_term('Class 15', 'British Rail Class 150'))
+        self.assertTrue(reference_pass._title_matches_term('Class 150', 'British Rail Class 150'))
+
+        # 4. Strict AI verification gating & use_web_context decoupling in build_pak_dossier
+        class _FakeResp:
+            def __init__(self, data):
+                self._data = data
+            def raise_for_status(self):
+                return None
+            def json(self):
+                return self._data
+
+        def _fake_wiki_get(url, params=None, headers=None, timeout=None, allow_redirects=False):
+            params = params or {}
+            title = params.get('titles') or ''
+            if title in ('British Rail Class 150', 'Class 150'):
+                return _FakeResp({
+                    'query': {
+                        'redirects': [{'from': 'Class 150', 'to': 'British Rail Class 150'}] if title == 'Class 150' else [],
+                        'pages': {
+                            '150': {
+                                'title': 'British Rail Class 150',
+                                'extract': 'British Rail Class 150 Sprinter is a diesel multiple unit built for British Rail.',
+                            }
+                        }
+                    }
+                })
+            return _FakeResp({'query': {'pages': {'-1': {'missing': ''}}, 'search': []}})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base_cache = Path(tmp) / 'dossiers'
+            srcs_150 = ['Drive the Class 150 to Leeds', 'Operate the Class 150 cab controls']
+            # 4a. LLM verify returns None -> verify_failed, never verified=True, empty route_brief
+            d_fail = reference_pass.build_pak_dossier(
+                'Class150', 'uk', srcs_150,
+                cache_dir=base_cache / 'fail', online=True, get=_fake_wiki_get,
+                llm_verify_fn=lambda *a, **k: None,
+            )
+            self.assertEqual(d_fail.get('verify_status'), 'verify_failed')
+            self.assertEqual(d_fail.get('wiki_notes'), {})
+            self.assertEqual(d_fail.get('route_brief'), '')
+            self.assertIn('Class 150', d_fail.get('raw_unverified_wiki', {}))
+            self.assertFalse(d_fail['raw_unverified_wiki']['Class 150'].get('verified'))
+
+            # 4b. LLM rejects all -> ai_rejected_all, drop ungrounded route_brief
+            d_rej = reference_pass.build_pak_dossier(
+                'Class150', 'uk', srcs_150,
+                cache_dir=base_cache / 'rej', online=True, get=_fake_wiki_get,
+                llm_verify_fn=lambda *a, **k: {'verified_notes': {'Class 150': {'usable': False}}, 'route_brief': 'Hallucinated brief'},
+            )
+            self.assertEqual(d_rej.get('verify_status'), 'ai_rejected_all')
+            self.assertEqual(d_rej.get('wiki_notes'), {})
+            self.assertEqual(d_rej.get('route_brief'), '')
+
+            # 4c. Verified cache is reused when online=False & use_web_context=True,
+            #     but stripped when use_web_context=False
+            ok_cache = base_cache / 'ok'
+            d_ok = reference_pass.build_pak_dossier(
+                'Class150', 'uk', srcs_150,
+                cache_dir=ok_cache, online=True, get=_fake_wiki_get,
+                llm_verify_fn=lambda *a, **k: {
+                    'verified_notes': {'Class 150': {'usable': True, 'summary': '英国 Class 150 柴油动车组'}},
+                    'route_brief': '英国 Class 150 柴油动车组',
+                },
+            )
+            self.assertEqual(d_ok.get('verify_status'), 'ai_verified')
+            self.assertIn('Class 150', d_ok.get('wiki_notes', {}))
+            self.assertEqual(d_ok.get('route_brief'), '英国 Class 150 柴油动车组')
+
+            d_cached = reference_pass.build_pak_dossier(
+                'Class150', 'uk', srcs_150,
+                cache_dir=ok_cache, online=False, use_web_context=True, save_cache=False,
+            )
+            self.assertIn('Class 150', d_cached.get('wiki_notes', {}))
+            self.assertEqual(d_cached.get('route_brief'), '英国 Class 150 柴油动车组')
+
+            d_off = reference_pass.build_pak_dossier(
+                'Class150', 'uk', srcs_150,
+                cache_dir=ok_cache, online=False, use_web_context=False, save_cache=False,
+            )
+            self.assertEqual(d_off.get('wiki_notes'), {})
+            self.assertEqual(d_off.get('route_brief'), '')
+
+        # 5. 5-tuple entries unpack cleanly in baseline.py and export_pending.py
+        import baseline
+        import export_pending
+        strings_5 = {'s1': {'s': 'Hello'}, 's2': {'s': 'World'}}
+        dlc_5 = {
+            'Game/Loc/Test.locres': {
+                'pak': 'TestPak',
+                'entries': [
+                    ['K1', 'h1', '你好', None, 'official_mem'],
+                    ['K2', 'h2', None, 's2', 'pending'],
+                ],
+            }
+        }
+        mods_5 = {
+            'core_path': 'Game/Loc/Core.locres',
+            'mods': {
+                'ModA': {
+                    'native_tables': {
+                        'Game/Loc/ModA.locres': [
+                            ['MK1', 'mh1', '固定', None, 'official_mem'],
+                            ['MK2', 'mh2', None, 's1', 'pending'],
+                        ]
+                    },
+                    'core_additions': [],
+                }
+            },
+        }
+        base_rows = list(baseline.entries(strings_5, dlc_5, mods_5))
+        self.assertEqual(len(base_rows), 2)
+        dlc_sids, mod_sids = export_pending._collect_pak_sids(dlc_5, mods_5, strings_5)
+        self.assertEqual(dlc_sids, {'TestPak': {'s2'}})
+        self.assertEqual(mod_sids, {'ModA': {'s1'}})
 
 
 if __name__ == '__main__':

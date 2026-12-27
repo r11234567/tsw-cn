@@ -12,7 +12,9 @@ COMPARE_QUANTS = False  # 额外下载并测速 Q4、Q5、Q5 XL，耗时较长
 CU_PER_HOUR = 0.0  # 可填写当前 Colab 实际每小时用量，0 表示不估算
 USE_OFFICIAL_EXAMPLES = False  # False(推荐): V9 语境优先与角色专属范例已取代 DTG 官中风格示例
 WEB_LOOKUP = True  # True(推荐): 每条线/每台车翻前自动联网检索维基/铁路术语并生成单包术语档案 (library/dossiers/)
+USE_WEB_CONTEXT = True  # True: 允许注入已核验的联网/缓存维基背景；False: 即使存在缓存也彻底屏蔽联网背景
 WEB_LIMIT = 12
+REVIEW_STAGE_PROPOSALS = True  # True(推荐): 复核阶段仅可证明修复直接写入正式 TM，语义改写落盘至 ai_review_proposals.csv 供确认
 REVIEW_ONLY = False  # 断线续审时设为 True，运行 1、2、3、5b，跳过 4 和 5a
 SCOPE = 'all'  # 'all' | 'dlc' | 'mods'
 INPUT_ZIP = 'AUTO_LATEST'  # 'AUTO_LATEST' 或文件名（例如 'TSW7-Full-Input.zip'）
@@ -1700,7 +1702,20 @@ def compute_work_plan(
         if p and s
     }
     audit_force_sids_flat = {str(s).strip() for s in (_meta_dict.get('audit_force_sids') or ()) if s}
-    audit_force_meta = _meta_dict.get('audit_force_meta') or {}
+    audit_force_meta = dict(_meta_dict.get('audit_force_meta') or {})
+    _sta_af_path = LIB_DIR / 'stage1_station_audit_force.json'
+    if _sta_af_path.is_file():
+        try:
+            _sta_af = json.loads(_sta_af_path.read_text(encoding='utf8'))
+            if isinstance(_sta_af, dict):
+                for p_s, s_id in (_sta_af.get('pairs') or ()):
+                    if p_s and s_id:
+                        audit_force_pairs.add((str(p_s).strip().lower(), str(s_id).strip()))
+                for mk, mv in (_sta_af.get('meta') or {}).items():
+                    if mk and isinstance(mv, dict):
+                        audit_force_meta.setdefault(str(mk), mv)
+        except (OSError, ValueError):
+            pass
 
     def is_forced_sid(sid: str, pak_name: str | None = None) -> bool:
         if force_all or sid in audit_force_sids_flat:
@@ -1770,18 +1785,20 @@ def compute_work_plan(
 
     if pending_edits:
         for slot, table in dlc_tables.items():
-            for key,h,_,sid in table['entries']:
+            for entry_row in table['entries']:
+                key, h, _, sid = entry_row[:4]
                 if sid:
-                    target = ('dlc',table['pak'],strings[sid]['s'])
+                    target = ('dlc', table['pak'], strings[sid]['s'])
                     if target in pending_edits:
-                        bind(target,slot,key,h)
+                        bind(target, slot, key, h)
         for pak, table in mod_tables.get('mods', {}).items():
             for slot, rows in table.get('native_tables', {}).items():
-                for key,h,_,sid in rows:
+                for entry_row in rows:
+                    key, h, _, sid = entry_row[:4]
                     if sid:
-                        target = ('mod',pak,strings[sid]['s'])
+                        target = ('mod', pak, strings[sid]['s'])
                         if target in pending_edits:
-                            bind(target,slot,key,h)
+                            bind(target, slot, key, h)
             for key,h,sid in table.get('core_additions', ()):
                 target = ('mod',pak,strings[sid]['s'])
                 if target in pending_edits:
@@ -3216,6 +3233,55 @@ def execute_translation_plan(
         finally:
             station_writes.finish()
 
+    # Stage 1 confidence audit FIRST: grade stations before locking them into stage1_station_terms & persist low-confidence audit flags
+    _assess_sta_fn = globals().get('assess_station_confidence')
+    if _assess_sta_fn is None:
+        try:
+            from text_ops import assess_station_confidence as _assess_sta_fn
+        except Exception:
+            _assess_sta_fn = None
+    _low_ep_keys: set[str] = set()
+    _trusted_stage1_map: dict[str, str] = {}
+    if callable(_assess_sta_fn) and plan.get('station_resolved'):
+        _sta_audit_rows = []
+        _user_ovr_cf = {k.strip().casefold() for k in (globals().get('TERM_OVERRIDES') or {}) if str(k).strip()}
+        for ep_id, zh_s in plan['station_resolved'].items():
+            ep_en = plan.get('station_texts', {}).get(ep_id, '')
+            if not ep_en or not zh_s:
+                continue
+            st_reg, st_pak, _ = station_scopes.get(ep_id, ('global', '', 'GLOBAL'))
+            _ts_map = trusted_stations(st_pak) if st_pak else {}
+            _is_locked = ep_en.strip().casefold() in _user_ovr_cf or ep_en in _ts_map
+            w_info = _sta_wiki_hints.get(((st_reg or 'global').lower(), ep_en.strip()))
+            conf, reasons = _assess_sta_fn(
+                ep_en, zh_s,
+                verified_by_wiki=bool(w_info and w_info.get('summary')),
+                in_locked_dict=_is_locked,
+                wiki_checked=_sta_wiki_checked,
+            )
+            if conf == 'low':
+                _low_ep_keys.add(ep_id)
+            elif conf == 'high':
+                _trusted_stage1_map[ep_id] = zh_s
+            _sta_audit_rows.append((conf, st_pak, st_reg, ep_en, zh_s, '|'.join(reasons), (w_info or {}).get('title', '')))
+        if _sta_audit_rows:
+            _order = {'low': 0, 'medium': 1, 'high': 2}
+            _sta_audit_rows.sort(key=lambda r: (_order.get(r[0], 9), r[1], r[3]))
+            try:
+                OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+                with (OUTPUT_DIR / 'stage1_stations_review.csv').open('w', encoding='utf-8-sig', newline='') as f:
+                    w = csv.writer(f)
+                    w.writerow(['confidence', 'pak', 'region', 'en', 'zh', 'reasons', 'wiki_title'])
+                    w.writerows(_sta_audit_rows)
+            except OSError:
+                pass
+            _n_low = sum(1 for r in _sta_audit_rows if r[0] == 'low')
+            _n_med = sum(1 for r in _sta_audit_rows if r[0] == 'medium')
+            if _n_low or _n_med:
+                print(f'[Stage 1 站名审计] 共 {len(_sta_audit_rows)} 个站名 | 低置信 {_n_low} | 标黄待扫 {_n_med} -> 已导出 stage1_stations_review.csv', flush=True)
+    else:
+        _trusted_stage1_map = dict(plan.get('station_resolved') or {})
+
     for sid, parts in plan['decomposed'].items():
         if (item_meta[sid][1], item_meta[sid][0]) in plan['resolved_scoped']:
             continue
@@ -3239,62 +3305,35 @@ def execute_translation_plan(
                     plan['resolved'][sid] = res
                 plan['resolved_scoped'][(item_meta[sid][1], item_meta[sid][0])] = res
 
-    # Stage 1 -> Stage 3 feedback: inject translated station names into Stage 3 scoped term matchers
-    plan['add_stage1_station_terms'](plan['station_resolved'])
-
-    # Stage 1 confidence audit: export scannable CSV (low -> medium -> high) and flag low-confidence stations for Pass-2 review
-    _assess_sta_fn = globals().get('assess_station_confidence')
-    if _assess_sta_fn is None:
+    # Persist low-confidence station audit_force flags to disk so plan rebuilds / restarts never drop them
+    if _low_ep_keys:
+        _af_pairs = plan.setdefault('audit_force_pairs', set())
+        _af_meta = plan.setdefault('audit_force_meta', {})
+        _persist_pairs = []
+        _persist_meta = {}
+        for sid, parts in (plan.get('decomposed') or {}).items():
+            pak_n = item_meta[sid][1]
+            o_k = endpoint_key(pak_n, parts['origin'])
+            d_k = endpoint_key(pak_n, parts['destination'])
+            if o_k in _low_ep_keys or d_k in _low_ep_keys:
+                pair = (pak_n.lower(), item_meta[sid][0])
+                _af_pairs.add(pair)
+                _persist_pairs.append([pair[0], pair[1]])
+                mk = f'{pak_n}::{item_meta[sid][0]}'
+                mv = {'reason': 'Stage 1 低置信度站名复核'}
+                _af_meta.setdefault(mk, mv)
+                _persist_meta[mk] = mv
         try:
-            from text_ops import assess_station_confidence as _assess_sta_fn
-        except Exception:
-            _assess_sta_fn = None
-    if callable(_assess_sta_fn) and plan.get('station_resolved'):
-        _sta_audit_rows = []
-        _low_ep_keys: set[str] = set()
-        _user_ovr_cf = {k.strip().casefold() for k in (globals().get('TERM_OVERRIDES') or {}) if str(k).strip()}
-        for ep_id, zh_s in plan['station_resolved'].items():
-            ep_en = plan.get('station_texts', {}).get(ep_id, '')
-            if not ep_en or not zh_s:
-                continue
-            st_reg, st_pak, _ = station_scopes.get(ep_id, ('global', '', 'GLOBAL'))
-            _ts_map = trusted_stations(st_pak) if st_pak else {}
-            _is_locked = ep_en.strip().casefold() in _user_ovr_cf or ep_en in _ts_map
-            w_info = _sta_wiki_hints.get(((st_reg or 'global').lower(), ep_en.strip()))
-            conf, reasons = _assess_sta_fn(
-                ep_en, zh_s,
-                verified_by_wiki=bool(w_info and w_info.get('summary')),
-                in_locked_dict=_is_locked,
-                wiki_checked=_sta_wiki_checked,
+            LIB_DIR.mkdir(parents=True, exist_ok=True)
+            (LIB_DIR / 'stage1_station_audit_force.json').write_text(
+                json.dumps({'pairs': _persist_pairs, 'meta': _persist_meta}, ensure_ascii=False, indent=2) + '\n',
+                encoding='utf8',
             )
-            if conf == 'low':
-                _low_ep_keys.add(ep_id)
-            _sta_audit_rows.append((conf, st_pak, st_reg, ep_en, zh_s, '|'.join(reasons), (w_info or {}).get('title', '')))
-        if _sta_audit_rows:
-            _order = {'low': 0, 'medium': 1, 'high': 2}
-            _sta_audit_rows.sort(key=lambda r: (_order.get(r[0], 9), r[1], r[3]))
-            try:
-                OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-                with (OUTPUT_DIR / 'stage1_stations_review.csv').open('w', encoding='utf-8-sig', newline='') as f:
-                    w = csv.writer(f)
-                    w.writerow(['confidence', 'pak', 'region', 'en', 'zh', 'reasons', 'wiki_title'])
-                    w.writerows(_sta_audit_rows)
-            except OSError:
-                pass
-            _n_low = sum(1 for r in _sta_audit_rows if r[0] == 'low')
-            _n_med = sum(1 for r in _sta_audit_rows if r[0] == 'medium')
-            if _n_low or _n_med:
-                print(f'[Stage 1 站名审计] 共 {len(_sta_audit_rows)} 个站名 | 低置信 {_n_low} | 标黄待扫 {_n_med} -> 已导出 stage1_stations_review.csv', flush=True)
-        if _low_ep_keys:
-            _af_pairs = plan.setdefault('audit_force_pairs', set())
-            _af_meta = plan.setdefault('audit_force_meta', {})
-            for sid, parts in (plan.get('decomposed') or {}).items():
-                pak_n = item_meta[sid][1]
-                o_k = endpoint_key(pak_n, parts['origin'])
-                d_k = endpoint_key(pak_n, parts['destination'])
-                if o_k in _low_ep_keys or d_k in _low_ep_keys:
-                    _af_pairs.add((pak_n.lower(), item_meta[sid][0]))
-                    _af_meta.setdefault(f'{pak_n}::{item_meta[sid][0]}', {'reason': 'Stage 1 低置信度站名复核'})
+        except OSError:
+            pass
+
+    # Stage 1 -> Stage 3 feedback: promote ONLY high-confidence / locked station names into scoped term matchers
+    plan['add_stage1_station_terms'](_trusted_stage1_map)
 
     # Stage 2: Template Representatives
     tpl_fallback = []
@@ -3533,6 +3572,7 @@ def execute_translation_plan(
                             bypass_stopwords=_user_ovr_k,
                             cache_dir=dossiers_dir,
                             online=bool(globals().get('WEB_LOOKUP', False)),
+                            use_web_context=bool(globals().get('USE_WEB_CONTEXT', True)),
                             limit=int(globals().get('WEB_LIMIT', 12)),
                             llm_plan_fn=_ai_plan_fn,
                             llm_verify_fn=_ai_verify_fn,
@@ -4504,6 +4544,8 @@ def run_ai_review(
     )
 
     changes: list[dict] = []
+    staged_proposals: list[dict] = []
+    unresolved_mandatory: list[dict] = []
     reviewed_total = 0
 
     if candidates:
@@ -4523,19 +4565,35 @@ def run_ai_review(
                 row['hint'] = '；'.join(hints_by_sid[wid])
             return row, (src_saved, cur_raw)
 
+        def _is_provable_dict_fix(src_s: str, old_s: str, new_s: str, r_terms: dict[str, str]) -> bool:
+            if not r_terms:
+                return False
+            for k_t, v_t in r_terms.items():
+                if k_t and v_t and k_t.lower() in src_s.lower() and v_t not in old_s and v_t in new_s:
+                    return True
+            return False
+
         def _rev_val(wid, res, tok):
             src_saved, cur_raw = tok
             sid = item_meta[wid][0]
             src = strings[sid]['s']
+            _p1_fn = globals().get('check_hard_p1_issues')
+            if _p1_fn is None:
+                from text_ops import check_hard_p1_issues as _p1_fn
+            cur_is_broken = bool(
+                hard_rejection_reasons(src, cur_raw, mode='general')
+                or _p1_fn(src, cur_raw)
+                or _blocked_pair(src, cur_raw)
+            )
             if res['ok']:
-                return {'ok': True, 'zh': cur_raw, 'note': ''}
+                return {'ok': True, 'zh': cur_raw, 'note': '', 'cur_broken': cur_is_broken}
             fixed = unmask_protected(res['zh'], src_saved)
             if not fixed:
                 _request_state.reject = 'marker_restore'
                 return None
             fixed = restore_line_endings(src, normalize_zh_punctuation(src, fixed))
             if fixed.strip() == cur_raw.strip() or re.sub(r'\s+', '', fixed) == re.sub(r'\s+', '', cur_raw):
-                return {'ok': True, 'zh': cur_raw, 'note': ''}
+                return {'ok': True, 'zh': cur_raw, 'note': '', 'cur_broken': cur_is_broken}
             _, pak_n, reg_n, *_ = item_meta[wid]
             row_terms = plan['match_terms_for'](src, reg_n, pak_n)
             fixed_hard = hard_rejection_reasons(src, fixed, mode='general')
@@ -4552,9 +4610,6 @@ def run_ai_review(
             guards = issues & {'number_mismatch','unsolicited_paren_gloss','token_mismatch','tag_dropped'}
             for reg_tag in review_regression_reasons(src, cur_raw, fixed, row_terms):
                 guards.add(reg_tag)
-            _p1_fn = globals().get('check_hard_p1_issues')
-            if _p1_fn is None:
-                from text_ops import check_hard_p1_issues as _p1_fn
             for p1_tag in _p1_fn(src, fixed):
                 guards.add(p1_tag)
             for name, canonical in plan.get('tiered_dicts',{}).get('L3',{}).get(pak_n,{}).items():
@@ -4563,11 +4618,11 @@ def run_ai_review(
                     break
             if guards or _blocked_pair(src, fixed) or fixed_hard:
                 _request_state.reject = '|'.join(sorted(guards or issues or fixed_hard)) or 'blocked_pair'
-                if guards and is_acceptable_translation(src, cur_raw, mode='general'):
-                    # Guard rejected a risky AI rewrite while cur_raw is already clean -> keep cur_raw without burning retries
-                    return {'ok': True, 'zh': cur_raw, 'note': ''}
+                if guards and not cur_is_broken and is_acceptable_translation(src, cur_raw, mode='general'):
+                    return {'ok': True, 'zh': cur_raw, 'note': '', 'cur_broken': False}
                 return None
-            return {'ok': False, 'zh': fixed, 'note': res['note'] or 'AI二审修正'}
+            provable = cur_is_broken or _is_provable_dict_fix(src, cur_raw, fixed, row_terms)
+            return {'ok': False, 'zh': fixed, 'note': res['note'] or 'AI二审修正', 'provable': provable, 'cur_broken': cur_is_broken}
 
         # Pre-load read-only per-pak dossiers (offline from LIB_DIR/dossiers) so Pass-2 review has full station/term/route_brief + batch-matched wiki context
         _rev_dossier_sys: dict[str, str] = {}
@@ -4594,6 +4649,7 @@ def run_ai_review(
                     bypass_stopwords=_user_ovr_k,
                     cache_dir=dossiers_dir,
                     online=False,
+                    use_web_context=bool(globals().get('USE_WEB_CONTEXT', True)),
                     save_cache=False,
                 )
                 _rev_dossiers[pak_n] = dos
@@ -4642,24 +4698,40 @@ def run_ai_review(
                     user_prefix=wiki_prefix,
                 )
             now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
+            stage_proposals = bool(globals().get('REVIEW_STAGE_PROPOSALS', True))
             tm_updates = []
             done_records = []
             local_changes = []
+            local_proposals = []
+            local_unresolved = []
             for wid, res in ans.items():
                 sid, pak_name, _reg, _lbl, tm_k = item_meta[wid]
                 final_zh = res['zh']
-                done_records.append({'k': tm_k, 'h': text_sha16(final_zh), 'ok': res['ok'], 'run': run_tag, 'ts': now_iso})
-                if not res['ok']:
-                    old_zh = resolved_scoped.get((pak_name, sid)) or plan['resolved'][sid]
-                    tm_updates.append({
-                        'k': tm_k, 'sid': sid, 'ctx': pak_name, 's': strings[sid]['s'], 'zh': final_zh,
-                        'stage': 'ai_review', 'note': res['note'],
-                        'run': run_tag, 'sess': session_id, 'model': model_name, 'ts': now_iso,
-                    })
-                    local_changes.append({
-                        'wid': wid, 'sid': sid, 'ctx': pak_name, 'note': res['note'],
-                        'source': strings[sid]['s'], 'old_zh': old_zh, 'new_zh': final_zh,
-                    })
+                old_zh = resolved_scoped.get((pak_name, sid)) or plan['resolved'][sid]
+                if res['ok']:
+                    if res.get('cur_broken'):
+                        local_unresolved.append({'wid': wid, 'sid': sid, 'ctx': pak_name, 'source': strings[sid]['s'], 'cur_zh': old_zh, 'reason': 'broken_original_unrepaired'})
+                    else:
+                        done_records.append({'k': tm_k, 'h': text_sha16(final_zh), 'ok': True, 'run': run_tag, 'ts': now_iso})
+                else:
+                    if res.get('provable') or not stage_proposals:
+                        done_records.append({'k': tm_k, 'h': text_sha16(final_zh), 'ok': False, 'run': run_tag, 'ts': now_iso})
+                        tm_updates.append({
+                            'k': tm_k, 'sid': sid, 'ctx': pak_name, 's': strings[sid]['s'], 'zh': final_zh,
+                            'stage': 'ai_review', 'note': res['note'],
+                            'run': run_tag, 'sess': session_id, 'model': model_name, 'ts': now_iso,
+                        })
+                        local_changes.append({
+                            'wid': wid, 'sid': sid, 'ctx': pak_name, 'note': res['note'],
+                            'source': strings[sid]['s'], 'old_zh': old_zh, 'new_zh': final_zh,
+                        })
+                    else:
+                        done_records.append({'k': tm_k, 'h': text_sha16(old_zh), 'ok': True, 'staged_proposal': True, 'run': run_tag, 'ts': now_iso})
+                        local_proposals.append({
+                            'wid': wid, 'sid': sid, 'ctx': pak_name, 'note': res['note'],
+                            'source': strings[sid]['s'], 'old_zh': old_zh, 'proposed_zh': final_zh,
+                            'run': run_tag, 'model': model_name, 'ts': now_iso,
+                        })
             if tm_updates:
                 review_writes.append(tm_updates)
             if done_records:
@@ -4667,7 +4739,11 @@ def run_ai_review(
             with _TM_LOCK:
                 reviewed_total += len(ans)
                 changes.extend(local_changes)
+                staged_proposals.extend(local_proposals)
+                unresolved_mandatory.extend(local_unresolved)
             return len(ans)
+
+        # staged_proposals and unresolved_mandatory are initialized above so they remain in scope when candidates is empty
 
         def _rev_sort_key(wid: str):
             sid, pak_name, region, _lbl, _tm_k = item_meta[wid]
@@ -4709,14 +4785,37 @@ def run_ai_review(
         finally:
             review_writes.finish()
             flush_jsonl_tm(AI_REVIEW_DONE_PATH)
+            try:
+                OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+                if staged_proposals:
+                    with (OUTPUT_DIR / 'ai_review_proposals.jsonl').open('a', encoding='utf-8') as pf:
+                        for p_row in staged_proposals:
+                            pf.write(json.dumps(p_row, ensure_ascii=False) + '\n')
+                    dedup_prop: dict[tuple[str, str, str, str], dict] = {}
+                    for p_row in staged_proposals:
+                        pk = (p_row['ctx'], p_row['source'], p_row['old_zh'], p_row['proposed_zh'])
+                        if pk not in dedup_prop:
+                            dedup_prop[pk] = {**p_row, 'count': 1}
+                        else:
+                            dedup_prop[pk]['count'] += 1
+                    with (OUTPUT_DIR / 'ai_review_proposals.csv').open('w', encoding='utf-8-sig', newline='') as cf:
+                        cw = csv.writer(cf)
+                        cw.writerow(['ctx', 'count', 'source', 'old_zh', 'proposed_zh', 'note'])
+                        for d_row in dedup_prop.values():
+                            cw.writerow([d_row['ctx'], d_row['count'], d_row['source'], d_row['old_zh'], d_row['proposed_zh'], d_row['note']])
+                (OUTPUT_DIR / 'ai_review_unresolved.json').write_text(
+                    json.dumps(unresolved_mandatory, ensure_ascii=False, indent=2) + '\n', encoding='utf-8',
+                )
+            except OSError:
+                pass
 
     changes_csv = OUTPUT_DIR / 'ai_review_changes.csv'
     if write_csv:
         _write_review_changes_csv(changes_csv, changes)
-    print(f'[{stage_label}完成] 共审校 {reviewed_total:,} 条 | 修正 {len(changes):,} 条 | 地名漂移提示 {len(drift_map):,} 条' + (f' | 变更明细: {changes_csv}' if write_csv else ''))
+    print(f'[{stage_label}完成] 共审校 {reviewed_total:,} 条 | 正式修正 {len(changes):,} 条 | 语义建议暂存 {len(staged_proposals):,} 条 | 未修复硬错误 {len(unresolved_mandatory):,} 条 | 地名漂移提示 {len(drift_map):,} 条' + (f' | 变更明细: {changes_csv}' if write_csv else ''))
     if reviewed_total<len(candidates):
         print(f'未通过审校结构校验 {len(candidates)-reviewed_total} 条，保留原译，可单独续审。')
-    return {'reviewed': reviewed_total, 'pending':len(candidates)-reviewed_total, 'fixed': len(changes), 'changes': changes, 'station_drift_count': len(drift_map), 'changes_csv': changes_csv}
+    return {'reviewed': reviewed_total, 'pending': len(candidates)-reviewed_total, 'fixed': len(changes), 'changes': changes, 'staged': len(staged_proposals), 'proposals': staged_proposals, 'unresolved': len(unresolved_mandatory), 'station_drift_count': len(drift_map), 'changes_csv': changes_csv}
 
 
 def partition_review_tiers(
@@ -4974,6 +5073,7 @@ def run_review_arbiter(
                 bypass_stopwords=_user_ovr_k,
                 cache_dir=dossiers_dir,
                 online=False,
+                use_web_context=bool(globals().get('USE_WEB_CONTEXT', True)),
                 save_cache=False,
             )
             _arb_dossiers[pak_n] = dos
@@ -5316,6 +5416,7 @@ def run_long_prose_polish(
                     bypass_stopwords=_user_ovr_k,
                     cache_dir=dossiers_dir,
                     online=False,
+                    use_web_context=bool(globals().get('USE_WEB_CONTEXT', True)),
                     save_cache=False,
                 )
                 _pol_dossiers[pak_n] = dos

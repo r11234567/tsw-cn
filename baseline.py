@@ -11,12 +11,14 @@ import text_ops
 
 def entries(strings, dlc, mods):
     for slot, table in dlc.items():
-        for key, h, _, sid in table['entries']:
+        for entry_row in table['entries']:
+            key, h, _, sid = entry_row[:4]
             if sid:
                 yield ('dlc', table['pak'], strings[sid]['s'], slot, key, h), sid
     for pak, table in mods.get('mods', {}).items():
         for slot, rows in table.get('native_tables', {}).items():
-            for key, h, _, sid in rows:
+            for entry_row in rows:
+                key, h, _, sid = entry_row[:4]
                 if sid:
                     yield ('mod', pak, strings[sid]['s'], slot, key, h), sid
         for key, h, sid in table.get('core_additions', []):

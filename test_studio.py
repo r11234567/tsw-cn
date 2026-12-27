@@ -2377,8 +2377,9 @@ class StudioTests(unittest.TestCase):
                     active_slots=1, scope='dlc', reuse_drive_tm=True,
                     review_scope='prose',
                 )
-                self.assertEqual(rev['fixed'], 1)
-                self.assertEqual(rev['changes'][0]['new_zh'], '1P07 - 周六夜缓行')
+                self.assertEqual(rev['fixed'], 0)
+                self.assertEqual(rev['staged'], 1)
+                self.assertEqual(rev['proposals'][0]['proposed_zh'], '1P07 - 周六夜缓行')
                 review_reqs = [r for r in req_log[4:] if r.get('chat_template_kwargs', {}).get('enable_thinking')]
                 self.assertGreaterEqual(len(review_reqs), 2)
                 self.assertEqual(review_reqs[0]['chat_template_kwargs'], {'enable_thinking': True, 'reasoning_effort': 'low'})

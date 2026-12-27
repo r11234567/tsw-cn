@@ -980,8 +980,8 @@ def main(argv=None):
                 slot, key = row['slot'], row['key']
                 table = dlc_tables_out.get(slot, {})
                 valid = any(
-                    k == key and h == int(row['hash']) and sid and strings_map[sid]['s'] == row['source']
-                    for k,h,_,sid in table.get('entries', ()))
+                    row_e[0] == key and row_e[1] == int(row['hash']) and row_e[3] and strings_map[row_e[3]]['s'] == row['source']
+                    for row_e in table.get('entries', ()))
                 if (row['action'] not in ('preserve','translate') or not row['zh'].strip()
                         or (row['action'] == 'preserve' and row['zh'] != row['source'])
                         or TOKEN.findall(row['source']) != TOKEN.findall(row['zh'])):

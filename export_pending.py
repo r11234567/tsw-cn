@@ -38,7 +38,8 @@ def _collect_pak_sids(dlc_tables: dict, mod_tables: dict, strings: dict, *,
     dlc_by_pak: dict[str, set[str]] = defaultdict(set)
     for tbl in dlc_tables.values():
         pak = tbl.get('pak') or 'unknown_dlc'
-        for _k, _h, _lit, sid in tbl.get('entries', ()):
+        for entry_row in tbl.get('entries', ()):
+            _k, _h, _lit, sid = entry_row[:4]
             if sid and sid in strings:
                 if skip_locked and tbl.get('key_edits', {}).get(_k, [])[:2] == [_h, strings[sid]['s']]:
                     continue
@@ -47,7 +48,8 @@ def _collect_pak_sids(dlc_tables: dict, mod_tables: dict, strings: dict, *,
     mod_by_pak: dict[str, set[str]] = defaultdict(set)
     for mod_name, mod_data in mod_tables.get('mods', {}).items():
         for rows in mod_data.get('native_tables', {}).values():
-            for _k, _h, _lit, sid in rows:
+            for entry_row in rows:
+                _k, _h, _lit, sid = entry_row[:4]
                 if sid and sid in strings:
                     mod_by_pak[mod_name].add(sid)
         for _k, _h, sid in mod_data.get('core_additions', ()):

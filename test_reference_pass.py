@@ -173,7 +173,9 @@ class ReferencePass(unittest.TestCase):
             return ns['run_ai_review'](strings,{},{},{},{},endpoint_url='', req_headers={},
                                        model_name='gemma-4-31B-it-IQ4_XS.gguf')
         res = review()
-        self.assertEqual((res['reviewed'],res['fixed']), (3,1))
+        # Non-provable semantic rewrites on valid originals are staged as proposals rather than mutating AI_TM_PATH directly
+        self.assertEqual((res['reviewed'], res['fixed'], res['staged']), (3, 0, 1))
+        self.assertTrue((ns['OUTPUT_DIR'] / 'ai_review_proposals.csv').is_file())
         self.assertNotIn(strings[keys[0]]['s'], seen[0])
         self.assertEqual(seen[1],seen[0][2:])
         self.assertEqual(review()['reviewed'],0)
@@ -211,7 +213,12 @@ class ReferencePass(unittest.TestCase):
         def fake_get(url, params=None, **kw):
             seen_urls.append((url, params.get('prop') if params else None))
             r = Mock(status_code=200)
-            if params.get('list') == 'search':
+            if params.get('titles'):
+                if params.get('titles') == 'Eastcroft Depot':
+                    r.json.return_value = {'query': {'pages': {'99': {'title': 'Eastcroft Depot', 'extract': 'Eastcroft Depot is a railway traction maintenance depot in Nottingham.'}}}}
+                else:
+                    r.json.return_value = {'query': {'pages': {'-1': {'missing': ''}}}}
+            elif params.get('list') == 'search':
                 r.json.return_value = {'query': {'search': [{'pageid': 99, 'title': 'Eastcroft Depot', 'snippet': 'UK railway depot siding'}]}}
             else:
                 r.json.return_value = {'query': {'pages': {'99': {'extract': 'Eastcroft Depot is a railway traction maintenance depot in Nottingham.'}}}}
@@ -220,7 +227,11 @@ class ReferencePass(unittest.TestCase):
         drafts = refs.research_route_unknowns(unknowns, self.root/'u_cache.json', self.root, online=True, limit=5, get=fake_get)
         self.assertIn('FreightlinerBRClass70', drafts)
         payload = json.loads(drafts['FreightlinerBRClass70'].read_text(encoding='utf8'))
-        self.assertIn('traction maintenance depot', payload['Eastcroft Down Siding']['summary'])
-        self.assertEqual(payload['Eastcroft Down Siding']['wiki_lang'], 'en')
+        # Strict title validation rejects approximate mismatch ('Eastcroft Depot' != 'Eastcroft Down Siding')
+        self.assertEqual(payload['Eastcroft Down Siding']['summary'], '')
+        # Exact title match still succeeds and never touches zh.wikipedia.org / langlinks
+        exact_info = refs._wiki_lookup_local('Eastcroft Depot', 'uk', fake_get)
+        self.assertIn('traction maintenance depot', exact_info['summary'])
+        self.assertEqual(exact_info['lang'], 'en')
         self.assertTrue(all(prop != 'langlinks' and 'zh.wikipedia.org' not in u for u, prop in seen_urls))
         self.assertTrue((self.root / 'unknown_terms_draft.csv').is_file())

@@ -963,7 +963,7 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'\bMedway\s+Valley\b', re.I), re.compile(r'梅德韦谷'), 'Medway Valley 请统一译作“梅德韦河谷”（如“梅德韦河谷线”），勿漏掉“河”字'),
     (re.compile(r'\bTrafford\s+Park\b', re.I), re.compile(r'特拉福德帕克'), 'Trafford Park 应译作“特拉福德公园”，勿音译为“特拉福德帕克”'),
     (re.compile(r'\bwagon\s+train\b', re.I), re.compile(r'货车列车'), 'wagon train 应译为“货运列车”，勿直译为“货车列车”'),
-    (re.compile(r'\bstopped\s+short\s+of\b', re.I), re.compile(r'已在连挂范围内|范围内停车|过近|太近|在连挂距离内'), 'stopped short of 指未到达/提前停车，严禁反译为“已在连挂范围内/范围内停车/过近/太近”'),
+    (re.compile(r'\bstopped\s+short\s+of\b', re.I), re.compile(r'(?<![不未没非])(?<!没有)(?<!并非)(?<!尚未)已在连挂范围内|(?<![不未没非])(?<!没有)(?<!并非)(?<!尚未)在连挂距离内|范围内停车|过近|太近'), 'stopped short of 指未到达/提前停车，严禁反译为“已在连挂范围内/范围内停车/过近/太近”'),
     (re.compile(r'\bDunblane\b', re.I), re.compile(r'阿洛厄'), 'Dunblane 应译为“邓布兰”，勿误译为“阿洛厄”'),
     (re.compile(r'\bCardiff\s+Central\b', re.I), re.compile(r'坎顿车库'), 'Cardiff Central 应译为“卡迪夫中央站”，勿误译为“坎顿车库”'),
     (re.compile(r'\bTilbury\b', re.I), re.compile(r'蒂尔堡'), '英国泰晤士河口 Tilbury 应译作“蒂尔伯里”，勿混淆为荷兰“蒂尔堡”（Tilburg）'),
@@ -2222,6 +2222,27 @@ _REVIEW_POLARITY_PAIRS: tuple[tuple[str, re.Pattern, re.Pattern, re.Pattern, re.
         re.compile(r'\b(?:uncouple|uncoupling|uncoupled)\b', re.I),
         re.compile(r'解挂|摘钩|解钩'),
     ),
+    (
+        'before_after',
+        re.compile(r'\bbefore\b', re.I),
+        re.compile(r'之前|以前|前(?![进方灯窗排门窗段端])'),
+        re.compile(r'\bafter\b', re.I),
+        re.compile(r'之后|以后|后(?![退方灯窗排门段端])'),
+    ),
+    (
+        'at_least_at_most',
+        re.compile(r'\b(?:at\s+least|no\s+less\s+than|minimum\s+of|or\s+more)\b', re.I),
+        re.compile(r'至少|不少于|最低|不低于|及以上|以上'),
+        re.compile(r'\b(?:at\s+most|no\s+more\s+than|maximum\s+of|up\s+to|or\s+less)\b', re.I),
+        re.compile(r'最多|至多|不超过|最高|不高于|及以下|以下'),
+    ),
+    (
+        'brake_throttle',
+        re.compile(r'\b(?:brake|brakes|braking)\b', re.I),
+        re.compile(r'制动|刹车'),
+        re.compile(r'\b(?:throttle|traction|regulator)\b', re.I),
+        re.compile(r'油门|牵引|节流阀|调节阀'),
+    ),
 )
 _REVIEW_EN_NEG_RE = re.compile(
     r"\b(?:not|never|don't|do\s+not|doesn't|does\s+not|didn't|did\s+not|cannot|can't|couldn't|won't|wouldn't|shouldn't|must\s+not|mustn't|without|no\s+longer)\b",
@@ -2300,7 +2321,7 @@ def review_regression_reasons(
         reasons.append('english_regression')
     if re.search(r'\bSummit\b', source) and re.search(r'\bSummit\b', new_zh):
         reasons.append('residual_summit_regressed')
-    # Hard deterministic operational polarity lock (replaces small-model self-verification)
+    # Hard deterministic operational polarity lock (single-polarity flip + dual-polarity order swap)
     for pol_name, en_a, zh_a, en_b, zh_b in _REVIEW_POLARITY_PAIRS:
         has_a = bool(en_a.search(source))
         has_b = bool(en_b.search(source))
@@ -2312,19 +2333,30 @@ def review_regression_reasons(
             if zh_b.search(old_zh) and not zh_a.search(old_zh) and (zh_a.search(new_zh) or not zh_b.search(new_zh)):
                 reasons.append(f'polarity_flipped:{pol_name}')
                 break
+        elif has_a and has_b:
+            # Both polarities appear in source (e.g. 'Release brakes and apply power' or 'Push left stick right'):
+            # catch action/direction swap when old_zh and new_zh invert their relative order
+            ma_old, mb_old = zh_a.search(old_zh), zh_b.search(old_zh)
+            ma_new, mb_new = zh_a.search(new_zh), zh_b.search(new_zh)
+            if ma_old and mb_old and ma_new and mb_new:
+                if (ma_old.start() < mb_old.start()) != (ma_new.start() < mb_new.start()):
+                    reasons.append(f'polarity_order_swapped:{pol_name}')
+                    break
     # Hard deterministic negation polarity lock
     src_has_neg = bool(_REVIEW_EN_NEG_RE.search(source))
     if src_has_neg and _REVIEW_ZH_NEG_RE.search(old_zh) and not _REVIEW_ZH_NEG_RE.search(new_zh):
         reasons.append('negation_dropped')
     elif not src_has_neg and not _REVIEW_EN_NEG_BROAD_RE.search(source) and not _REVIEW_ZH_PROHIBIT_RE.search(old_zh) and _REVIEW_ZH_PROHIBIT_RE.search(new_zh):
         reasons.append('negation_hallucinated')
-    # Hard deterministic number & physical unit lock
+    # Hard deterministic number value & order lock (catches '60 to 30' -> '30 to 60')
     src_nums = _REVIEW_NUM_RE.findall(source)
     if src_nums:
         old_nums = _REVIEW_NUM_RE.findall(old_zh)
         new_nums = _REVIEW_NUM_RE.findall(new_zh)
         if sorted(old_nums) == sorted(src_nums) and sorted(new_nums) != sorted(src_nums):
             reasons.append('number_regressed')
+        elif len(src_nums) >= 2 and old_nums == src_nums and new_nums != src_nums:
+            reasons.append('number_order_regressed')
     for unit_name, en_u, zh_u, conflict_u in _REVIEW_UNIT_LOCKS:
         if en_u.search(source) and not conflict_u[0].search(source):
             if zh_u.search(old_zh) and not conflict_u[1].search(old_zh) and conflict_u[1].search(new_zh):

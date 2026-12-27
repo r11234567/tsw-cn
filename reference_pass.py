@@ -381,7 +381,8 @@ _PAK_INTERNAL_PREFIX_RE = re.compile(
 _TITLE_GENERIC_STOP = {
     'the', 'of', 'and', 'to', 'in', 'on', 'at', 'by', 'for', 'a', 'an', 'der', 'die', 'das', 'und',
     'de', 'la', 'le', 'les', 'du', 'des', 'railway', 'railroad', 'rail', 'line', 'station', 'class',
-    'baureihe', 'bahnstrecke', 'bahnhof', 'gare', 'ligne', 'uk', 'us', 'british', 'deutsche', 'bahn',
+    'br', 'baureihe', 'reihe', 'rh', 'serie', 'série', 'bahnstrecke', 'bahnhof', 'gare', 'ligne',
+    'uk', 'us', 'british', 'deutsche', 'bahn',
 }
 
 
@@ -416,30 +417,41 @@ def _title_matches_term(term: str, title: str, *, redirected_from: str = '') -> 
     """Verify that a Wikipedia page title (or its redirect source) genuinely refers to the queried term."""
     if not term or not title:
         return False
-    t_norm = ' '.join(_norm_wiki_tokens(term))
-    ti_norm = ' '.join(_norm_wiki_tokens(title))
-    if not t_norm or not ti_norm:
+    term_toks = _norm_wiki_tokens(term)
+    title_tok_list = _norm_wiki_tokens(title)
+    if not term_toks or not title_tok_list:
         return False
-    if t_norm == ti_norm or t_norm in ti_norm:
+    t_norm = ' '.join(term_toks)
+    ti_norm = ' '.join(title_tok_list)
+    if t_norm == ti_norm:
         return True
     if redirected_from:
-        r_norm = ' '.join(_norm_wiki_tokens(redirected_from))
-        if r_norm and (r_norm == t_norm or t_norm in r_norm):
+        r_toks = _norm_wiki_tokens(redirected_from)
+        if r_toks and ' '.join(r_toks) == t_norm:
             return True
-    term_toks = _norm_wiki_tokens(term)
-    title_toks = set(_norm_wiki_tokens(title))
-    title_joined = ''.join(title_toks)
-    # Every numeric model/class identifier in the query (e.g. 146, 390, 423) must appear in the title
+    title_toks = set(title_tok_list)
+    # Every numeric model/class identifier (e.g. 15 vs 150, 146 vs 185) must match as a WHOLE token
     term_nums = [tok for tok in term_toks if tok.isdigit()]
-    if term_nums and not all(n in title_toks or n in title_joined for n in term_nums):
+    if term_nums and not all(n in title_toks for n in term_nums):
         return False
     core_toks = [tok for tok in term_toks if tok not in _TITLE_GENERIC_STOP]
     if not core_toks:
         core_toks = term_toks
-    hits = sum(1 for tok in core_toks if tok in title_toks or (len(tok) >= 4 and tok in title_joined))
     if len(core_toks) == 1:
-        return hits == 1
-    return hits >= max(1, (len(core_toks) + 1) // 2)
+        c0 = core_toks[0]
+        # Reject prefix/modifier collisions such as 'York' matching 'New York railway station'
+        extra_non_generic = [tok for tok in title_tok_list if tok != c0 and tok not in _TITLE_GENERIC_STOP]
+        if c0 in title_toks:
+            return len(extra_non_generic) == 0
+        # Allow compound German/Czech railway names like 'Mittenwaldbahn' containing 'mittenwald'
+        if len(c0) >= 5 and any((tok.startswith(c0) or tok.endswith(c0)) for tok in title_tok_list):
+            return len(extra_non_generic) <= 1
+        return False
+    hits = sum(1 for tok in core_toks if tok in title_toks or (len(tok) >= 5 and any(t.startswith(tok) or t.endswith(tok) for t in title_tok_list)))
+    # Require all distinctive tokens for 2-token queries, and >=75% for 3+ token queries
+    if len(core_toks) == 2:
+        return hits == 2
+    return hits >= max(2, (len(core_toks) * 3 + 3) // 4)
 
 
 def _sanitize_untrusted_text(text: str, max_len: int = 220) -> str:
@@ -694,13 +706,14 @@ def build_pak_dossier(
     bypass_stopwords: set[str] | None = None,
     cache_dir: Path | None = None,
     online: bool = False,
+    use_web_context: bool = True,
     limit: int = 12,
     get=None,
     save_cache: bool = True,
     llm_plan_fn=None,
     llm_verify_fn=None,
 ) -> dict:
-    """Build or load a v2 per-pak terminology & background dossier (with cleaned search + optional AI plan/verify)."""
+    """Build or load a v2 per-pak terminology & background dossier (with cleaned search + strict AI/code verification)."""
     import requests
     get = get or requests.get
     safe_pak = re.sub(r'[^A-Za-z0-9._-]+', '_', pak).strip('_') or 'global'
@@ -715,13 +728,14 @@ def build_pak_dossier(
             cached = {}
 
     cached_ver = int(cached.get('schema_version') or 0)
+    verify_status = str(cached.get('verify_status') or '')
+    raw_unverified_wiki: dict[str, dict] = dict(cached.get('raw_unverified_wiki') or {}) if cached_ver >= DOSSIER_SCHEMA_VERSION else {}
     route_brief = ''
     wiki_notes: dict[str, dict] = {}
-    # Only trust cached wiki_notes / route_brief from schema v2+ (automatically evict legacy unverified cache when offline or online)
-    if cached_ver >= DOSSIER_SCHEMA_VERSION:
-        route_brief = _sanitize_untrusted_text(cached.get('route_brief') or '', max_len=640)
+    # Only trust cached wiki_notes / route_brief from schema v2+ with verified notes & use_web_context=True
+    if use_web_context and cached_ver >= DOSSIER_SCHEMA_VERSION and verify_status not in ('verify_failed', 'ai_rejected_all'):
         for k, v in (cached.get('wiki_notes') or {}).items():
-            if not isinstance(v, dict) or k in _ACRONYM_STOP or not v.get('summary'):
+            if not isinstance(v, dict) or k in _ACRONYM_STOP or not v.get('summary') or v.get('verified') is not True:
                 continue
             clean_sum = _sanitize_untrusted_text(v.get('summary', ''), max_len=480)
             clean_title = _sanitize_untrusted_text(v.get('title', ''), max_len=120)
@@ -729,6 +743,8 @@ def build_pak_dossier(
             if not clean_sum or _WIKI_DISAMBIG_RE.search(comb) or (_WIKI_NOISE_RE.search(comb) and not _WIKI_RAIL_RE.search(comb)):
                 continue
             wiki_notes[k] = {**v, 'title': clean_title, 'summary': clean_sum, 'snippet': clean_sum, 'verified': True}
+        if wiki_notes:
+            route_brief = _sanitize_untrusted_text(cached.get('route_brief') or '', max_len=640)
 
     # Filter locked_terms + UK-only VERIFIED strictly to terms that actually hit this pak's texts, ranked by frequency
     region_l = (region or '').lower()
@@ -853,48 +869,71 @@ def build_pak_dossier(
                     time.sleep(0.35)
 
         all_fetched = {**fetched_bg, **fetched_terms}
-        verified_by_ai = False
-        if callable(llm_verify_fn) and all_fetched:
-            try:
-                ver_res = llm_verify_fn(pak, region, list(ranked_stations.keys())[:25], all_fetched)
-                if isinstance(ver_res, dict):
-                    ai_brief = _sanitize_untrusted_text(ver_res.get('route_brief') or '', max_len=640)
-                    if ai_brief:
-                        route_brief = ai_brief
+        if callable(llm_verify_fn):
+            if all_fetched:
+                try:
+                    ver_res = llm_verify_fn(pak, region, list(ranked_stations.keys())[:25], all_fetched)
+                except Exception:
+                    ver_res = None
+                if not isinstance(ver_res, dict):
+                    # Verification failed: NEVER promote unverified raw wiki into verified wiki_notes or route_brief
+                    verify_status = 'verify_failed'
+                    raw_unverified_wiki = {k: {**v, 'verified': False} for k, v in all_fetched.items()}
+                    wiki_notes = {}
+                    route_brief = ''
+                else:
                     ver_notes = ver_res.get('verified_notes') or {}
+                    accepted_notes: dict[str, dict] = {}
                     if isinstance(ver_notes, dict):
                         for q, info in all_fetched.items():
                             v_entry = ver_notes.get(q)
                             if isinstance(v_entry, dict) and v_entry.get('usable') is True:
                                 refined = _sanitize_untrusted_text(v_entry.get('summary') or info.get('summary') or '', max_len=360)
                                 if refined:
-                                    wiki_notes[q] = {**info, 'summary': refined, 'snippet': refined, 'verified': True}
-                        verified_by_ai = True
-            except Exception:
-                verified_by_ai = False
-
-        if not verified_by_ai:
-            if fetched_bg and not route_brief:
-                brief_lines = []
-                for q, info in list(fetched_bg.items())[:3]:
-                    t_lbl = info.get('title') or q
-                    s_txt = _sanitize_untrusted_text(info.get('summary') or '', max_len=200)
-                    if s_txt:
-                        brief_lines.append(f'{t_lbl}: {s_txt}')
-                route_brief = _sanitize_untrusted_text('\n'.join(brief_lines), max_len=640)
-            for q, info in fetched_terms.items():
-                wiki_notes[q] = {**info, 'verified': True}
-            for q, info in fetched_bg.items():
-                wiki_notes.setdefault(q, {**info, 'verified': True})
+                                    accepted_notes[q] = {**info, 'summary': refined, 'snippet': refined, 'verified': True}
+                    if accepted_notes:
+                        wiki_notes = accepted_notes
+                        ai_brief = _sanitize_untrusted_text(ver_res.get('route_brief') or '', max_len=640)
+                        route_brief = ai_brief
+                        verify_status = 'ai_verified'
+                        raw_unverified_wiki = {}
+                    else:
+                        # All candidates rejected -> route_brief has zero grounded sources and MUST stay empty
+                        wiki_notes = {}
+                        route_brief = ''
+                        verify_status = 'ai_rejected_all'
+                        raw_unverified_wiki = {k: {**v, 'verified': False} for k, v in all_fetched.items()}
+            else:
+                verify_status = 'no_wiki_hits'
+        else:
+            # No LLM verifier configured (code-only mode): keep strictly title-matched results
+            if all_fetched:
+                verify_status = 'code_only'
+                if fetched_bg and not route_brief:
+                    brief_lines = []
+                    for q, info in list(fetched_bg.items())[:3]:
+                        t_lbl = info.get('title') or q
+                        s_txt = _sanitize_untrusted_text(info.get('summary') or '', max_len=200)
+                        if s_txt:
+                            brief_lines.append(f'{t_lbl}: {s_txt}')
+                    route_brief = _sanitize_untrusted_text('\n'.join(brief_lines), max_len=640)
+                for q, info in fetched_terms.items():
+                    wiki_notes[q] = {**info, 'verified': True}
+                for q, info in fetched_bg.items():
+                    wiki_notes.setdefault(q, {**info, 'verified': True})
+            else:
+                verify_status = 'no_wiki_hits'
 
     dossier = {
         'schema_version': DOSSIER_SCHEMA_VERSION,
+        'verify_status': verify_status,
         'pak': pak,
         'region': region,
-        'route_brief': route_brief,
+        'route_brief': route_brief if (use_web_context and wiki_notes) else '',
         'stations': ranked_stations,
         'terms': terms_out,
-        'wiki_notes': {k: v for k, v in list(wiki_notes.items())[:18]},
+        'wiki_notes': ({k: v for k, v in list(wiki_notes.items())[:18]} if use_web_context else {}),
+        'raw_unverified_wiki': raw_unverified_wiki,
     }
     if dossier_path is not None and save_cache:
         try:

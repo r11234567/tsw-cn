@@ -325,10 +325,24 @@ try:
         rem_final = rem_after_post
         _log_event(f'[审后补漏结束] 最终剩余待补 {rem_final:,} 条（确认顽固={confirmed_stubborn}）。')
 
-    # --- 阶段 4：严格门禁判定（0 缺口全量出包；仅在确认顽固且数量极少时允许 fallback） ---
+    # --- 阶段 4：严格门禁判定（缺译数 + 必审未解决项双门禁，与可选润色解耦） ---
+    unresolved_mandatory = []
+    _unres_path = OUTPUT_DIR / 'ai_review_unresolved.json'
+    if _unres_path.is_file():
+        try:
+            _loaded_unres = json.loads(_unres_path.read_text(encoding='utf-8'))
+            if isinstance(_loaded_unres, list):
+                unresolved_mandatory = _loaded_unres
+        except (OSError, ValueError):
+            unresolved_mandatory = []
+    if unresolved_mandatory:
+        raise RuntimeError(
+            f'存在 {len(unresolved_mandatory)} 条必审硬缺陷尚未得出有效修复结论（详见 ai_review_unresolved.json），拒绝自动出包！'
+        )
+
     allow_partial_pack = False
     if rem_final == 0:
-        _log_event('[门禁通过] 待补为 0，执行严格全量打包。')
+        _log_event('[门禁通过] 待补为 0 且必审项已全部闭环，执行严格全量打包。')
     elif confirmed_stubborn and rem_final <= UNATTENDED_STUBBORN_FALLBACK_MAX:
         allow_partial_pack = True
         _log_event(
@@ -354,7 +368,12 @@ try:
     )
 
     archived_files: list[str] = []
-    for p in outputs:
+    _extra_audit_artifacts = [
+        OUTPUT_DIR / 'stage1_stations_review.csv',
+        OUTPUT_DIR / 'ai_review_proposals.csv',
+        OUTPUT_DIR / 'ai_review_unresolved.json',
+    ]
+    for p in list(outputs) + [a for a in _extra_audit_artifacts if a.is_file()]:
         p = Path(p)
         if p.is_file():
             dst = _RELEASE_DIR / p.name
