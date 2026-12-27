@@ -1838,19 +1838,49 @@ class V9ContextAndGpuTests(unittest.TestCase):
             self.assertEqual(seen_sizes, [4, 2, 2])
             self.assertEqual(set(ans.keys()), set(ids))
 
-            # Single-item ReadTimeout still raises to outer recovery
+            # Single-item ReadTimeout gracefully preserves original translation instead of crashing the whole stage
             def always_timeout(_payloads, *_args, **_kwargs):
                 raise requests.ReadTimeout('single item stuck')
 
             ns['llm_review_batch'] = always_timeout
-            with self.assertRaises(requests.ReadTimeout):
-                ns['_review_with_bisect'](
+            solo_ans = ns['_review_with_bisect'](
+                ['solo'],
+                lambda item_id, pos: ({'id': pos, 'src': item_id, 'cur': '译_solo'}, item_id),
+                lambda _item_id, res, _tok: res,
+                'http://127.0.0.1:0', 'gemma4-31b', {},
+                reasoning_effort='medium',
+            )
+            self.assertEqual(solo_ans, {})
+
+            # translate_with_bisect also bisects on multi-item ReadTimeout and gracefully skips solo timeout
+            t_sizes = []
+
+            def fake_t_llm(payloads, *_args, **_kwargs):
+                t_sizes.append(len(payloads))
+                if len(payloads) > 2:
+                    raise requests.ReadTimeout('translate batch too slow')
+                return {p['id']: f'译_{p["src"]}' for p in payloads}
+
+            ns['llm_translate_batch'] = fake_t_llm
+            t_ans = ns['translate_with_bisect'](
+                ids,
+                lambda item_id, pos: ({'id': pos, 'src': item_id}, item_id),
+                lambda _item_id, zh, _tok: zh,
+                'sys', 'http://127.0.0.1:0', 'qwen3.8-27b', {},
+            )
+            self.assertEqual(t_sizes, [4, 2, 2])
+            self.assertEqual(set(t_ans.keys()), set(ids))
+
+            ns['llm_translate_batch'] = always_timeout
+            self.assertEqual(
+                ns['translate_with_bisect'](
                     ['solo'],
-                    lambda item_id, pos: ({'id': pos, 'src': item_id, 'cur': '译_solo'}, item_id),
-                    lambda _item_id, res, _tok: res,
-                    'http://127.0.0.1:0', 'gemma4-31b', {},
-                    reasoning_effort='medium',
-                )
+                    lambda item_id, pos: ({'id': pos, 'src': item_id}, item_id),
+                    lambda _item_id, zh, _tok: zh,
+                    'sys', 'http://127.0.0.1:0', 'qwen3.8-27b', {},
+                ),
+                {},
+            )
 
 
 if __name__ == '__main__':

@@ -2684,11 +2684,13 @@ def llm_translate_batch(
                     raise KeyboardInterrupt('任务已中断')
                 continue
             break
-        except (requests.RequestException, OSError):
+        except (requests.RequestException, OSError) as req_err:
             if _STOP_EVENT.is_set():
                 raise KeyboardInterrupt('任务已中断，已关闭在途连接')
             if 'server' in globals() and globals()['server'] is not None and globals()['server'].poll() is not None:
                 raise RuntimeError('推理服务进程已意外退出，请重跑第 3 节后继续。')
+            if isinstance(req_err, requests.Timeout):
+                raise
             if attempt >= len(backoffs):
                 raise
             if _STOP_EVENT.wait(backoffs[attempt]):
@@ -2788,6 +2790,8 @@ def translate_with_bisect(
             raise
     except (ValueError, KeyError, TypeError, IndexError):
         _request_state.status = 'invalid_response'
+    except requests.Timeout:
+        _request_state.status = 'read_timeout_bisect' if len(ids) > 1 else 'read_timeout'
     except (requests.RequestException, RuntimeError) as error:
         _request_state.status = getattr(error, 'failure_reason', type(error).__name__)
         raise
@@ -3916,7 +3920,7 @@ def llm_review_batch(
             if meter is not None:
                 with meter.lock:
                     meter.calls += 1
-            read_timeout = 360 if thinking_on else 180
+            read_timeout = 240 if thinking_on else 180
             resp = _get_http_session().post(
                 endpoint_url + '/v1/chat/completions', headers=req_headers, timeout=(10, read_timeout), json=payload
             )
@@ -3937,7 +3941,7 @@ def llm_review_batch(
                 raise KeyboardInterrupt('审校任务已中断，已关闭在途连接')
             if 'server' in globals() and globals()['server'] is not None and globals()['server'].poll() is not None:
                 raise RuntimeError('推理服务进程已意外退出，请重跑第 3 节后继续。')
-            if isinstance(req_err, requests.Timeout) and len(items) > 1:
+            if isinstance(req_err, requests.Timeout):
                 raise
             if attempt >= len(backoffs):
                 raise
@@ -4136,9 +4140,7 @@ def _review_with_bisect(
     except (ValueError, KeyError, TypeError, IndexError):
         _request_state.status = 'invalid_response'
     except requests.Timeout:
-        _request_state.status = 'read_timeout_bisect'
-        if len(ids) <= 1 or depth >= globals().get('MAX_RETRY_DEPTH', 3):
-            raise
+        _request_state.status = 'read_timeout_bisect' if len(ids) > 1 else 'read_timeout'
     except (requests.RequestException, RuntimeError) as error:
         _request_state.status = getattr(error, 'failure_reason', type(error).__name__)
         raise
@@ -4933,6 +4935,8 @@ def run_long_prose_polish(
     p_min_chars = int(globals().get('LONG_PROSE_MIN_CHARS', 80) if min_chars is None else min_chars)
     p_min_words = int(globals().get('LONG_PROSE_MIN_WORDS', 12) if min_words is None else min_words)
     p_batch = max(1, min(6, int(globals().get('LONG_PROSE_BATCH_ROWS', 5) if batch_rows is None else batch_rows)))
+    if batch_rows is None and globals().get('ACTIVE_GPU_TIER') in ('L4', 'T4'):
+        p_batch = min(p_batch, 2)
     p_temp = float(globals().get('LONG_PROSE_TEMPERATURE', 0.35) if temperature is None else temperature)
     p_effort = (
         reasoning_effort if reasoning_effort is not None else str(globals().get('LONG_PROSE_REASONING_EFFORT', globals().get('AI_REVIEW_REASONING_EFFORT', 'medium')))
