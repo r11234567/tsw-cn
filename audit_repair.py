@@ -28,7 +28,7 @@ from zipfile import ZipFile
 
 import requests
 
-import locres
+from tswloc import locres
 import qa_check
 import text_ops
 
@@ -207,7 +207,8 @@ def _load_colab_namespace(
     ai_review_scope: str = 'risky',
     ai_review_min_chars: int = 55,
 ) -> dict:
-    src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
+    # Legacy-compat fixture loader retained solely for historical tests.
+    src = (ROOT / 'archive_legacy' / 'colab_runtime.py').read_text(encoding='utf-8')
     sections = {}
     for part in src.split('# %% ')[1:]:
         name, body = part.split('\n', 1)

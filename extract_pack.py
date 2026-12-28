@@ -14,11 +14,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
-from locres import asset_text, native_hash, patch_culture_invariant_ftext, read
+from tswloc.kb_loader import load_kb
+from tswloc.locres import asset_text, native_hash, patch_culture_invariant_ftext, read
 from official_sources import build_reference, resolve_fixes
 from rail_terms import build_terms
 from filter_official import dump_csv
-from text_ops import HAN, TOKEN, check_hard_p1_issues, infer_text_role, is_translatable, text_sha16
+from tswloc.rules_engine import RulesEngine
+from tswloc.text_utils import HAN, TOKEN, infer_text_role, is_translatable, text_sha16
 
 ROOT = Path(__file__).resolve().parent
 REPAK = ROOT / 'tools' / 'repak.exe'
@@ -353,6 +355,8 @@ def main(argv=None):
                         help='Disable kb/policies/dlc_selection.json and fall back to legacy CLI flags')
     parser.add_argument('--kb-dir', type=Path, default=ROOT / 'kb',
                         help='Knowledge-base directory to embed read-only into the output ZIP under kb/')
+    parser.add_argument('--include-held-paks', action='store_true', default=False,
+                        help='Override dlc_selection.json hold_paks isolation list and include held DLCs')
     parser.add_argument('--fix-ref-dir', type=Path,
                         help='Optional reference .locres tree used strictly to locate known-bad official keys')
     parser.add_argument('--no-fix-ref', action='store_true', help='Disable locating official-fix keys from --fix-ref-dir')
@@ -535,6 +539,37 @@ def main(argv=None):
                 dlc_owners[slot].add(pak.stem)
                 dlc_catalog[slot].setdefault(locale, {}).update(entries)
 
+    # Load kb/ + RulesEngine early so policy thresholds & P1 checks run through the single source of truth.
+    active_kb = load_kb(args.kb_dir) if (args.kb_dir and args.kb_dir.is_dir()) else load_kb()
+    rules_engine = RulesEngine(active_kb)
+
+    dlc_selection_cfg: dict = {}
+    if not args.trust_official and not args.no_dlc_selection:
+        if args.dlc_selection and args.dlc_selection.is_file():
+            dlc_selection_cfg = json.loads(args.dlc_selection.read_text(encoding='utf-8-sig'))
+        else:
+            dlc_selection_cfg = active_kb.load_dlc_selection()
+    audit_driven_mode = (not args.trust_official) and (dlc_selection_cfg.get('official_dlc_mode') == 'audit_driven')
+    unlocalized_threshold = float(dlc_selection_cfg.get('unlocalized_han_ratio_threshold', 0.70))
+    overhaul_rate_threshold = float(dlc_selection_cfg.get('overhaul_retranslate_rate_threshold', 0.05))
+    reuse_official_as_tm = bool(dlc_selection_cfg.get('reuse_official_as_tm', False)) if audit_driven_mode else bool(args.trust_official)
+    reuse_previous_drive_tm = bool(dlc_selection_cfg.get('reuse_previous_drive_tm', False)) if audit_driven_mode else False
+    output_overhaul_separate = bool(dlc_selection_cfg.get('output_overhaul_to_separate_pak', True)) if audit_driven_mode else True
+    exclude_zero_change_official = bool(dlc_selection_cfg.get('exclude_zero_change_official_tables', True)) if audit_driven_mode else True
+    kick_official_p1 = bool(dlc_selection_cfg.get('kick_official_p1_failures_to_retranslate', True)) if audit_driven_mode else True
+    policy_hold_paks = dict(dlc_selection_cfg.get('hold_paks') or {}) if (audit_driven_mode and not args.include_held_paks) else {}
+    policy_hold_low = {str(p).strip().lower() for p in policy_hold_paks.keys() if str(p).strip()}
+    policy_force_overhaul = [str(p).strip() for p in (dlc_selection_cfg.get('force_overhaul_paks') or ()) if str(p).strip()]
+    policy_audit_ret_path = None
+    if audit_driven_mode:
+        rel_audit_path = (dlc_selection_cfg.get('paths') or {}).get('audit_retranslate')
+        if rel_audit_path:
+            cand = Path(rel_audit_path)
+            policy_audit_ret_path = cand if cand.is_absolute() else (ROOT / cand)
+    effective_audit_ret_path = args.audit_retranslate or (
+        policy_audit_ret_path if (policy_audit_ret_path and policy_audit_ret_path.is_file()) else None
+    )
+
     # 4. Classify DLC tables (unlocalized vs healthy official) & locate known-bad official fix keys
     fix_ref_tables: dict[str, dict[str, tuple[int, str]]] = {}
     if not args.no_fix_ref and args.fix_ref_dir and args.fix_ref_dir.is_dir():
@@ -551,7 +586,7 @@ def main(argv=None):
             1 for k, (h, src) in en.items()
             if is_translatable(src) and k in zh and zh[k][0] == h and HAN.search(zh[k][1])
         )
-        is_unlocalized = (translatable_total > 0) and (official_valid_han / translatable_total < 0.70)
+        is_unlocalized = (translatable_total > 0) and (official_valid_han / translatable_total < unlocalized_threshold)
         fix_keys: set[str] = set()
         if not is_unlocalized and slot in fix_ref_tables:
             up = fix_ref_tables[slot]
@@ -568,25 +603,6 @@ def main(argv=None):
                         fix_keys.add(k)
                         bad_official_pairs.add((text_sha16(src), old_t))
         slot_classification[slot] = (is_unlocalized, fix_keys)
-
-    dlc_selection_cfg: dict = {}
-    if not args.trust_official and not args.no_dlc_selection and args.dlc_selection and args.dlc_selection.is_file():
-        dlc_selection_cfg = json.loads(args.dlc_selection.read_text(encoding='utf-8-sig'))
-    audit_driven_mode = (not args.trust_official) and (dlc_selection_cfg.get('official_dlc_mode') == 'audit_driven')
-    reuse_official_as_tm = bool(dlc_selection_cfg.get('reuse_official_as_tm', False)) if audit_driven_mode else bool(args.trust_official)
-    exclude_zero_change_official = bool(dlc_selection_cfg.get('exclude_zero_change_official_tables', True)) if audit_driven_mode else True
-    kick_official_p1 = bool(dlc_selection_cfg.get('kick_official_p1_failures_to_retranslate', True)) if audit_driven_mode else True
-    policy_hold_paks = dict(dlc_selection_cfg.get('hold_paks') or {}) if audit_driven_mode else {}
-    policy_force_overhaul = [str(p).strip() for p in (dlc_selection_cfg.get('force_overhaul_paks') or ()) if str(p).strip()]
-    policy_audit_ret_path = None
-    if audit_driven_mode:
-        rel_audit_path = (dlc_selection_cfg.get('paths') or {}).get('audit_retranslate')
-        if rel_audit_path:
-            cand = Path(rel_audit_path)
-            policy_audit_ret_path = cand if cand.is_absolute() else (ROOT / cand)
-    effective_audit_ret_path = args.audit_retranslate or (
-        policy_audit_ret_path if (policy_audit_ret_path and policy_audit_ret_path.is_file()) else None
-    )
 
     policy = json.loads(args.reference_policy.read_text(encoding='utf-8'))
     trusted_official_targets = {
@@ -703,7 +719,9 @@ def main(argv=None):
     audit_force_pairs: set[tuple[str, str]] = set()
     audit_force_meta: dict[str, dict[str, str]] = {}
     resolved_overhaul_paks: set[str] = set()
+    overhaul_sources: dict[str, list[str]] = {'force_list': [], 'cli': [], 'audit_json': [], 'threshold': []}
     overhaul_slots: set[str] = set()
+    held_slots: set[str] = set()
     if include_dlc:
         def _to_zh_slot(s: str) -> str:
             s = (s or '').replace('\\', '/').strip()
@@ -712,14 +730,20 @@ def main(argv=None):
             parent, _, fname = s.rpartition('/')
             return f'{parent}/zh/{fname}' if parent else f'zh/{fname}'
 
+        def _is_held(pak_name: str, pak_stem: str) -> bool:
+            if not policy_hold_low:
+                return False
+            return pak_name.lower() in policy_hold_low or pak_stem.lower() in policy_hold_low
+
+        overhaul_sources['force_list'] = sorted(policy_force_overhaul)
+        overhaul_sources['cli'] = sorted(str(p).strip() for p in (args.overhaul_official_paks or ()) if str(p).strip())
         overhaul_targets = [
             t.strip().lower()
             for t in list(policy_force_overhaul) + list(args.overhaul_official_paks or ())
             if t and t.strip()
         ]
-        resolved_overhaul_paks.update(
-            p for p in list(policy_force_overhaul) + list(args.overhaul_official_paks or ()) if p and str(p).strip()
-        )
+        resolved_overhaul_paks.update(overhaul_sources['force_list'])
+        resolved_overhaul_paks.update(overhaul_sources['cli'])
         audit_retranslate_exact: set[tuple[str, str, str]] = set()
         audit_retranslate_info: dict[tuple[str, str, str], dict[str, str]] = {}
         if effective_audit_ret_path and effective_audit_ret_path.is_file():
@@ -730,6 +754,7 @@ def main(argv=None):
                     if ps:
                         overhaul_targets.append(ps.lower())
                         resolved_overhaul_paks.add(ps)
+                        overhaul_sources['audit_json'].append(ps)
                 for item in raw_audit.get('keys', ()):
                     pk = str(item.get('pak', '')).strip().removeprefix('TS2Prototype-WindowsNoEditor-')
                     sl = _to_zh_slot(str(item.get('slot', '')))
@@ -753,6 +778,36 @@ def main(argv=None):
                             if reason or prev_bad:
                                 audit_retranslate_info[(pk_clean, sl, lk)] = {'reason': reason, 'prev_bad': prev_bad}
             print(f'[官中审计重翻] 加载精准重翻键 {len(audit_retranslate_exact):,} 个（含错因 {len(audit_retranslate_info):,} 个），整包重翻目标 {len(set(overhaul_targets))} 个', flush=True)
+
+        # Dynamically promote any official DLC whose audit retranslate rate >= overhaul_retranslate_rate_threshold
+        if audit_driven_mode and audit_retranslate_exact and overhaul_rate_threshold > 0:
+            pak_trans_total: Counter[str] = Counter()
+            pak_bad_total: Counter[str] = Counter()
+            for slot, tables in dlc_catalog.items():
+                if slot_classification[slot][0]:
+                    continue
+                pk_stem = sorted(dlc_owners[slot])[-1]
+                pk_name = pk_stem.removeprefix('TS2Prototype-WindowsNoEditor-')
+                en_t = select_locales(tables, LOCALES[:3])
+                for k, (_h, src) in en_t.items():
+                    if not is_translatable(src):
+                        continue
+                    pak_trans_total[pk_name] += 1
+                    if (pk_name, slot, k) in audit_retranslate_exact:
+                        pak_bad_total[pk_name] += 1
+            for pk_name, total_k in sorted(pak_trans_total.items()):
+                bad_k = pak_bad_total.get(pk_name, 0)
+                if total_k > 0 and (bad_k / total_k) >= overhaul_rate_threshold:
+                    if pk_name not in resolved_overhaul_paks:
+                        overhaul_sources['threshold'].append(pk_name)
+                    overhaul_targets.append(pk_name.lower())
+                    resolved_overhaul_paks.add(pk_name)
+            if overhaul_sources['threshold']:
+                print(
+                    f'[DLC分级阈值] 依据 retranslate_rate >= {overhaul_rate_threshold:.1%} '
+                    f'自动晋升整包重翻: {overhaul_sources["threshold"]}',
+                    flush=True,
+                )
 
         def _matches_overhaul(pak_name: str, pak_stem: str) -> bool:
             if not overhaul_targets:
@@ -872,6 +927,22 @@ def main(argv=None):
             zh = select_locales(tables, LOCALES[3:])
             de_tbl = tables.get('de', {})
             is_unlocalized, fix_keys = slot_classification[slot]
+            if _is_held(pak_name, pak_stem):
+                held_slots.add(slot)
+                dlc_report.append({
+                    'pak': pak_name,
+                    'locres_path': slot,
+                    'table_type': 'held',
+                    'source_keys': len(en),
+                    'official_zh': 0,
+                    'literal': 0,
+                    'fix_keys': 0,
+                    'stock_corrected': 0,
+                    'skipped_gap': 0,
+                    'unlisted_recovered': 0,
+                    'pending': 0,
+                })
+                continue
             is_overhaul = _matches_overhaul(pak_name, pak_stem)
             if is_overhaul:
                 overhaul_slots.add(slot)
@@ -932,7 +1003,7 @@ def main(argv=None):
                             counts['official_untrusted'] += 1
                             counts['pending'] += 1
                     else:
-                        p1_bad = check_hard_p1_issues(source, oz[1]) if (is_trusted_ref or kick_official_p1) else []
+                        p1_bad = rules_engine.check_p1_tags(source, oz[1], stage='extract_official') if (is_trusted_ref or kick_official_p1) else []
                         if p1_bad:
                             if not is_translatable(source):
                                 entries_out.append([key, h, source, None])
@@ -1076,7 +1147,7 @@ def main(argv=None):
                 continue
             if (args.trust_official or trusted_official_targets or audit_driven_mode) and slot in dlc_tables_out:
                 continue
-            if slot in overhaul_slots:
+            if slot in overhaul_slots or slot in held_slots:
                 continue
             is_unlocalized, fix_keys = slot_classification.get(slot, (True, set()))
             if is_unlocalized or fix_keys or any(s == slot for s, k in exact_fixes):
@@ -1368,14 +1439,21 @@ def main(argv=None):
         'reference_v4': reference_summary,
         'dlc_selection': {
             'mode': 'trust_official' if args.trust_official else ('audit_driven' if audit_driven_mode else 'zero_trust'),
+            'unlocalized_han_ratio_threshold': unlocalized_threshold,
+            'overhaul_retranslate_rate_threshold': overhaul_rate_threshold,
             'reuse_official_as_tm': reuse_official_as_tm,
+            'reuse_previous_drive_tm': reuse_previous_drive_tm,
+            'output_overhaul_to_separate_pak': output_overhaul_separate,
             'exclude_zero_change_official_tables': exclude_zero_change_official,
             'kick_official_p1_failures_to_retranslate': kick_official_p1,
             'audit_source': dlc_selection_cfg.get('audit_source', '') if audit_driven_mode else '',
             'overhaul_paks': sorted(resolved_overhaul_paks),
+            'overhaul_sources': {k: sorted(set(v)) for k, v in overhaul_sources.items()},
             'hold_paks': policy_hold_paks,
+            'held_slots': sorted(held_slots),
         },
         'kb': {
+            'schema_version': 1,
             'sha256': kb_sha256,
             'files': len(kb_entries),
         },

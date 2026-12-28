@@ -113,7 +113,7 @@ class ReferencePass(unittest.TestCase):
 
     def test_review_skip_and_switch(self):
         ns=self.ns
-        code=build_notebook.load_sections(studio.ROOT/'colab_runtime.py')['backend']
+        code=build_notebook.load_sections(studio.ROOT/'archive_legacy'/'colab_runtime.py')['backend']
         exec(code[code.index('def run_secondary_review'):code.index("if not globals().get('COMPARE_QUANTS'")],ns)
         ns.update(MODEL='qwen3.8-27b',AI_REVIEW_ENABLED=True,AI_REVIEW_MODEL='gemma4-31b',
                   serving_model=None,base_url='http://localhost',headers={},
@@ -149,7 +149,7 @@ class ReferencePass(unittest.TestCase):
             dict(k=k, s=r['s'], zh='当前译文。', run='v7') for k,r in strings.items()])
         ns['append_review_done']([dict(k=keys[0], h=text_sha16('当前译文。'), run='v7')])
         lock = ns['_TM_LOCK']
-        code = build_notebook.review_patch(build_notebook.load_sections(studio.ROOT/'colab_runtime.py'))
+        code = build_notebook.review_patch(build_notebook.load_sections(studio.ROOT/'archive_legacy'/'colab_runtime.py'))
         exec(code, ns)
         self.assertIs(ns['_TM_LOCK'], lock)
         self.assertEqual(ns['RUN_TAG'], 'v7')

@@ -146,7 +146,7 @@ class Modes(unittest.TestCase):
         self.assertEqual(actual['B.locres']['N/K'][1],srcs['B'])
 
     def test_l4_generated_configuration(self):
-        rt = build_notebook.load_sections(studio.ROOT/'colab_runtime.py')
+        rt = build_notebook.load_sections(studio.ROOT/'archive_legacy'/'colab_runtime.py')
         ns = {}
         exec(rt['config'],ns)
         exec(rt['load'].split('import csv')[0],ns)
@@ -179,7 +179,7 @@ class Modes(unittest.TestCase):
         self.assertEqual((hist[sid],fast[sid]),('开启灯光','开灯'))
 
     def test_l4_oom_retries_same_27b_before_smaller_quant(self):
-        rt = build_notebook.load_sections(studio.ROOT/'colab_runtime.py')
+        rt = build_notebook.load_sections(studio.ROOT/'archive_legacy'/'colab_runtime.py')
         ns = self.ns
         exec(rt['config'],ns)
         exec(rt['load'].split('import csv')[0],ns)
@@ -319,7 +319,7 @@ class Modes(unittest.TestCase):
                   translate_with_bisect=worker)
         with patch.dict('sys.modules',{'IPython.display':types.SimpleNamespace(display=lambda t:None),
                                       'pandas':types.SimpleNamespace(DataFrame=list)}):
-            exec(build_notebook.load_sections(studio.ROOT/'colab_runtime.py')['preview'],ns)
+            exec(build_notebook.load_sections(studio.ROOT/'archive_legacy'/'colab_runtime.py')['preview'],ns)
         self.assertEqual(batches,[4,4,4])
         self.assertEqual([v['简体中文'] for v in ns['preview_rows_out']],['按钮'+i for i in strings])
         ns['flush_jsonl_tm']()

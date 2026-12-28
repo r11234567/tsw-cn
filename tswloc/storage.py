@@ -1,4 +1,4 @@
-"""Unified runtime persistence layer (TM, station cache, audit ledgers, proposals, atomic writes).
+"""Unified runtime persistence layer (TM, station cache, audit ledgers, proposals, reports, atomic writes).
 
 Layer 2 (L2): depends only on Python stdlib (no upward imports).
 """
@@ -43,6 +43,11 @@ def _atomic_write_csv(path: Path, headers: list[str], rows: list[dict[str, Any]]
     _atomic_write_bytes(path, buf.getvalue().encode('utf-8-sig'))
 
 
+def can_prune_stale(bundle_mode: str, scope: str) -> bool:
+    """Safety guard: stale TM pruning is permitted ONLY on full + all runs."""
+    return str(bundle_mode) == 'full' and str(scope) == 'all'
+
+
 class RunStorage:
     """Thread-safe, run_tag-isolated runtime storage for TSW7 localization runs."""
 
@@ -62,17 +67,27 @@ class RunStorage:
         self.lib_dir = self.work_root / 'library'
         self.output_dir = self.work_root / 'outputs'
         self.releases_dir = self.work_root / 'releases'
+        self.dossiers_dir = self.lib_dir / 'dossiers'
         self.lib_dir.mkdir(parents=True, exist_ok=True)
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
+        self.manual_csv_path = self.lib_dir / 'manual_overrides.csv'
         self.ai_tm_path = self.lib_dir / 'ai_tm.jsonl'
         self.station_tm_path = self.lib_dir / 'station_tm.jsonl'
+        self.template_tm_path = self.lib_dir / 'template_tm.jsonl'
         self.review_done_path = self.lib_dir / 'ai_review_done.jsonl'
         self.arbiter_done_path = self.lib_dir / 'ai_arbiter_done.jsonl'
+        self.polish_done_path = self.lib_dir / 'ai_polish_done.jsonl'
         self.mod_state_path = self.lib_dir / 'mod_state.json'
 
         self.proposals_jsonl_path = self.output_dir / 'ai_review_proposals.jsonl'
         self.proposals_csv_path = self.output_dir / 'ai_review_proposals.csv'
+        self.review_changes_csv_path = self.output_dir / 'ai_review_changes.csv'
+        self.arbiter_csv_path = self.output_dir / 'ai_review_arbiter.csv'
+        self.polish_changes_csv_path = self.output_dir / 'ai_polish_changes.csv'
+        self.fallback_csv_path = self.output_dir / 'fallback.csv'
+        self.review_report_csv_path = self.output_dir / 'review_report.csv'
+        self.p1_blockers_csv_path = self.output_dir / 'p1_blockers.csv'
         self.mandatory_audit_path = self.output_dir / 'mandatory_audit_state.json'
         self.unresolved_legacy_path = self.output_dir / 'ai_review_unresolved.json'
         self.stage1_stations_csv_path = self.output_dir / 'stage1_stations_review.csv'
@@ -121,6 +136,21 @@ class RunStorage:
             return rows
         return [r for r in rows if r.get('run') == self.run_tag]
 
+    # --- Manual overrides ---
+    def load_manual_overrides(self) -> dict[str, str]:
+        with self._lock:
+            if not self.manual_csv_path.is_file():
+                _atomic_write_text(self.manual_csv_path, 'source,zh\n', encoding='utf-8-sig')
+                return {}
+            out: dict[str, str] = {}
+            with self.manual_csv_path.open(encoding='utf-8-sig', newline='') as f:
+                for row in csv.DictReader(f):
+                    src = (row.get('source') or '').strip()
+                    zh = (row.get('zh') or '').strip()
+                    if src and zh:
+                        out[src] = zh
+            return out
+
     # --- Translation Memory ---
     def load_ai_tm(self, *, reuse_all_runs: bool = False) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
@@ -153,7 +183,7 @@ class RunStorage:
         ]
         self._append_jsonl(self.station_tm_path, tagged)
 
-    # --- Review / Arbiter completion logs ---
+    # --- Review / Arbiter / Polish completion logs ---
     def load_review_done(self) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
         for rec in self._filter_run(self._read_jsonl_safe(self.review_done_path)):
@@ -163,10 +193,7 @@ class RunStorage:
         return out
 
     def append_review_done(self, rows: list[dict[str, Any]]) -> None:
-        tagged = [
-            {**r, 'run': self.run_tag, 'audit_ver': self.audit_rule_version}
-            for r in rows
-        ]
+        tagged = [{**r, 'run': self.run_tag, 'audit_ver': self.audit_rule_version} for r in rows]
         self._append_jsonl(self.review_done_path, tagged)
 
     def load_arbiter_done(self) -> dict[str, dict[str, Any]]:
@@ -180,6 +207,69 @@ class RunStorage:
     def append_arbiter_done(self, rows: list[dict[str, Any]]) -> None:
         tagged = [{**r, 'run': self.run_tag, 'audit_ver': self.audit_rule_version} for r in rows]
         self._append_jsonl(self.arbiter_done_path, tagged)
+
+    def load_polish_done(self) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for rec in self._filter_run(self._read_jsonl_safe(self.polish_done_path)):
+            k = str(rec.get('k') or '')
+            if k:
+                out[k] = rec
+        return out
+
+    def append_polish_done(self, rows: list[dict[str, Any]]) -> None:
+        tagged = [{**r, 'run': self.run_tag, 'audit_ver': self.audit_rule_version} for r in rows]
+        self._append_jsonl(self.polish_done_path, tagged)
+
+    # --- Maintenance & recovery ---
+    def repair_corrupt_jsonl_files(self) -> int:
+        repaired_files = 0
+        for p in (
+            self.ai_tm_path,
+            self.station_tm_path,
+            self.template_tm_path,
+            self.review_done_path,
+            self.arbiter_done_path,
+            self.polish_done_path,
+        ):
+            if not p.is_file():
+                continue
+            before_bytes = p.read_bytes()
+            self._read_jsonl_safe(p, quarantine_corrupt=True)
+            if p.read_bytes() != before_bytes:
+                repaired_files += 1
+        return repaired_files
+
+    def compact_and_purge_tm(self, valid_sids: set[str], *, prune_stale: bool = False) -> dict[str, int]:
+        purged: dict[str, int] = {'ai_tm': 0, 'station_tm': 0, 'template_tm': 0}
+        with self._lock:
+            for name, path in (
+                ('ai_tm', self.ai_tm_path),
+                ('station_tm', self.station_tm_path),
+                ('template_tm', self.template_tm_path),
+            ):
+                if not path.is_file():
+                    continue
+                recs = self._read_jsonl_safe(path, quarantine_corrupt=True)
+                latest: dict[tuple[str, str], dict[str, Any]] = {}
+                removed = 0
+                for rec in recs:
+                    k = str(rec.get('k') or '')
+                    run = str(rec.get('run') or '')
+                    base_sid = str(rec.get('sid') or (k.split('::', 1)[1] if '::' in k else k))
+                    if name == 'ai_tm' and prune_stale and base_sid not in valid_sids and k not in valid_sids:
+                        removed += 1
+                        continue
+                    key = (k, run)
+                    if key in latest:
+                        removed += 1
+                    latest[key] = rec
+                if removed > 0:
+                    bak = path.with_suffix(path.suffix + '.bak')
+                    shutil.copy2(path, bak)
+                    body = ''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in latest.values()).encode('utf-8')
+                    _atomic_write_bytes(path, body)
+                purged[name] = removed
+        return purged
 
     # --- Mod state ---
     def load_mod_state(self) -> dict[str, Any]:
@@ -278,11 +368,34 @@ class RunStorage:
                 f'存在 {max(len(items), cnt)} 条必审项尚未闭环（详见 mandatory_audit_state.json），拒绝出包！'
             )
 
-    # --- Stage 1 station confidence report & failure events ---
+    # --- Unified CSV reports ---
     def write_stage1_stations_review(self, rows: list[dict[str, Any]]) -> None:
-        headers = ['key', 'source', 'zh', 'confidence', 'region', 'reason']
         with self._lock:
-            _atomic_write_csv(self.stage1_stations_csv_path, headers, rows)
+            _atomic_write_csv(self.stage1_stations_csv_path, ['key', 'source', 'zh', 'confidence', 'region', 'reason'], rows)
+
+    def write_review_changes_csv(self, rows: list[dict[str, Any]]) -> None:
+        with self._lock:
+            _atomic_write_csv(self.review_changes_csv_path, ['sid', 'ctx', 'tier', 'status', 'source', 'old_zh', 'new_zh', 'note'], rows)
+
+    def write_arbiter_csv(self, rows: list[dict[str, Any]]) -> None:
+        with self._lock:
+            _atomic_write_csv(self.arbiter_csv_path, ['sid', 'ctx', 'flags', 'verdict', 'source', 'old_zh', 'tier_new_zh', 'final_zh', 'note'], rows)
+
+    def write_polish_changes_csv(self, rows: list[dict[str, Any]]) -> None:
+        with self._lock:
+            _atomic_write_csv(self.polish_changes_csv_path, ['sid', 'ctx', 'status', 'source', 'old_zh', 'new_zh', 'note'], rows)
+
+    def write_fallback_csv(self, rows: list[dict[str, Any]]) -> None:
+        with self._lock:
+            _atomic_write_csv(self.fallback_csv_path, ['scope', 'pak', 'slot', 'key', 'hash', 'source', 'zh'], rows)
+
+    def write_review_report_csv(self, rows: list[dict[str, Any]]) -> None:
+        with self._lock:
+            _atomic_write_csv(self.review_report_csv_path, ['pak', 'slot', 'key', 'issues', 'source', 'zh'], rows)
+
+    def write_p1_blockers_csv(self, rows: list[dict[str, Any]]) -> None:
+        with self._lock:
+            _atomic_write_csv(self.p1_blockers_csv_path, ['pak', 'slot', 'key', 'issues', 'source', 'zh'], rows)
 
     def append_failure_event(self, stage: str, error: str, meta: dict[str, Any] | None = None) -> None:
         rec = {

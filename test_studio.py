@@ -16,7 +16,7 @@ REPAK = ROOT / 'tools' / 'repak.exe'
 
 def load_colab_engine(work_root: Path):
     """Load pure engine + pack_lib sections from colab_runtime.py into an isolated namespace."""
-    src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
+    src = (ROOT / 'archive_legacy' / 'colab_runtime.py').read_text(encoding='utf-8')
     sections = {}
     for part in src.split('# %% ')[1:]:
         name, body = part.split('\n', 1)
@@ -1246,7 +1246,7 @@ class StudioTests(unittest.TestCase):
             ns = load_colab_engine(root)
 
             # Verify Colab config section defaults match high-quality strategy
-            src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
+            src = (ROOT / 'archive_legacy' / 'colab_runtime.py').read_text(encoding='utf-8')
             cfg_ns = {}
             exec(src.split('# %% config\n', 1)[1].split('# %% load', 1)[0], cfg_ns)
             self.assertFalse(cfg_ns['USE_TEMPLATE_COMPRESSION'])
@@ -1958,7 +1958,7 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(flt_svc['destination'], 'Felixstowe North F.L.T.')
 
         # 2. Notebook uses selective German references, explicit False still opts out.
-        src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
+        src = (ROOT / 'archive_legacy' / 'colab_runtime.py').read_text(encoding='utf-8')
         cfg_ns = {}
         exec(src.split('# %% config\n', 1)[1].split('# %% load', 1)[0], cfg_ns)
         self.assertEqual(cfg_ns['USE_GERMAN_REF'], 'auto')
@@ -2418,7 +2418,7 @@ class StudioTests(unittest.TestCase):
                 srv.server_close()
 
             # 5) # %% config & # %% backend reasoning-budget defaults check
-            rt_src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
+            rt_src = (ROOT / 'archive_legacy' / 'colab_runtime.py').read_text(encoding='utf-8')
             cfg_ns = {}
             exec(rt_src.split('# %% config\n', 1)[1].split('# %% load', 1)[0], cfg_ns)
             self.assertTrue(cfg_ns['AI_REVIEW_ENABLED'])
@@ -2435,7 +2435,7 @@ class StudioTests(unittest.TestCase):
         from zipfile import ZipFile
 
         # 1) Config defaults: Qwen3.8-27B + Gemma 4 31B, neither loads mmproj, risky review scope
-        rt_src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
+        rt_src = (ROOT / 'archive_legacy' / 'colab_runtime.py').read_text(encoding='utf-8')
         cfg_ns = {}
         exec(rt_src.split('# %% config\n', 1)[1].split('# %% load', 1)[0], cfg_ns)
         self.assertEqual(cfg_ns['MODEL'], 'qwen3.8-27b')
@@ -2834,7 +2834,7 @@ class StudioTests(unittest.TestCase):
         import glossary_workbench
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-        rt_src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
+        rt_src = (ROOT / 'archive_legacy' / 'colab_runtime.py').read_text(encoding='utf-8')
         preview_src = rt_src.split('# %% preview\n', 1)[1].split('# %% translate', 1)[0]
 
         # 1) P0-2: TEA drink guard, rail code word-order flex vs TOKEN strict order, & Critic unmasked rail codes

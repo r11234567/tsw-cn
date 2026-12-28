@@ -336,7 +336,7 @@ class V9ContextAndGpuTests(unittest.TestCase):
         import locres
         import text_ops
         # 1) Production defaults disable official TM & official style example pollution
-        src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
+        src = (ROOT / 'archive_legacy' / 'colab_runtime.py').read_text(encoding='utf-8')
         self.assertRegex(src, r'(?m)^REUSE_OFFICIAL_TM\s*=\s*False\b')
         self.assertRegex(src, r'(?m)^USE_OFFICIAL_EXAMPLES\s*=\s*False\b')
         self.assertRegex(src, r'(?m)^OVERHAUL_OFFICIAL_PAKS\s*=\s*\[\]')
@@ -592,7 +592,7 @@ class V9ContextAndGpuTests(unittest.TestCase):
         import ast
         import types
 
-        rt_src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
+        rt_src = (ROOT / 'archive_legacy' / 'colab_runtime.py').read_text(encoding='utf-8')
         # 1) translate_with_bisect: 4 rows where id2 fails once and id3 fails twice must rescue id3 via single-item retry
         self.assertNotIn("retry=False,depth=globals().get('MAX_RETRY_DEPTH',3)", rt_src)
         self.assertIn("retry=True,depth=depth+1,temperature=0.3", rt_src)
@@ -687,7 +687,7 @@ class V9ContextAndGpuTests(unittest.TestCase):
         import text_ops
         import eval.score_golden as score_golden
 
-        rt_src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
+        rt_src = (ROOT / 'archive_legacy' / 'colab_runtime.py').read_text(encoding='utf-8')
 
         # 1) High-frequency English words stay blocked from substring injection in build_term_matcher
         matcher_us = score_golden.build_prod_matcher_for('us', 'CajonPass')
@@ -792,7 +792,7 @@ class V9ContextAndGpuTests(unittest.TestCase):
         self.assertEqual(hits.get('Possession'), '封锁施工')
 
         # 4) CJK-aware token estimator & sequential compact JSON salvage ignoring spoofed inner key
-        rt_src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
+        rt_src = (ROOT / 'archive_legacy' / 'colab_runtime.py').read_text(encoding='utf-8')
         exec_ns = {'re': __import__('re'), 'json': json, 'Counter': Counter}
         tree = ast.parse(rt_src)
         for node in tree.body:
@@ -839,7 +839,7 @@ class V9ContextAndGpuTests(unittest.TestCase):
         import text_ops
         import eval.score_golden as score_golden
 
-        rt_src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
+        rt_src = (ROOT / 'archive_legacy' / 'colab_runtime.py').read_text(encoding='utf-8')
         # 1) restore_line_endings wired in colab_runtime.py
         self.assertGreaterEqual(rt_src.count('restore_line_endings('), 4)
         self.assertEqual(text_ops.audit_translation('Line 1\r\nLine 2', text_ops.restore_line_endings('Line 1\r\nLine 2', '第一行\n第二行')), [])
@@ -986,7 +986,7 @@ class V9ContextAndGpuTests(unittest.TestCase):
         sg_src = (ROOT / 'eval' / 'score_golden.py').read_text(encoding='utf-8')
         self.assertIn("text_ops.mask_protected(it['src'], include_rail_codes=False)", sg_src)
         self.assertIn("text_ops.normalize_zh_punctuation(chunk[idx]['src'], restored)", sg_src)
-        rt_src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
+        rt_src = (ROOT / 'archive_legacy' / 'colab_runtime.py').read_text(encoding='utf-8')
         self.assertIn("'--cache-reuse', '256'", rt_src)
 
     def test_v9211_audit_fixes(self):

@@ -100,7 +100,7 @@ def evaluate_dataset(
 
 def load_prod_runtime_helpers() -> dict:
     """Extract production role prompts, tiered dictionary loader, and build_term_matcher from colab_runtime.py without executing top-level code."""
-    src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8')
+    src = (ROOT / 'archive_legacy' / 'colab_runtime.py').read_text(encoding='utf-8')
     tree = ast.parse(src)
     ns: dict = {'re': re, 'json': json, 'Path': Path, 'ZIP_DICTIONARIES': {}, 'DICTIONARIES_DIR': ROOT / 'dictionaries'}
     wanted_assigns = {'_ROLE_PROMPT_CORE', 'ROLE_PROMPT_SUFFIXES', '_PROMPT_TERM_STOPWORDS'}

@@ -1,23 +1,30 @@
-"""Unified end-to-end TSW7 localization workflow (single source of truth for CLI & Notebooks).
+"""Unified end-to-end TSW7 localization workflow (single source of truth for all 3 production entrypoints).
 
 Layer 5 (L5): orchestrates L1-L4 modules.
+
+Supports:
+- Staged API (`plan`, `prepare_dossiers`, `preview`, `run_translate`, `run_review`, `run_pack`) for interactive Colab & CLI.
+- Continuous API (`run_unattended`) for unattended Colab runs with recovery, post-review heal, Fail-Closed gates & finalize hook.
 """
 from __future__ import annotations
 
 import json
+import traceback
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from zipfile import ZipFile
 
+from .dossier import build_dossier
 from .kb_loader import KnowledgeBase, load_kb
-from .llm_client import OpenAICompatClient
+from .llm_client import OpenAICompatClient, capture_gpu_snapshot, decide_recovery_action
 from .packer import pack_and_archive
 from .planner import build_work_plan
 from .reviewer import run_review_and_arbiter
 from .rules_engine import RulesEngine
 from .storage import RunStorage
-from .translator import run_stage1_stations, run_stage2_translate
+from .translator import run_preview, run_stage1_stations, run_stage2_translate
 
 
 @dataclass
@@ -28,47 +35,99 @@ class WorkflowConfig:
     repak_bin: Path
     kb_dir: Path | None = None
     scope: str = 'all'
+    canary_paks: list[str] = field(default_factory=list)
     pilot_paks: list[str] = field(default_factory=list)
-    reuse_drive_tm: bool = False
-    reuse_official_tm: bool = False
+    exclude_dlc_paks: list[str] = field(default_factory=list)
+    exclude_mod_paks: list[str] = field(default_factory=list)
+    force_retranslate_paks: list[str] = field(default_factory=list)
+    reuse_drive_tm: bool | None = None
+    reuse_official_tm: bool | None = None
+    use_glossary_exact: bool = True
     review_enabled: bool = True
     review_scope: str = 'risky'
+    review_tiered: bool = True
+    review_fast: bool = True
+    arbiter_enabled: bool = True
+    polish_enabled: bool = False
     stage_proposals: bool = True
+    include_binary_patches: bool = True
+    merge_previous_mods: bool = True
+    prune_library: bool = False
+    strict_p1_gate: bool = True
     max_heal_rounds: int = 4
+    max_recoveries: int = 2
+    stubborn_fallback_max: int = 50
     allow_partial: bool = False
-    separate_overhaul_pak: bool = True
+    separate_overhaul_pak: bool | None = None
     release_prefix: str = 'v10-run'
     batch_rows: int = 40
+    max_batch_chars: int = 3800
     review_batch_rows: int = 10
+    arbiter_batch_rows: int = 4
+    polish_batch_rows: int = 4
+    rolling_window: int = 6
+    dossier_enabled: bool = False
+    require_audit_file: bool = True
 
 
 class TranslationWorkflow:
-    """Init -> Plan -> Stage1/Stage2 (+ bounded heal & early stop) -> Review -> Final Gate -> Pack & Archive."""
+    """Single canonical workflow shared by Ordinary Notebook, Unattended Notebook, and Studio CLI."""
 
     def __init__(
         self,
         cfg: WorkflowConfig,
         *,
-        main_client: OpenAICompatClient,
+        main_client: OpenAICompatClient | None = None,
         review_client: OpenAICompatClient | None = None,
+        arbiter_client: OpenAICompatClient | None = None,
+        polish_client: OpenAICompatClient | None = None,
     ):
         self.cfg = cfg
         self.main_client = main_client
-        self.review_client = review_client or main_client
+        self.review_client = review_client
+        self.arbiter_client = arbiter_client
+        self.polish_client = polish_client
         self.log: list[str] = []
+        self.dossiers: dict[str, dict[str, Any]] = {}
+        self.low_conf_stations: set[str] = set()
+        self.station_zh: dict[str, str] = {}
+        self.confirmed_stubborn = False
 
         self.storage = RunStorage(cfg.work_root, run_tag=cfg.run_tag)
         self.kb: KnowledgeBase = self._load_kb_from_input_or_dir()
         self.rules = RulesEngine(self.kb)
 
         with ZipFile(cfg.input_zip) as zf:
+            names = set(zf.namelist())
             self.meta = json.loads(zf.read('meta.json'))
+            if self.meta.get('schema') not in (2, None):
+                raise ValueError(f'不兼容的输入 ZIP schema 版本: {self.meta.get("schema")} (需要 2)')
+            kb_meta = self.meta.get('kb') or {}
+            if cfg.kb_dir is None and kb_meta.get('sha256') and kb_meta['sha256'] != self.kb.sha256:
+                raise RuntimeError(
+                    f'输入包内嵌 kb/ 快照校验不匹配: meta={kb_meta["sha256"][:12]} actual={self.kb.sha256[:12]}'
+                )
             self.strings = json.loads(zf.read('strings.json'))
             self.dlc_tables = json.loads(zf.read('dlc_tables.json'))
             self.mod_tables = json.loads(zf.read('mod_tables.json'))
-            self.official_mem = json.loads(zf.read('official_memory.json')) if 'official_memory.json' in zf.namelist() else {}
-            self.glossary = json.loads(zf.read('glossary.json')) if 'glossary.json' in zf.namelist() else {}
-            self.tiered_dicts = json.loads(zf.read('dictionaries.json')) if 'dictionaries.json' in zf.namelist() else {}
+            self.official_mem = json.loads(zf.read('official_memory.json')) if 'official_memory.json' in names else {}
+            self.glossary = json.loads(zf.read('glossary.json')) if 'glossary.json' in names else {}
+            self.curated_overrides = json.loads(zf.read('curated_overrides.json')) if 'curated_overrides.json' in names else {}
+            self.tiered_dicts = json.loads(zf.read('dictionaries.json')) if 'dictionaries.json' in names else {}
+            self.dlc_binary_patches = {
+                n[len('binary_patches/'):]: zf.read(n)
+                for n in names
+                if n.startswith('binary_patches/') and not n.endswith('/')
+            }
+
+        # Inherit policy defaults from meta['dlc_selection'] unless explicitly overridden
+        sel_meta = self.meta.get('dlc_selection') or {}
+        self.reuse_drive_tm = bool(sel_meta.get('reuse_previous_drive_tm', False)) if cfg.reuse_drive_tm is None else bool(cfg.reuse_drive_tm)
+        self.reuse_official_tm = bool(sel_meta.get('reuse_official_as_tm', False)) if cfg.reuse_official_tm is None else bool(cfg.reuse_official_tm)
+        self.separate_overhaul_pak = bool(sel_meta.get('output_overhaul_to_separate_pak', True)) if cfg.separate_overhaul_pak is None else bool(cfg.separate_overhaul_pak)
+        self.bundle_mode = str(self.meta.get('bundle_mode') or 'full')
+        self.separate_assets = self.meta.get('binary_mode') == 'separate'
+        self.active_mod_paks = self.meta.get('active_mod_paks')
 
         self.audit_force_pairs: set[tuple[str, str]] = {
             (str(p), str(s)) for p, s in (self.meta.get('audit_force_items') or ())
@@ -82,7 +141,17 @@ class TranslationWorkflow:
                 return load_kb(zip_file=zf, zip_prefix='kb/')
         return load_kb()
 
-    def _plan(self) -> dict[str, Any]:
+    def _log(self, msg: str) -> None:
+        ts = datetime.now(timezone.utc).strftime('%H:%M:%S')
+        line = f'[{ts} UTC] {msg}'
+        self.log.append(line)
+
+    def _remaining_ids(self, plan: dict[str, Any]) -> set[str]:
+        return {sid for sid in plan['selected_sids'] if sid not in plan['resolved_layers']}
+
+    # --- Staged Public API (shared by Ordinary Notebook & Studio CLI) ---
+
+    def plan(self) -> dict[str, Any]:
         return build_work_plan(
             self.strings,
             self.dlc_tables,
@@ -92,80 +161,137 @@ class TranslationWorkflow:
             storage=self.storage,
             rules=self.rules,
             tiered_dicts=self.tiered_dicts,
+            curated_overrides=self.curated_overrides,
             routes=self.meta.get('routes'),
             scope=self.cfg.scope,
+            canary_paks=self.cfg.canary_paks,
             pilot_paks=self.cfg.pilot_paks,
-            reuse_all_runs=self.cfg.reuse_drive_tm,
-            reuse_official_tm=self.cfg.reuse_official_tm,
+            exclude_dlc_paks=self.cfg.exclude_dlc_paks,
+            exclude_mod_paks=self.cfg.exclude_mod_paks,
+            force_retranslate_paks=self.cfg.force_retranslate_paks,
+            reuse_all_runs=self.reuse_drive_tm,
+            reuse_official_tm=self.reuse_official_tm,
+            use_glossary_exact=self.cfg.use_glossary_exact,
             audit_force_pairs=self.audit_force_pairs,
         )
 
-    def _remaining_ids(self, plan: dict[str, Any]) -> set[str]:
-        return {sid for sid in plan['selected_sids'] if sid not in plan['resolved_layers']}
+    def plan_summary(self, work_plan: dict[str, Any] | None = None) -> dict[str, Any]:
+        p = work_plan or self.plan()
+        return {
+            'unique': len(p['selected_sids']),
+            'stations': len(p['station_queue']),
+            'individual': len(p['individual_queue']),
+            'source_bytes': p['source_bytes'],
+            'layers': dict(p['layer_counts']),
+        }
 
-    def run(self) -> dict[str, Any]:
-        plan = self._plan()
-        confirmed_stubborn = False
-        low_conf_stations: set[str] = set()
-        station_zh: dict[str, str] = {}
+    def prepare_dossiers(self, *, llm_call: Callable[[str, str], str] | None = None) -> dict[str, dict[str, Any]]:
+        if not self.cfg.dossier_enabled:
+            return self.dossiers
+        p = self.plan()
+        by_pak: dict[str, list[str]] = {}
+        for sid, meta in p['item_meta'].items():
+            by_pak.setdefault(meta['pak'], []).append(meta['source'])
+        for pak_name, samples in sorted(by_pak.items()):
+            self.dossiers[pak_name] = build_dossier(
+                pak_name, samples[:20],
+                kb=self.kb, dossier_dir=self.storage.dossiers_dir, llm_call=llm_call,
+            )
+        return self.dossiers
 
-        # Stage 1 + Stage 2 with bounded auto-heal and exact zero-progress early stop
+    def preview(self, *, max_rows: int = 12, client: OpenAICompatClient | None = None) -> list[dict[str, str]]:
+        cli = client or self.main_client
+        if cli is None:
+            raise RuntimeError('preview 需要提供 main_client')
+        return run_preview(self.plan(), kb=self.kb, rules=self.rules, client=cli, max_rows=max_rows)
+
+    def run_translate(self, *, client: OpenAICompatClient | None = None) -> dict[str, Any]:
+        cli = client or self.main_client
+        if cli is None:
+            raise RuntimeError('run_translate 需要提供 main_client')
+        plan = self.plan()
+        self.confirmed_stubborn = False
+        stall_rounds = 0
+
         for rnd in range(1, max(1, self.cfg.max_heal_rounds) + 1):
             rem_before = self._remaining_ids(plan)
-            self.log.append(f'round {rnd}: remaining_before={len(rem_before)}')
+            self._log(f'round {rnd}: remaining_before={len(rem_before)}')
             if not rem_before:
                 break
-
-            station_zh, st_audit = run_stage1_stations(
-                plan,
-                kb=self.kb,
-                rules=self.rules,
-                storage=self.storage,
-                client=self.main_client,
+            self.station_zh, st_audit = run_stage1_stations(
+                plan, kb=self.kb, rules=self.rules, storage=self.storage, client=cli,
             )
-            low_conf_stations = {r['source'] for r in st_audit if r.get('confidence') == 'low'}
-
+            self.low_conf_stations = {r['source'] for r in st_audit if r.get('confidence') == 'low'}
             run_stage2_translate(
-                plan,
-                kb=self.kb,
-                rules=self.rules,
-                storage=self.storage,
-                client=self.main_client,
-                station_zh=station_zh,
+                plan, kb=self.kb, rules=self.rules, storage=self.storage, client=cli,
+                station_zh=self.station_zh, dossiers=self.dossiers,
                 batch_rows=self.cfg.batch_rows,
+                max_batch_chars=self.cfg.max_batch_chars,
+                rolling_window=self.cfg.rolling_window,
             )
-
-            plan = self._plan()
+            plan = self.plan()
             rem_after = self._remaining_ids(plan)
-            self.log.append(f'round {rnd}: remaining_after={len(rem_after)}')
+            self._log(f'round {rnd}: remaining_after={len(rem_after)}')
             if not rem_after:
                 break
             if rem_after == rem_before:
-                confirmed_stubborn = True
-                self.log.append(f'early_stop: exact zero progress on {len(rem_after)} items')
+                self.confirmed_stubborn = True
+                self._log(f'early_stop: exact zero progress on {len(rem_after)} items')
                 break
+            if len(rem_after) >= len(rem_before):
+                stall_rounds += 1
+                if stall_rounds >= 2:
+                    self.confirmed_stubborn = True
+                    self._log(f'early_stop: stalled 2 rounds on {len(rem_after)} items')
+                    break
+            else:
+                stall_rounds = 0
 
-        # Review + arbiter with unified writeback gate & mandatory ledger
-        review_stats: dict[str, Any] = {'reviewed': 0, 'ok': 0, 'direct_commits': 0, 'staged_proposals': 0, 'unresolved': 0}
-        if self.cfg.review_enabled:
-            review_stats = run_review_and_arbiter(
-                plan,
-                kb=self.kb,
-                rules=self.rules,
-                storage=self.storage,
-                client=self.review_client,
-                scope=self.cfg.review_scope,
-                stage_proposals=self.cfg.stage_proposals,
-                batch_rows=self.cfg.review_batch_rows,
-                low_conf_stations=low_conf_stations,
-            )
-            self.log.append(f'review: {review_stats}')
-        else:
-            # Ensure mandatory ledger exists cleanly (fail-closed gate checks it)
+        return {'plan': plan, 'remaining': len(self._remaining_ids(plan)), 'confirmed_stubborn': self.confirmed_stubborn}
+
+    def run_review(
+        self,
+        work_plan: dict[str, Any] | None = None,
+        *,
+        client: OpenAICompatClient | None = None,
+        arbiter_client: OpenAICompatClient | None = None,
+        polish_client: OpenAICompatClient | None = None,
+    ) -> dict[str, Any]:
+        plan = work_plan or self.plan()
+        if not self.cfg.review_enabled:
             self.storage.merge_mandatory_audit_state(upserts=[], resolved_keys=[])
+            return {'reviewed': 0, 'ok': 0, 'direct_commits': 0, 'staged_proposals': 0, 'unresolved': 0}
+        cli = client or self.review_client or self.main_client
+        if cli is None:
+            raise RuntimeError('run_review 需要提供 review_client 或 main_client')
+        stats = run_review_and_arbiter(
+            plan, kb=self.kb, rules=self.rules, storage=self.storage,
+            client=cli,
+            arbiter_client=arbiter_client or self.arbiter_client,
+            polish_client=polish_client or self.polish_client,
+            scope=self.cfg.review_scope,
+            tiered=self.cfg.review_tiered,
+            fast_review=self.cfg.review_fast,
+            arbiter_enabled=self.cfg.arbiter_enabled,
+            polish_enabled=self.cfg.polish_enabled,
+            stage_proposals=self.cfg.stage_proposals,
+            batch_rows=self.cfg.review_batch_rows,
+            arbiter_batch_rows=self.cfg.arbiter_batch_rows,
+            polish_batch_rows=self.cfg.polish_batch_rows,
+            low_conf_stations=self.low_conf_stations,
+        )
+        self._log(f'review: {stats}')
+        return stats
 
-        # Pack & archive (enforces dual gates)
-        pack_res = pack_and_archive(
+    def run_pack(
+        self,
+        work_plan: dict[str, Any] | None = None,
+        *,
+        allow_partial: bool | None = None,
+    ) -> dict[str, Any]:
+        plan = work_plan or self.plan()
+        partial = self.cfg.allow_partial if allow_partial is None else allow_partial
+        return pack_and_archive(
             plan,
             self.strings,
             self.dlc_tables,
@@ -173,19 +299,139 @@ class TranslationWorkflow:
             rules=self.rules,
             storage=self.storage,
             repak_bin=self.cfg.repak_bin,
-            allow_partial=self.cfg.allow_partial,
-            separate_overhaul_pak=self.cfg.separate_overhaul_pak,
+            bundle_mode=self.bundle_mode,
+            scope=self.cfg.scope,
+            active_mod_paks=self.active_mod_paks,
+            merge_previous_mods=self.cfg.merge_previous_mods,
+            exclude_dlc_paks=self.cfg.exclude_dlc_paks,
+            exclude_mod_paks=self.cfg.exclude_mod_paks,
+            canary_paks=self.cfg.canary_paks,
+            pilot_paks=self.cfg.pilot_paks,
+            dlc_binary_patches=self.dlc_binary_patches,
+            binary_sources=self.meta.get('binary_sources'),
+            include_binary_patches=self.cfg.include_binary_patches,
+            separate_assets=self.separate_assets,
+            separate_overhaul_pak=self.separate_overhaul_pak,
+            prune_library=self.cfg.prune_library,
+            allow_partial=partial,
+            strict_p1_gate=self.cfg.strict_p1_gate,
             release_prefix=self.cfg.release_prefix,
-            require_audit_file=True,
+            require_audit_file=self.cfg.require_audit_file,
             extra_log=self.log,
         )
+
+    def run(self) -> dict[str, Any]:
+        """Standard staged run: translate -> review/arbiter/polish -> pack & archive."""
+        tr = self.run_translate()
+        rev = self.run_review(tr['plan'])
+        pack_res = self.run_pack(tr['plan'])
         return {
             'kb_sha256': self.kb.sha256,
-            'confirmed_stubborn': confirmed_stubborn,
-            'review': review_stats,
+            'confirmed_stubborn': tr['confirmed_stubborn'],
+            'review': rev,
             'pack': pack_res,
             'log': self.log,
         }
+
+    # --- Continuous Unattended API (for Unattended Colab Notebook) ---
+
+    def _run_with_recovery(self, stage: str, fn: Callable[[], Any], on_recover: Callable[[str, str], None] | None = None) -> Any:
+        for attempt in range(self.cfg.max_recoveries + 1):
+            try:
+                return fn()
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:
+                tb = traceback.format_exc()
+                self._log(f'error in {stage} attempt {attempt + 1}: {type(exc).__name__}: {exc}')
+                if attempt >= self.cfg.max_recoveries:
+                    raise
+                action, reason = decide_recovery_action(stage, exc, tb, client=self.main_client)
+                self._log(f'recovery action={action} reason={reason}')
+                if action == 'ABORT':
+                    raise
+                if action == 'REPAIR_JSONL':
+                    self.storage.repair_corrupt_jsonl_files()
+                if on_recover is not None:
+                    on_recover(action, reason)
+
+    def run_unattended(
+        self,
+        *,
+        review_only: bool = False,
+        on_switch_to_review: Callable[[], OpenAICompatClient] | None = None,
+        on_recover: Callable[[str, str], None] | None = None,
+        on_finalize: Callable[[BaseException | None], None] | None = None,
+    ) -> dict[str, Any]:
+        hard_err: BaseException | None = None
+        try:
+            if review_only:
+                plan = self.plan()
+                self.confirmed_stubborn = True
+                self._log(f'review_only=True remaining={len(self._remaining_ids(plan))}')
+            else:
+                tr = self._run_with_recovery('translate', self.run_translate, on_recover=on_recover)
+                plan = tr['plan']
+
+            rev_cli = on_switch_to_review() if on_switch_to_review is not None else (self.review_client or self.main_client)
+            rev = self._run_with_recovery('review', lambda: self.run_review(plan, client=rev_cli), on_recover=on_recover)
+
+            # Post-review heal round if new gaps appeared and not confirmed stubborn
+            rem_final = len(self._remaining_ids(plan))
+            if rem_final > 0 and not self.confirmed_stubborn and not review_only:
+                self._log(f'post_review_heal remaining={rem_final}')
+                tr2 = self._run_with_recovery('post_review_heal', self.run_translate, on_recover=on_recover)
+                plan = tr2['plan']
+                rev = self._run_with_recovery('post_review_recheck', lambda: self.run_review(plan, client=rev_cli), on_recover=on_recover)
+                rem_final = len(self._remaining_ids(plan))
+
+            self.storage.verify_mandatory_audit_gate(require_file=True)
+            allow_partial = bool(self.cfg.allow_partial or (
+                self.confirmed_stubborn and 0 < rem_final <= self.cfg.stubborn_fallback_max
+            ))
+            if rem_final > 0 and not allow_partial:
+                raise RuntimeError(
+                    f'最终仍有 {rem_final} 条未完成（confirmed_stubborn={self.confirmed_stubborn}, '
+                    f'fallback上限={self.cfg.stubborn_fallback_max}），拒绝导出残缺包！'
+                )
+            pack_res = self._run_with_recovery('pack', lambda: self.run_pack(plan, allow_partial=allow_partial), on_recover=on_recover)
+            return {
+                'kb_sha256': self.kb.sha256,
+                'confirmed_stubborn': self.confirmed_stubborn,
+                'review': rev,
+                'pack': pack_res,
+                'log': self.log,
+            }
+        except BaseException as exc:
+            hard_err = exc
+            ts = datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')
+            diag_dir = self.storage.releases_dir / f'{self.cfg.release_prefix}-error-{ts}'
+            diag_dir.mkdir(parents=True, exist_ok=True)
+            diag_md = '\n'.join([
+                f'# TSW7 无人值守硬报错诊断单 ({ts} UTC)',
+                '',
+                f'- **RUN_TAG**: `{self.cfg.run_tag}`',
+                f'- **异常**: `{type(exc).__name__}: {exc}`',
+                '',
+                '## Traceback',
+                '```text',
+                traceback.format_exc().strip(),
+                '```',
+                '',
+                '## 环境快照',
+                '```text',
+                capture_gpu_snapshot() or '(无快照)',
+                '```',
+                '',
+                '## 事件日志',
+                *[f'- {line}' for line in self.log],
+                '',
+            ])
+            (diag_dir / 'ERROR_DIAGNOSIS.md').write_text(diag_md, encoding='utf-8')
+            raise
+        finally:
+            if on_finalize is not None:
+                on_finalize(hard_err)
 
 
 def run_pipeline(
@@ -193,5 +439,13 @@ def run_pipeline(
     *,
     main_client: OpenAICompatClient,
     review_client: OpenAICompatClient | None = None,
+    arbiter_client: OpenAICompatClient | None = None,
+    polish_client: OpenAICompatClient | None = None,
 ) -> dict[str, Any]:
-    return TranslationWorkflow(cfg, main_client=main_client, review_client=review_client).run()
+    return TranslationWorkflow(
+        cfg,
+        main_client=main_client,
+        review_client=review_client,
+        arbiter_client=arbiter_client,
+        polish_client=polish_client,
+    ).run()

@@ -1,12 +1,13 @@
-"""Stage 1 (stations + assembly) & Stage 2 (context-first per-module) translator.
+"""Stage 1 (stations + assembly), read-only preview, and Stage 2 (context-first per-module) translator.
 
 Layer 4 (L4): may import only L1-L3 (`kb_loader`, `text_utils`, `rules_engine`, `storage`, `dossier`, `llm_client`).
 """
 from __future__ import annotations
 
+from collections import deque
 from typing import Any
 
-from .dossier import format_dossier_block
+from .dossier import format_dossier_block, load_dossier
 from .kb_loader import KnowledgeBase
 from .llm_client import OpenAICompatClient, translate_with_bisect
 from .rules_engine import RulesEngine
@@ -15,22 +16,13 @@ from .text_utils import (
     HAN,
     assemble_location_track,
     assemble_service,
+    assess_station_confidence,
     mask_protected,
     normalize_zh_punctuation,
     restore_line_endings,
     text_sha16,
     unmask_protected,
 )
-
-
-def _assess_station_confidence(source: str, zh: str) -> tuple[str, str]:
-    if not zh or not HAN.search(zh):
-        return 'low', 'missing_han'
-    if len(zh) > max(12, len(source) * 2):
-        return 'low', 'length_anomaly'
-    if source.strip().lower() == zh.strip().lower():
-        return 'low', 'untranslated'
-    return 'high', 'ok'
 
 
 def run_stage1_stations(
@@ -56,8 +48,9 @@ def run_stage1_stations(
         def _val(row: dict[str, Any], zh: str) -> list[str]:
             if not zh or not HAN.search(zh):
                 return ['missing_han']
-            hits = rules.check_hard_reject(row['src'], zh, stage='translate_hard')
-            return [h.rule_id for h in hits]
+            bad = rules.hard_rejection_reasons(row['src'], zh, mode='station')
+            p1 = [h.rule_id for h in rules.check_p1(row['src'], zh, stage='translate_hard')]
+            return list(dict.fromkeys(bad + p1))
 
         for i in range(0, len(queue), max(1, batch_rows)):
             chunk = queue[i:i + max(1, batch_rows)]
@@ -78,17 +71,51 @@ def run_stage1_stations(
 
     for sk, src in sorted(station_texts.items()):
         zh = station_zh.get(sk, '')
-        conf, reason = _assess_station_confidence(src, zh)
+        conf, reasons = assess_station_confidence(src, zh)
         audit_rows.append({
             'key': sk,
             'source': src,
             'zh': zh,
             'confidence': conf,
             'region': station_regions.get(sk, 'global'),
-            'reason': reason,
+            'reason': '|'.join(reasons) if reasons else 'ok',
         })
     storage.write_stage1_stations_review(audit_rows)
     return station_zh, audit_rows
+
+
+def run_preview(
+    plan: dict[str, Any],
+    *,
+    kb: KnowledgeBase,
+    rules: RulesEngine,
+    client: OpenAICompatClient,
+    max_rows: int = 12,
+) -> list[dict[str, str]]:
+    """Read-only preview translation (never persists to storage)."""
+    item_meta: dict[str, dict[str, Any]] = plan.get('item_meta') or {}
+    resolved = plan.get('resolved_layers') or {}
+    sample_sids = [sid for sid in plan.get('individual_queue', ()) if sid not in resolved][:max(1, max_rows)]
+    if not sample_sids:
+        return []
+    role = item_meta[sample_sids[0]]['role']
+    sys_prompt = kb.render_role_system_prompt(role)
+    rows = []
+    saved_maps: dict[str, list[tuple[str, str]]] = {}
+    for sid in sample_sids:
+        src = item_meta[sid]['source']
+        masked, saved = mask_protected(src)
+        saved_maps[sid] = saved
+        rows.append({'id': sid, 'src': masked, 'pak': item_meta[sid]['pak']})
+    accepted, _failed = translate_with_bisect(client, sys_prompt, rows, max_depth=1)
+    out: list[dict[str, str]] = []
+    for sid in sample_sids:
+        src = item_meta[sid]['source']
+        raw = accepted.get(sid, '')
+        zh = unmask_protected(raw, saved_maps[sid]) or raw
+        zh = rules.normalize_post(restore_line_endings(src, normalize_zh_punctuation(src, zh)), item_meta[sid]['pak'])
+        out.append({'sid': sid, 'pak': item_meta[sid]['pak'], 'role': item_meta[sid]['role'], 'source': src, 'zh': zh})
+    return out
 
 
 def run_stage2_translate(
@@ -102,22 +129,38 @@ def run_stage2_translate(
     dossiers: dict[str, dict[str, Any]] | None = None,
     batch_rows: int = 40,
     max_batch_chars: int = 3800,
+    rolling_window: int = 6,
 ) -> dict[str, Any]:
-    """Context-first per-module translation with rolling intra-module context reset per module/pak."""
+    """Context-first per-module translation with rolling intra-module context reset per module & pak."""
     st_map = station_zh or {}
-    dossiers_map = dossiers or {}
+    dossiers_map = dict(dossiers or {})
     resolved = dict(plan.get('resolved_layers') or {})
+    resolved_scoped: dict[tuple[str, str], str] = dict(plan.get('resolved_scoped') or {})
     item_meta: dict[str, dict[str, Any]] = plan.get('item_meta') or {}
     module_groups: dict[str, list[str]] = plan.get('module_groups') or {}
+    match_terms_for = plan.get('match_terms_for')
 
     translated_count = 0
     failed_items: list[dict[str, Any]] = []
     assembled_count = 0
+    last_pak = ''
 
     for gkey in sorted(module_groups.keys()):
         sids = [s for s in module_groups[gkey] if s not in resolved]
         if not sids:
             continue
+
+        cur_pak = item_meta[sids[0]]['pak']
+        if cur_pak != last_pak:
+            # Hard context boundary between paks
+            last_pak = cur_pak
+            if cur_pak not in dossiers_map:
+                disk_dossier = load_dossier(storage.dossiers_dir, cur_pak)
+                if disk_dossier:
+                    dossiers_map[cur_pak] = disk_dossier
+
+        # Rolling context resets at every module boundary
+        recent_ctx: deque[dict[str, str]] = deque(maxlen=max(0, rolling_window))
 
         # Assemble deterministic service/track strings from Stage 1 stations first
         pending_llm: list[str] = []
@@ -129,23 +172,30 @@ def run_stage2_translate(
             loc = meta.get('track_parts')
             if svc:
                 ok = text_sha16(f'{meta["region"]}::{svc["origin"]}')
-                dk = text_sha16(f'{meta["region"]}::{svc["dest"]}')
+                dk = text_sha16(f'{meta["region"]}::{svc["destination"]}')
                 if ok in st_map and dk in st_map:
-                    zh = rules.normalize_post(assemble_service(svc, st_map[ok], st_map[dk]), meta['pak'])
-                    if not rules.check_p1(src, zh, stage='translate_hard'):
-                        resolved[sid] = ('station_assembled', zh)
-                        assembled_to_save.append({'k': sid, 's': src, 'zh': zh, 'layer': 'station_assembled', 'pak': meta['pak']})
-                        assembled_count += 1
-                        continue
+                    zh_raw = assemble_service(src, svc, st_map[ok], st_map[dk])
+                    if zh_raw:
+                        zh = rules.normalize_post(zh_raw, meta['pak'])
+                        if not rules.check_p1(src, zh, stage='translate_hard'):
+                            resolved[sid] = ('station_assembled', zh)
+                            resolved_scoped[(meta['pak'], sid)] = zh
+                            assembled_to_save.append({'k': meta['tm_key'], 'sid': sid, 's': src, 'zh': zh, 'layer': 'station_assembled', 'pak': meta['pak']})
+                            assembled_count += 1
+                            continue
             elif loc:
-                pk = text_sha16(f'{meta["region"]}::{loc["place"]}')
-                if pk in st_map:
-                    zh = rules.normalize_post(assemble_location_track(loc, st_map[pk]), meta['pak'])
-                    if not rules.check_p1(src, zh, stage='translate_hard'):
-                        resolved[sid] = ('station_assembled', zh)
-                        assembled_to_save.append({'k': sid, 's': src, 'zh': zh, 'layer': 'station_assembled', 'pak': meta['pak']})
-                        assembled_count += 1
-                        continue
+                places = loc.get('places', ())
+                pmap = {pl: st_map[text_sha16(f'{meta["region"]}::{pl}')] for pl in places if text_sha16(f'{meta["region"]}::{pl}') in st_map}
+                if len(pmap) == len(places):
+                    zh_raw = assemble_location_track(src, loc, pmap)
+                    if zh_raw:
+                        zh = rules.normalize_post(zh_raw, meta['pak'])
+                        if not rules.check_p1(src, zh, stage='translate_hard'):
+                            resolved[sid] = ('track_assembled', zh)
+                            resolved_scoped[(meta['pak'], sid)] = zh
+                            assembled_to_save.append({'k': meta['tm_key'], 'sid': sid, 's': src, 'zh': zh, 'layer': 'track_assembled', 'pak': meta['pak']})
+                            assembled_count += 1
+                            continue
             pending_llm.append(sid)
 
         if assembled_to_save:
@@ -153,17 +203,14 @@ def run_stage2_translate(
         if not pending_llm:
             continue
 
-        # Sub-group within module by role so each batch receives its dedicated kb/prompts/roles/<role>.md
         by_role: dict[str, list[str]] = {}
         for sid in pending_llm:
             by_role.setdefault(item_meta[sid]['role'], []).append(sid)
 
+        dossier_block = format_dossier_block(dossiers_map.get(cur_pak))
         for role, role_sids in by_role.items():
-            pak_name = item_meta[role_sids[0]]['pak']
-            dossier_block = format_dossier_block(dossiers_map.get(pak_name))
             sys_prompt = kb.render_role_system_prompt(role, dossier_block=dossier_block)
 
-            # Build size-bounded batches
             batches: list[list[str]] = []
             cur: list[str] = []
             cur_chars = 0
@@ -179,52 +226,71 @@ def run_stage2_translate(
                 batches.append(cur)
 
             for batch_sids in batches:
-                token_maps: dict[str, list[str]] = {}
+                token_maps: dict[str, list[tuple[str, str]]] = {}
                 rows: list[dict[str, Any]] = []
+                recent_snapshot = list(recent_ctx) if rolling_window > 0 else []
                 for sid in batch_sids:
-                    src = item_meta[sid]['source']
-                    masked, toks = mask_protected(src)
-                    token_maps[sid] = toks
-                    rows.append({'id': sid, 'src': masked, 'pak': pak_name})
+                    meta = item_meta[sid]
+                    src = meta['source']
+                    masked, saved = mask_protected(src)
+                    token_maps[sid] = saved
+                    row_obj: dict[str, Any] = {'id': sid, 'src': masked, 'pak': meta['pak'], 'ctx': meta['ctx_label']}
+                    if callable(match_terms_for):
+                        terms = match_terms_for(src, meta['region'], meta['pak'])
+                        if terms:
+                            row_obj['terms'] = terms
+                    if recent_snapshot and sid == batch_sids[0]:
+                        row_obj['recent_module_translations'] = recent_snapshot
+                    rows.append(row_obj)
 
                 def _validate(row: dict[str, Any], raw_zh: str) -> list[str]:
                     sid = str(row['id'])
                     src = item_meta[sid]['source']
                     zh = unmask_protected(raw_zh, token_maps.get(sid, []))
+                    if zh is None:
+                        return ['marker_restore']
                     zh = restore_line_endings(src, normalize_zh_punctuation(src, zh))
-                    zh = rules.normalize_post(zh, pak_name)
+                    zh = rules.normalize_post(zh, item_meta[sid]['pak'])
                     if not zh or not zh.strip():
                         return ['empty']
                     if not HAN.search(zh) and len(src.strip()) >= 6:
                         return ['missing_han']
-                    hits = rules.check_hard_reject(src, zh, stage='translate_hard')
-                    return [h.rule_id for h in hits]
+                    bad = rules.hard_rejection_reasons(src, zh, mode='general')
+                    p1 = [h.rule_id for h in rules.check_p1(src, zh, stage='translate_hard')]
+                    return list(dict.fromkeys(bad + p1))
 
                 accepted, failed = translate_with_bisect(client, sys_prompt, rows, validator=_validate)
                 to_save: list[dict[str, Any]] = []
                 for sid, raw_zh in accepted.items():
-                    src = item_meta[sid]['source']
+                    meta = item_meta[sid]
+                    src = meta['source']
                     zh = unmask_protected(raw_zh, token_maps.get(sid, []))
+                    if zh is None:
+                        continue
                     zh = restore_line_endings(src, normalize_zh_punctuation(src, zh))
-                    zh = rules.normalize_post(zh, pak_name)
+                    zh = rules.normalize_post(zh, meta['pak'])
                     resolved[sid] = ('ai_llm', zh)
+                    resolved_scoped[(meta['pak'], sid)] = zh
                     to_save.append({
-                        'k': sid,
+                        'k': meta['tm_key'],
+                        'sid': sid,
                         's': src,
                         'zh': zh,
                         'layer': 'ai_llm',
-                        'pak': pak_name,
+                        'pak': meta['pak'],
                         'role': role,
-                        'mod': item_meta[sid]['module'],
+                        'mod': meta['module'],
                     })
+                    recent_ctx.append({'src': src[:120], 'zh': zh[:120]})
                     translated_count += 1
                 if to_save:
                     storage.append_ai_tm(to_save)
                 for f in failed:
                     failed_items.append(f)
-                    storage.append_failure_event('stage2_translate', str(f.get('error') or f.get('defect') or 'failed'), {'id': f.get('id'), 'pak': pak_name})
+                    storage.append_failure_event('stage2_translate', str(f.get('error') or f.get('defect') or 'failed'), {'id': f.get('id'), 'pak': cur_pak})
 
     plan['resolved_layers'] = resolved
+    plan['resolved_scoped'] = resolved_scoped
     return {
         'translated': translated_count,
         'assembled': assembled_count,

@@ -522,7 +522,7 @@ class TestProductionWorkflowStep1Gates(unittest.TestCase):
     # Module 6: CU cost guardrails (polish default False, CANARY_PAKS, Drive weight mirror)
     # =========================================================================
     def test_module6_polish_default_false_and_canary_paks_scoping(self):
-        cfg_src = (ROOT / 'colab_runtime.py').read_text(encoding='utf-8').split('# %% config\n', 1)[1].split('# %% load', 1)[0]
+        cfg_src = (ROOT / 'archive_legacy' / 'colab_runtime.py').read_text(encoding='utf-8').split('# %% config\n', 1)[1].split('# %% load', 1)[0]
         cfg_ns: dict = {}
         exec(cfg_src, cfg_ns)
         self.assertFalse(cfg_ns['LONG_PROSE_POLISH_ENABLED'])
