@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "description": "DLC 精准分级筛选策略（已锁定方案 B：retranslate_rate >= 5.0% 整包重翻，永久禁用官中跨包当 TM）",
+  "reuse_official_as_tm": false,
+  "official_dlc_mode": "audit_driven",
+  "unlocalized_han_ratio_threshold": 0.7,
+  "audit_source": "TSW7-Official-Audit-Results-official-audit-v21.zip",
+  "overhaul_retranslate_rate_threshold": 0.05,
+  "force_overhaul_paks": [
+    "SantaFeOnCajonPass",
+    "BPEAcela",
+    "NewJourneysSD40",
+    "HolidayExpress",
+    "WCMLSouth",
+    "GoblinLine",
+    "TSW2WestSomersetRailway",
+    "WCMLSouthHKAWagonPack",
+    "TadamiLine",
+    "SanBernardinoGameplayPack"
+  ],
+  "hold_paks": {
+    "RivieraLine": "里维埃拉线显示名称和站名有历史反馈，暂隔离供稿，等待游戏内核验"
+  },
+  "exclude_zero_change_official_tables": true,
+  "kick_official_p1_failures_to_retranslate": true,
+  "output_overhaul_to_separate_pak": true,
+  "reuse_previous_drive_tm": false,
+  "paths": {
+    "official_fixes": "official_fixes.json",
+    "audit_retranslate": "audit_retranslate_clean.json",
+    "key_decisions": "key_decisions.csv",
+    "reference_policy": "reference_policy.json"
+  }
+}

@@ -11,6 +11,7 @@ tools/repak.exe
 *.uasset
 *.jsonl
 !eval/golden_eval.jsonl
+!eval/regression_cases.jsonl
 *.jsonl.bak
 *.log
 .DS_Store

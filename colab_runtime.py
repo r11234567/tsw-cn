@@ -211,11 +211,29 @@ with ZipFile(INPUT_FILE) as _zf:
     STRINGS = json.loads(_zf.read('strings.json'))
     DLC_TABLES = json.loads(_zf.read('dlc_tables.json'))
     MOD_TABLES = json.loads(_zf.read('mod_tables.json'))
+    ZIP_KB_FILES = {
+        name[len('kb/'):]: _zf.read(name)
+        for name in _zip_names
+        if name.startswith('kb/') and not name.endswith('/')
+    }
     DLC_BINARY_PATCHES = {
         name[len('binary_patches/'):]: _zf.read(name)
         for name in _zip_names
         if name.startswith('binary_patches/') and not name.endswith('/')
     }
+
+ACTIVE_KB = None
+ACTIVE_RULES_ENGINE = None
+if ZIP_KB_FILES:
+    try:
+        from tswloc.kb_loader import load_kb as _load_kb
+        from tswloc.rules_engine import RulesEngine as _RulesEngine
+        with ZipFile(INPUT_FILE) as _kb_zf:
+            ACTIVE_KB = _load_kb(zip_file=_kb_zf, zip_prefix='kb/')
+        ACTIVE_RULES_ENGINE = _RulesEngine(ACTIVE_KB)
+        print(f'已加载嵌入式文库 kb/: sha256={ACTIVE_KB.sha256[:12]} | prompts={len(ACTIVE_KB.prompts)}')
+    except Exception as _kb_err:
+        print(f'[提示] 未能从 tswloc 包加载嵌入式 kb/ ({_kb_err})，使用运行时内置回退。')
 
 if META.get('schema') != 2:
     raise ValueError(f'输入 ZIP schema 版本不匹配: {META.get("schema")} (需要 2)')
@@ -301,7 +319,14 @@ ROLE_SYSTEM_PROMPTS = {r: _ROLE_PROMPT_CORE + suf for r, suf in ROLE_PROMPT_SUFF
 
 
 def build_role_system_prompt(role: str, static_dossier_block: str = '', *, is_repair: bool = False) -> str:
-    """Keep shared _ROLE_PROMPT_CORE + static_dossier_block at the front so cross-role KV prefix cache stays warm."""
+    """Keep shared core + static_dossier_block at the front so cross-role KV prefix cache stays warm.
+
+    When an embedded v10 kb/ snapshot is loaded (`ACTIVE_KB`), renders strictly from `kb/prompts/`;
+    otherwise falls back to the legacy built-in constants for full backwards compatibility.
+    """
+    kb = globals().get('ACTIVE_KB')
+    if kb is not None and f'roles/{role or "general"}' in getattr(kb, 'prompts', {}):
+        return kb.render_role_system_prompt(role or 'general', static_dossier_block or '', is_repair=is_repair)
     suffix = ROLE_PROMPT_SUFFIXES.get(role or 'general', ROLE_PROMPT_SUFFIXES['general'])
     repair = '\n本批含 prev_bad 与 defect（上次错因），请彻底修补 defect 后重译。' if is_repair else ''
     return _ROLE_PROMPT_CORE + (static_dossier_block or '') + suffix + repair

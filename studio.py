@@ -54,6 +54,7 @@ def arguments(argv=None):
     p.add_argument('--budget',type=float)
     p.add_argument('--prices',nargs=2,type=float,metavar=('INPUT','OUTPUT'),help='Per million tokens, same unit as budget')
     p.add_argument('--max-calls',type=int,default=20)
+    p.add_argument('--v10-workflow',action='store_true',help='Use modular tswloc.workflow pipeline instead of legacy colab_runtime')
     args = p.parse_args(argv)
     preset = PRESETS[args.mode]
     if not args.model and args.mode=='4060' and args.gguf!=WEIGHTS:
@@ -229,6 +230,23 @@ def report(ns,data,plan=None):
 
 def main(argv=None):
     args = arguments(argv)
+    if args.v10_workflow and args.action == 'run':
+        from tswloc.llm_client import OpenAICompatClient
+        from tswloc.workflow import WorkflowConfig, run_pipeline
+        if not args.endpoint:
+            raise ValueError('--v10-workflow requires --endpoint pointing to a running OpenAI-compatible server')
+        cfg = WorkflowConfig(
+            work_root=args.work,
+            input_zip=args.input,
+            run_tag=args.run_tag,
+            repak_bin=audit_repair.REPAK,
+            scope=args.scope,
+            pilot_paks=list(args.pak or ()),
+            review_enabled=not args.no_review,
+            allow_partial=args.partial,
+        )
+        client = OpenAICompatClient(args.endpoint, args.model)
+        return run_pipeline(cfg, main_client=client)
     ns,data = load(args)
     if args.action=='pack':
         if args.pak:

@@ -1,0 +1,115 @@
+{
+  "schema_version": 1,
+  "description": "跨阶段统一的 P1 阻断级规则（JSON 声明 + Python 算子）",
+  "rules": [
+    {
+      "id": "p1_token_invariant",
+      "enabled": true,
+      "stages": [
+        "extract_official",
+        "translate_hard",
+        "pack_gate"
+      ],
+      "action": "block",
+      "operator": "token_invariant",
+      "scope": "global",
+      "message": "占位符/转义标签名称或数量与原文不一致（允许纯命名占位符重排）"
+    },
+    {
+      "id": "p1_tautology_override",
+      "enabled": true,
+      "stages": [
+        "extract_official",
+        "translate_hard",
+        "pack_gate"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "",
+      "src_flags": "",
+      "bad_zh_regex": "超控控制",
+      "bad_zh_flags": "",
+      "message": "出现后处理叠词“超控控制”"
+    },
+    {
+      "id": "p1_coupling_polarity",
+      "enabled": true,
+      "stages": [
+        "extract_official",
+        "translate_hard",
+        "pack_gate"
+      ],
+      "action": "block",
+      "operator": "coupling_polarity",
+      "scope": "global",
+      "src_regex": "\\bstopped\\s+short\\s+of\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "(?<![不未没非])(?<!没有)(?<!并非)(?<!尚未)已在连挂范围内|(?<![不未没非])(?<!没有)(?<!并非)(?<!尚未)在连挂距离内|范围内停车|过近|太近",
+      "bad_zh_flags": "",
+      "message": "stopped short of 表示尚未进入连挂范围，严禁译为已在范围内或过近"
+    },
+    {
+      "id": "p1_circuit_breaker_open",
+      "enabled": true,
+      "stages": [
+        "extract_official",
+        "translate_hard",
+        "pack_gate"
+      ],
+      "action": "block",
+      "operator": "circuit_breaker_open",
+      "scope": "global",
+      "src_regex": "\\b(?:circuit\\s+breaker|mcb)\\b[^\\n]{0,30}\\b(?:open(?:ed|s|ing)?|is\\s+open)\\b|\\bopen(?:ed|s|ing)?\\b[^\\n]{0,24}\\b(?:circuit\\s+breaker|mcb)\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "^(?!.*断开).*(?:(?:断路器|断电器|MCB)[^\\n]{0,6}(?:打开|开启)|(?:打开|开启)[^\\n]{0,6}(?:主电路)?(?:断路器|断电器|MCB))",
+      "bad_zh_flags": "I",
+      "message": "断路器 open 应译作“断开”，严禁译为“打开/开启”"
+    },
+    {
+      "id": "p1_circuit_breaker_close",
+      "enabled": true,
+      "stages": [
+        "extract_official",
+        "translate_hard",
+        "pack_gate"
+      ],
+      "action": "block",
+      "operator": "circuit_breaker_close",
+      "scope": "global",
+      "src_regex": "\\b(?:circuit\\s+breaker|mcb)\\b[^\\n]{0,40}\\bclos(?:e|ed|ing)\\b|\\bclos(?:e|ed|ing)\\b[^\\n]{0,30}\\b(?:circuit\\s+breaker|mcb)\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "^(?!.*合上).*(?:关掉|关闭)[^\\n]{0,8}(?:主电路)?(?:断路器|断电器|MCB)",
+      "bad_zh_flags": "I",
+      "message": "断路器 close 应译作“合上/闭合”，严禁反译为“关掉/关闭”"
+    },
+    {
+      "id": "p1_direction_consistency",
+      "enabled": true,
+      "stages": [
+        "extract_official",
+        "translate_hard",
+        "pack_gate"
+      ],
+      "action": "block",
+      "operator": "direction_consistency",
+      "scope": "global",
+      "right_only_src_regex": "^(?!.*\\bleft\\b).*\\b(?:right\\s+side|passenger\\s+doors?\\s+right|right\\s+arrow\\s+key|right\\s+(?:passenger\\s+)?doors?)\\b",
+      "left_only_src_regex": "^(?!.*\\bright\\b).*\\b(?:left\\s+side|passenger\\s+doors?\\s+left|left\\s+arrow\\s+key|left\\s+(?:passenger\\s+)?doors?)\\b",
+      "message": "原文仅指明左或右方向，但译文出现相反方向"
+    },
+    {
+      "id": "p1_headcode_drift",
+      "enabled": true,
+      "stages": [
+        "extract_official",
+        "translate_hard",
+        "pack_gate"
+      ],
+      "action": "block",
+      "operator": "headcode_drift",
+      "scope": "global",
+      "headcode_regex": "(?<![A-Za-z0-9])(\\d{3}[A-Z]?-\\d{1,2})(?![A-Za-z0-9])",
+      "message": "车次/运行编号与原文不一致"
+    }
+  ]
+}

@@ -1,0 +1,4 @@
+[
+  {"id": "timetable_001", "enabled": true, "src": "4-car Class 158 DMU", "zh": "4节编组 Class 158 内燃动车组", "bad_zh": "4节编组 158 型内燃动车组", "note": "英铁保留 Class XX", "tags": ["class_xx", "dmu"]},
+  {"id": "timetable_002", "enabled": true, "src": "8F Light Engine", "zh": "8F单机", "bad_zh": "8F轻型机车", "note": "Light Engine 统一译单机", "tags": ["light_engine"]}
+]

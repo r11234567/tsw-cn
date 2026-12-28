@@ -1,0 +1,5 @@
+[
+  {"id": "objective_001", "enabled": true, "src": "TRAIN SETUP", "zh": "列车整备", "note": "任务阶段标题", "tags": ["setup"]},
+  {"id": "objective_002", "enabled": true, "src": "Cut out the brakes", "zh": "切除制动", "note": "操纵动词规范", "tags": ["brake"]},
+  {"id": "objective_003", "enabled": true, "src": "Insert the Master Key and turn it to On, then move the Reverser out of Off to activate this cab.", "zh": "插入主控钥匙并转至开启位，再将反向器移出关闭位，激活本端驾驶室。", "note": "保留操作先后顺序与完整指令", "tags": ["reverser", "master_key"]}
+]

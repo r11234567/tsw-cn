@@ -1,0 +1,37 @@
+[
+  {
+    "id": "lore_001",
+    "enabled": true,
+    "src": "Connecting Birmingham New Street and Shrewsbury, this route showcases the varied landscapes of the Midlands.",
+    "zh": "这条线路连接伯明翰新街与什鲁斯伯里，沿途可见英格兰中部多变的风貌。",
+    "note": "线路简介母语化表达",
+    "tags": ["lore", "route_intro"]
+  },
+  {
+    "id": "lore_002",
+    "enabled": true,
+    "src": "The future of intercity travel is in capable hands — yours.",
+    "zh": "城际出行的未来已托付给值得信赖的人——那就是你。",
+    "bad_zh": "城际旅行的未来掌握在有能力的手中——也就是你的手中。",
+    "note": "习语意译去翻译腔",
+    "tags": ["idiom", "polish"]
+  },
+  {
+    "id": "lore_003",
+    "enabled": true,
+    "src": "Whether running non-stop or making strategic stops, your precision and focus are essential as you deliver the future of rail travel today.",
+    "zh": "无论是一站直达还是停靠沿途大站，唯有精准操控与高度专注，才能真正开启未来铁路出行的新篇章。",
+    "bad_zh": "无论是直达运行还是进行策略性停靠，你的精准与专注对于实现铁路旅行的未来至关重要。",
+    "note": "拆散抽象名词主语与欧化长定语",
+    "tags": ["translationese", "polish"]
+  },
+  {
+    "id": "lore_004",
+    "enabled": true,
+    "src": "You’ve shown composure and skill under pressure. No matter the challenge, you’ve kept services running smoothly and delivered passengers safely and on time.",
+    "zh": "面对压力，你展现出了过硬的技术与沉着的心态。无论遇上什么突发状况，你都能稳住行车节奏，将乘客安全、准点地送达目的地。",
+    "bad_zh": "你已展现出在压力下的沉着与技巧。无论面临何种挑战，你都确保了列车运行的顺畅，并安全、准时地运送了乘客。",
+    "note": "消除重复主语与欧化语序",
+    "tags": ["translationese", "polish"]
+  }
+]

@@ -1,0 +1,3 @@
+[
+  {"id": "dialogue_001", "enabled": true, "src": "Driver: Copy that, I will contact the signaller to arrange police at Wolverhampton.", "zh": "司机：好的，我会联系信号员，安排警方在伍尔弗汉普顿到场。", "note": "保留说话人前缀与自然调度口吻", "tags": ["dispatch"]}
+]

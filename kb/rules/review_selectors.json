@@ -1,0 +1,97 @@
+{
+  "schema_version": 1,
+  "description": "二审候选筛选规则（声明层）",
+  "rules": [
+    {
+      "id": "sel_high_risk_strict",
+      "enabled": true,
+      "stages": [
+        "review_selector"
+      ],
+      "action": "warn",
+      "operator": "regex_match",
+      "src_regex": "\\b(?:unisolate|deactivate|isolate|unstick|stuck|stabling|empty\\s+stock|charter\\s+service|farewell\\s+tour|bi[- ]mode|operate\\s+the\\s+leg|bumper|trigger|shoes?|ac\\b|cool|blind|switch(?:es)?|limit\\s+of\\s+shunt|possession|hpt|climb\\s+up|bell)\\b",
+      "src_flags": "I",
+      "max_len": 500,
+      "message": "命中高危操作/易反义指令词"
+    },
+    {
+      "id": "sel_short_direction",
+      "enabled": true,
+      "stages": [
+        "review_selector"
+      ],
+      "action": "warn",
+      "operator": "short_direction_check",
+      "src_regex": "\\b(?:up|down|left|right)\\b",
+      "src_flags": "I",
+      "phrasal_strip_regex": "\\b(?:set|pick|warm|speed|start|power|build|line|hook|couple|step|shut|slow|bring|pull|back|turn|look|head|walk|run|sit|stand|break|hold)\\s+(?:up|down)\\b",
+      "max_len": 45,
+      "message": "短句含方向词 up/down/left/right"
+    },
+    {
+      "id": "sel_unknown_acronym_or_paren",
+      "enabled": true,
+      "stages": [
+        "review_selector"
+      ],
+      "action": "warn",
+      "operator": "unknown_acronym_or_paren",
+      "harmless_paren_regex": "\\(\\s*(?:\\d+\\s+stops?|Part\\s+\\d+|Empty|Loaded|Light|AI|Reduced)\\s*\\)",
+      "max_len": 80,
+      "message": "短句含未知缩写或括号说明"
+    },
+    {
+      "id": "sel_glossary_violation",
+      "enabled": true,
+      "stages": [
+        "review_selector",
+        "pack_gate"
+      ],
+      "action": "warn",
+      "operator": "glossary_violation",
+      "message": "原文命中锁定词典但译文缺失对应中文"
+    },
+    {
+      "id": "sel_bare_foreign_word",
+      "enabled": true,
+      "stages": [
+        "review_selector",
+        "pack_gate"
+      ],
+      "action": "warn",
+      "operator": "bare_foreign_word",
+      "message": "译文疑似残留未译外文词"
+    },
+    {
+      "id": "sel_station_drift",
+      "enabled": true,
+      "stages": [
+        "review_selector"
+      ],
+      "action": "warn",
+      "operator": "station_drift",
+      "message": "同包内同一站名出现多种译法"
+    },
+    {
+      "id": "sel_audit_force_mandatory",
+      "enabled": true,
+      "stages": [
+        "review_selector"
+      ],
+      "action": "warn",
+      "operator": "audit_force_mandatory",
+      "message": "命中审计强制重译清单，必审且须核验理由"
+    },
+    {
+      "id": "sel_low_confidence_station",
+      "enabled": true,
+      "stages": [
+        "review_selector"
+      ],
+      "action": "warn",
+      "operator": "low_confidence_station",
+      "message": "涉及 Stage 1 低置信站名"
+    }
+  ]
+}

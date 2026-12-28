@@ -47,6 +47,26 @@ print('请继续运行 5b。将重新加载审校服务并跳过已审且未变�
     return code
 
 
+def build_inlined_kb_runtime() -> str:
+    """Inline standalone kb_loader + rules_engine activation shim (Scheme A) into generated Notebooks."""
+    kb_loader_src = (ROOT / 'tswloc' / 'kb_loader.py').read_text(encoding='utf-8')
+    # Strip module-level __future__ import only when concatenated inside a larger cell
+    kb_loader_body = kb_loader_src.replace('from __future__ import annotations\n', '')
+    shim = dedent('''
+    # --- Scheme A: Inline KB snapshot loader (reads embedded kb/ from INPUT_FILE) ---
+    try:
+        if globals().get('ZIP_KB_FILES') and globals().get('INPUT_FILE'):
+            with ZipFile(INPUT_FILE) as _kb_zf:
+                ACTIVE_KB = load_kb(zip_file=_kb_zf, zip_prefix='kb/')
+            print(f'[Scheme A] 已内联加载嵌入式 kb/ 文库: sha256={ACTIVE_KB.sha256[:12]} | prompts={len(ACTIVE_KB.prompts)}')
+    except Exception as _inlined_kb_err:
+        print(f'[Scheme A 提示] 嵌入式 kb/ 加载回退: {_inlined_kb_err}')
+    ''').strip()
+    code = kb_loader_body.strip() + '\n\n' + shim
+    compile(code, 'inlined_kb_runtime.py', 'exec')
+    return code
+
+
 def build():
     rt = load_sections(ROOT / 'colab_runtime.py')
     bench = (ROOT / 'benchmark.py').read_text(encoding='utf-8')
@@ -62,6 +82,7 @@ if (CALIBRATE or COMPARE_QUANTS) and not REVIEW_ONLY:
 """
     locres_core = (ROOT / 'locres.py').read_text(encoding='utf-8').split('\ndef asset_text(')[0].strip()
     text_ops_core = (ROOT / 'text_ops.py').read_text(encoding='utf-8').strip()
+    kb_runtime = build_inlined_kb_runtime()
 
     cells = []
 
@@ -96,7 +117,7 @@ if (CALIBRATE or COMPARE_QUANTS) and not REVIEW_ONLY:
 
     cell_specs = [
         ('1. 配置范围、GPU 档位、上下文模式与试点列表', rt['config']),
-        ('2. 读取输入、预审待译文本、构建术语档案与核验官中例句', '\n\n'.join([rt['load'],locres_core,text_ops_core,rt['engine'],refs,prepare])),
+        ('2. 读取输入、预审待译文本、构建术语档案与核验官中例句', '\n\n'.join([rt['load'],kb_runtime,locres_core,text_ops_core,rt['engine'],refs,prepare])),
         ('3. 启动 GPU 推理服务（G4 / A100 / L4 / T4 四级自动适配）', rt['backend']+'\n\n'+bench+'\n'+calibrate),
         ('4. 计算待译队列（逐包模块分组 / 驾驶室隔离）并试译预览', rt['preview']),
         ('5a. 正式翻译（逐车/逐线/逐模块顺序翻译）并保存进度', rt['translate']),

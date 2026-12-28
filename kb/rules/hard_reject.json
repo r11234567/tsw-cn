@@ -1,0 +1,1837 @@
+{
+  "schema_version": 1,
+  "description": "初翻与官中过滤硬拒收正则规则（声明层）",
+  "rules": [
+    {
+      "id": "domain_bad_001",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bunstick\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "解锁|开锁|上锁",
+      "bad_zh_flags": "",
+      "message": "unstick it 指排除卡滞/恢复活动，非“解锁”；按上下文译为“解除卡滞”"
+    },
+    {
+      "id": "domain_bad_002",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\b(?:Isle\\s+of\\s+Grain|Grain\\s+Oil|Grain\\b[^\\n]*\\bTerminal)\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "谷物",
+      "bad_zh_flags": "",
+      "message": "Grain Oil Terminal 为格雷恩油库/格雷恩石油码头，Grain 是地名非“谷物”"
+    },
+    {
+      "id": "domain_bad_003",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bCarlisle\\s+N\\.Y\\.",
+      "src_flags": "I",
+      "bad_zh_regex": "纽约",
+      "bad_zh_flags": "",
+      "message": "Carlisle N.Y. 为“卡莱尔新编组场（New Yard）”，非“纽约”"
+    },
+    {
+      "id": "domain_bad_004",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bDrs\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "司机室|驾驶室",
+      "bad_zh_flags": "",
+      "message": "DRS 为 Direct Rail Services 货运公司缩写，非“驾驶室/司机室”"
+    },
+    {
+      "id": "domain_bad_005",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bF\\.L\\.T\\.",
+      "src_flags": "I",
+      "bad_zh_regex": "滚装码头",
+      "bad_zh_flags": "",
+      "message": "F.L.T. 为 Freightliner Terminal（货运集装箱站），非“滚装码头”"
+    },
+    {
+      "id": "domain_bad_006",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\b(?:Dungeness|Heysham\\s+Harbour|Drax|Ratcliffe|Ferrybridge|Eggborough|Cottam|West\\s+Burton|Didcot)\\s+P\\.S\\.",
+      "src_flags": "I",
+      "bad_zh_regex": "乘降所|存车线|专用线",
+      "bad_zh_flags": "",
+      "message": "核电站/电厂类 P.S. 为发电厂（Power Station），非“乘降所/存车线”"
+    },
+    {
+      "id": "domain_bad_007",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "(?:Preston\\s+P\\.?S\\.?|Plasmor\\s+P\\.?\\s*S\\.?)",
+      "src_flags": "I",
+      "bad_zh_regex": "发电厂|电站|乘降所",
+      "bad_zh_flags": "",
+      "message": "Preston P.S. 为“包裹存车线（Parcel Sidings）”，Plasmor P S 为“混凝土厂专用线（Private Sidings）”，严禁译作发电厂"
+    },
+    {
+      "id": "domain_bad_008",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "(?=.*\\b(?:4024|4124|5022|150|158|165|166|170|171|313|314|323|345|350|375|377|378|385|387|390|395|465|700|710|801|802|805|807|Coach(?:es)?|EMU|DMU|Cityjet|CityShuttle)\\b)(?=.*\\[\\s*Loaded\\s*\\])",
+      "src_flags": "I",
+      "bad_zh_regex": "载货|重载|重联",
+      "bad_zh_flags": "",
+      "message": "客运动车组/客车编组的 [Loaded] 请译作“[载客]”或“[满员]”，严禁译作“载货/重载/重联”"
+    },
+    {
+      "id": "domain_bad_009",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "^(?!.*\\b(?:double[\\s-]?stack|BNSF|Union\\s+Pacific|CSX|Norfolk|Cajon|Sand\\s+Patch|Sherman|Santa\\s+Fe)\\b).*\\bintermodal\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "双层集装箱",
+      "bad_zh_flags": "",
+      "message": "英欧铁路限界不运行双层集装箱，intermodal 请译作“多式联运”，勿译作“双层集装箱”"
+    },
+    {
+      "id": "domain_bad_010",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "(?=.*\\b(?:Outer|Inner)\\b)(?:.*\\s\\+\\s|.*\\[\\s*(?:Loaded|Empty|Unloaded|Coach|Car|Wagon|Light)|.*\\b(?:GB|Car|Coach|Set|Unit|Class\\s*\\d+|BR\\s+\\d+|E\\d{2}|V\\d{2,3})\\b)",
+      "src_flags": "I",
+      "bad_zh_regex": "外观|内饰",
+      "bad_zh_flags": "",
+      "message": "固定编组中的 Outer/Inner 指“端车/中间车”，非“外观/内饰”"
+    },
+    {
+      "id": "domain_bad_011",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bC\\.S\\.",
+      "src_flags": "I",
+      "bad_zh_regex": "信号所",
+      "bad_zh_flags": "",
+      "message": "C.S. 为客车存车线（Carriage Sidings），非“信号所”"
+    },
+    {
+      "id": "domain_bad_012",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bCar\\.?\\s*M\\.D\\.",
+      "src_flags": "I",
+      "bad_zh_regex": "维护组",
+      "bad_zh_flags": "",
+      "message": "Car. M.D. 为客车检修段（Carriage Maintenance Depot），非“维护组”"
+    },
+    {
+      "id": "domain_bad_013",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bMU\\s+(?:Engine|Train|Control|Shutdown|Cable|Jumper)",
+      "src_flags": "I",
+      "bad_zh_regex": "动车组",
+      "bad_zh_flags": "",
+      "message": "机车语境下 MU 为“重联（Multiple Unit）”，非“动车组”"
+    },
+    {
+      "id": "domain_bad_014",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bElectro-Motive\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "通用电气",
+      "bad_zh_flags": "",
+      "message": "Electro-Motive (EMD) 为易安迪公司，非“通用电气（GE）”"
+    },
+    {
+      "id": "domain_bad_015",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "Česká\\s+Třebová",
+      "src_flags": "I",
+      "bad_zh_regex": "捷克布杰约维采",
+      "bad_zh_flags": "",
+      "message": "Česká Třebová 为“捷克特热博瓦”，非“捷克布杰约维采”"
+    },
+    {
+      "id": "domain_bad_016",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bleft\\s+side\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "^(?!.*左).*右",
+      "bad_zh_flags": "",
+      "message": "原文为左侧（left side），译文误作“右”"
+    },
+    {
+      "id": "domain_bad_017",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bright\\s+side\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "^(?!.*右).*左",
+      "bad_zh_flags": "",
+      "message": "原文为右侧（right side），译文误作“左”"
+    },
+    {
+      "id": "domain_bad_018",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "^(?!.*\\bleft\\b).*\\b(?:right\\s+side|passenger\\s+doors?\\s+right|right\\s+arrow\\s+key|right\\s+(?:passenger\\s+)?doors?)\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "^(?!.*右).*左",
+      "bad_zh_flags": "",
+      "message": "原文为右侧/右方向（right），译文误作“左”"
+    },
+    {
+      "id": "domain_bad_019",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "^(?!.*\\bright\\b).*\\b(?:left\\s+side|passenger\\s+doors?\\s+left|left\\s+arrow\\s+key|left\\s+(?:passenger\\s+)?doors?)\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "^(?!.*左).*右",
+      "bad_zh_flags": "",
+      "message": "原文为左侧/左方向（left），译文误作“右”"
+    },
+    {
+      "id": "domain_bad_020",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\b(?:circuit\\s+breaker|mcb)\\b[^\\n]{0,30}\\b(?:open(?:ed|s|ing)?|is\\s+open)\\b|\\bopen(?:ed|s|ing)?\\b[^\\n]{0,24}\\b(?:circuit\\s+breaker|mcb)\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "^(?!.*断开).*(?:(?:断路器|断电器|MCB)[^\\n]{0,6}(?:打开|开启)|(?:打开|开启)[^\\n]{0,6}(?:主电路)?(?:断路器|断电器|MCB))",
+      "bad_zh_flags": "I",
+      "message": "断路器 open 应译作“断开”，严禁直译为“打开/开启”"
+    },
+    {
+      "id": "domain_bad_021",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\b(?:circuit\\s+breaker|mcb)\\b[^\\n]{0,40}\\bclos(?:e|ed|ing)\\b|\\bclos(?:e|ed|ing)\\b[^\\n]{0,30}\\b(?:circuit\\s+breaker|mcb)\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "^(?!.*合上).*(?:关掉|关闭)[^\\n]{0,8}(?:主电路)?(?:断路器|断电器|MCB)",
+      "bad_zh_flags": "I",
+      "message": "断路器 close 应译作“合上/闭合”，严禁反译为“关掉/关闭”"
+    },
+    {
+      "id": "domain_bad_022",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "^Class\\s+\\d+",
+      "src_flags": "I",
+      "bad_zh_regex": "^车型\\s*\\d+",
+      "bad_zh_flags": "",
+      "message": "英国铁路 Class XX 应保留“Class XX”编号，禁止译为“车型 XX”或“XX 型”"
+    },
+    {
+      "id": "domain_bad_023",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bCabin\\s+Lights\\s+(?:On|Off)\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "车厢灯",
+      "bad_zh_flags": "",
+      "message": "Cabin Lights 应译为“驾驶室照明”以保持与官方一致"
+    },
+    {
+      "id": "domain_bad_024",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bCross[\\s-]+City\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "交叉城市",
+      "bad_zh_flags": "",
+      "message": "Cross City 为“伯明翰跨城线/跨城线”，禁止直译为“交叉城市”"
+    },
+    {
+      "id": "domain_bad_025",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bWCML\\b",
+      "src_flags": "",
+      "bad_zh_regex": "\\bWCML\\b",
+      "bad_zh_flags": "",
+      "message": "WCML 应译为“西海岸干线”，请勿在译文中保留英文缩写 WCML"
+    },
+    {
+      "id": "domain_bad_026",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "^Manchester\\s+Airport\\s+Commuter$",
+      "src_flags": "I",
+      "bad_zh_regex": "通勤列车",
+      "bad_zh_flags": "",
+      "message": "Manchester Airport Commuter 为线路名，应译为“曼彻斯特机场通勤线”，非“通勤列车”"
+    },
+    {
+      "id": "domain_bad_027",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bGB\\s+Railfreight\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "英国铁路货运(?:公司)?",
+      "bad_zh_flags": "",
+      "message": "GB Railfreight 为英国私营货运品牌，请直接使用简称“GBRf”，勿译作“英国铁路货运公司”"
+    },
+    {
+      "id": "domain_bad_028",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\b(?:Freightliner|Frghtliner)\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "货运班列",
+      "bad_zh_flags": "",
+      "message": "Freightliner 运营商译作“福莱特莱纳”，终端站名（如 London Gateway Frghtliner / Freightliner Terminal）译作“伦敦门户港货运集装箱站 / 货运集装箱站”，勿直译为“货运班列”"
+    },
+    {
+      "id": "domain_bad_029",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "London\\s+Gateway\\s+F(?:rght|reight)liner",
+      "src_flags": "I",
+      "bad_zh_regex": "伦敦门户站",
+      "bad_zh_flags": "",
+      "message": "London Gateway Frghtliner 为货运集装箱港口站“伦敦门户港货运集装箱站”，非客运“伦敦门户站”"
+    },
+    {
+      "id": "domain_bad_030",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bSoutheastern\\b(?!\\s+High\\s*Speed)",
+      "src_flags": "I",
+      "bad_zh_regex": "东南高铁线",
+      "bad_zh_flags": "",
+      "message": "Southeastern 运营商请译为“东南铁路”，勿译作“东南高铁线”"
+    },
+    {
+      "id": "domain_bad_031",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "^(?!.*\\b(?:round[\\s-]?trip|return|back\\s+and\\s+forth)\\b).*\\b(?:Drive|Operate|Take|Run)\\b[^\\n]*\\bbetween\\b[^\\n]*\\band\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "往返(?:于)?",
+      "bad_zh_flags": "",
+      "message": "驾驶任务的 between A and B 优先译为“在 A 与 B 之间运行”（以兼容双向复用描述，避免写反；也可视语境译“从 A 开往 B”），禁止译作“往返于/往返……之间”"
+    },
+    {
+      "id": "domain_bad_032",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": ".+",
+      "src_flags": "",
+      "bad_zh_regex": "往返(?!于)[^，。；！？\\n]{2,30}之间",
+      "bad_zh_flags": "",
+      "message": "漏字语病：禁止写成“往返……之间”，between A and B 请改用“在 A 与 B 之间运行”"
+    },
+    {
+      "id": "domain_bad_033",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\b(?:Freightliner|Colas|GBRf|GB\\s+Railfreight|DRS|EWS|DB|Avanti|Southeastern|GWR|LNER|Northern|Southern|CrossCountry|WMT|WMR|EMR|TPE)\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "(?:福莱特莱纳|Freightliner|科拉斯铁路|GBRf|DRS|EWS|德铁|阿万蒂西海岸|东南铁路|大西铁路|北方列车|南方铁路|越野铁路|西米德兰铁路|东米德兰铁路|奔宁快线)\\s*英铁\\s*\\d+",
+      "bad_zh_flags": "",
+      "message": "私营运营商不得与国铁“英铁”叠写，请直接写“运营商 + Class XX 机车/动车组”"
+    },
+    {
+      "id": "domain_bad_034",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bspecial\\s+service\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "特殊(?:列车|班次|服务)",
+      "bad_zh_flags": "",
+      "message": "special service（德文 Sonderzug）应译为“专列”，勿直译为“特殊列车/特殊服务”"
+    },
+    {
+      "id": "domain_bad_035",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bR\\.M\\.T\\.",
+      "src_flags": "I",
+      "bad_zh_regex": "\\bR\\.M\\.T\\.",
+      "bad_zh_flags": "",
+      "message": "R.M.T. 为皇家邮政货运站（Royal Mail Terminal），请译作“皇家邮政货运站”，勿保留 R.M.T. 或硬加“站”"
+    },
+    {
+      "id": "domain_bad_036",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bECS\\s+service\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "空车转线|空客车底(?:服务|转线)",
+      "bad_zh_flags": "",
+      "message": "ECS service（Leerzug）应译为“空车回送列车”或“回送空车”，勿译作“空车转线列车/空客车底服务”"
+    },
+    {
+      "id": "domain_bad_037",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bMedway\\s+Valley\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "梅德韦谷",
+      "bad_zh_flags": "",
+      "message": "Medway Valley 请统一译作“梅德韦河谷”（如“梅德韦河谷线”），勿漏掉“河”字"
+    },
+    {
+      "id": "domain_bad_038",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bTrafford\\s+Park\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "特拉福德帕克",
+      "bad_zh_flags": "",
+      "message": "Trafford Park 应译作“特拉福德公园”，勿音译为“特拉福德帕克”"
+    },
+    {
+      "id": "domain_bad_039",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bwagon\\s+train\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "货车列车",
+      "bad_zh_flags": "",
+      "message": "wagon train 应译为“货运列车”，勿直译为“货车列车”"
+    },
+    {
+      "id": "domain_bad_040",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bstopped\\s+short\\s+of\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "(?<![不未没非])(?<!没有)(?<!并非)(?<!尚未)已在连挂范围内|(?<![不未没非])(?<!没有)(?<!并非)(?<!尚未)在连挂距离内|范围内停车|过近|太近",
+      "bad_zh_flags": "",
+      "message": "stopped short of 指未到达/提前停车，严禁反译为“已在连挂范围内/范围内停车/过近/太近”"
+    },
+    {
+      "id": "domain_bad_041",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bDunblane\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "阿洛厄",
+      "bad_zh_flags": "",
+      "message": "Dunblane 应译为“邓布兰”，勿误译为“阿洛厄”"
+    },
+    {
+      "id": "domain_bad_042",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bCardiff\\s+Central\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "坎顿车库",
+      "bad_zh_flags": "",
+      "message": "Cardiff Central 应译为“卡迪夫中央站”，勿误译为“坎顿车库”"
+    },
+    {
+      "id": "domain_bad_043",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bTilbury\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "蒂尔堡",
+      "bad_zh_flags": "",
+      "message": "英国泰晤士河口 Tilbury 应译作“蒂尔伯里”，勿混淆为荷兰“蒂尔堡”（Tilburg）"
+    },
+    {
+      "id": "domain_bad_044",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bJn\\.?(?:\\s|$)",
+      "src_flags": "I",
+      "bad_zh_regex": "^(?!.*(?:枢纽|联轨|交汇|道岔)).*站$",
+      "bad_zh_flags": "",
+      "message": "英国铁路地名缩写 Jn.（Junction）应译作“枢纽”，请勿省略 Jn. 并硬加“站”"
+    },
+    {
+      "id": "domain_bad_045",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bStatic\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "静态展示",
+      "bad_zh_flags": "",
+      "message": "铁路时刻表/编组中的 Static 指“静态编组/静态列车”，请勿译作“静态展示”"
+    },
+    {
+      "id": "domain_bad_046",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bFKA\\b",
+      "src_flags": "",
+      "bad_zh_regex": "原(?:名|为|称)?[\\u4e00-\\u9fff]{2,}",
+      "bad_zh_flags": "",
+      "message": "FKA 是英国铁路集装箱平车 TOPS 车型代码，请原样保留 FKA（如“（FKA）”），严禁按 Formerly Known As 译成“原……”"
+    },
+    {
+      "id": "domain_bad_047",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bM\\.C\\.T\\.?",
+      "src_flags": "I",
+      "bad_zh_regex": "马尔兰|M\\.C\\.T\\.",
+      "bad_zh_flags": "",
+      "message": "M.C.T. 为海运集装箱码头（Maritime Container Terminal），请译作“海运集装箱码头”"
+    },
+    {
+      "id": "domain_bad_048",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bTimetable\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "运行图",
+      "bad_zh_flags": "",
+      "message": "Timetable 在本游戏中统一译为“时刻表”，勿译作“运行图”"
+    },
+    {
+      "id": "domain_bad_049",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bUnisolate\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "^(?!.*(?:解除|取消|退出|恢复)).*隔离",
+      "bad_zh_flags": "",
+      "message": "Unisolate 为“解除隔离/取消隔离”，严禁反译为“隔离”"
+    },
+    {
+      "id": "domain_bad_050",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bDeactivate\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "^(?!.*(?:停用|关闭|取消|解除|退出)).*(?:激活|启用)",
+      "bad_zh_flags": "",
+      "message": "Deactivate 为“关闭/停用”，严禁反译为“激活/启用”"
+    },
+    {
+      "id": "domain_bad_051",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bLeft\\s+Bumper\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "左(?:缓冲|保险杠|后杠|扳机)",
+      "bad_zh_flags": "",
+      "message": "手柄键位 Left Bumper 请统一译作“左肩键”"
+    },
+    {
+      "id": "domain_bad_052",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bRight\\s+Bumper\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "右(?:缓冲|保险杠|后杠|扳机)",
+      "bad_zh_flags": "",
+      "message": "手柄键位 Right Bumper 请统一译作“右肩键”"
+    },
+    {
+      "id": "domain_bad_053",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bShoes\\s+(?:Down|Up)\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "鞋跟|鞋子",
+      "bad_zh_flags": "",
+      "message": "第三轨铁路 Shoes 指“受电靴/集电靴”，非“鞋跟”"
+    },
+    {
+      "id": "domain_bad_054",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bRail\\s+Shoes?\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "受电靴",
+      "bad_zh_flags": "",
+      "message": "非电气化/欧陆线路中的 Rail Shoe(s) 为“铁鞋/止轮器”，严禁误译为“受电靴”"
+    },
+    {
+      "id": "domain_bad_055",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bRight\\s+Away\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "右侧\\s*Away|向右离开",
+      "bad_zh_flags": "",
+      "message": "英国铁路发车信号 Right Away 应译作“准许发车/发车信号”，禁止拆译为“右侧 Away”"
+    },
+    {
+      "id": "domain_bad_056",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bHeadout\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "出线|出库",
+      "bad_zh_flags": "",
+      "message": "Headout 为探出驾驶室车窗视角（探头视角），严禁误译为“出线/出库”"
+    },
+    {
+      "id": "domain_bad_057",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bFeather\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "羽状道岔",
+      "bad_zh_flags": "",
+      "message": "英国信号机 Feather 为“羽状进路表示器”，非“羽状道岔”"
+    },
+    {
+      "id": "domain_bad_058",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": ".+",
+      "src_flags": "",
+      "bad_zh_regex": "站(?:编组站|港口|车辆段|机务段|存车线|货场)",
+      "bad_zh_flags": "",
+      "message": "地名已带“站”后缀时禁止直接拼接“编组站/港口/车辆段/机务段”等设施名（如“纽伦堡站编组站”应为“纽伦堡编组站”）"
+    },
+    {
+      "id": "domain_bad_059",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bLow\\s+Cool\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "冷却液",
+      "bad_zh_flags": "",
+      "message": "空调档位 Low Cool 应译作“制冷低档”，非“冷却液”"
+    },
+    {
+      "id": "domain_bad_060",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bBFK\\b",
+      "src_flags": "",
+      "bad_zh_regex": "牛肉",
+      "bad_zh_flags": "",
+      "message": "Mk2D BFK 为英铁一等带守车室客车代码，请原样保留 BFK，勿译作“牛肉”"
+    },
+    {
+      "id": "domain_bad_061",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bLight\\s+Loco(?:motive)?s?\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "轻载|轻型",
+      "bad_zh_flags": "",
+      "message": "Light Loco / Light Locomotive 应统一译作“单机”，勿译作“轻载/轻型机车”"
+    },
+    {
+      "id": "domain_bad_062",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bReverser\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "换向器",
+      "bad_zh_flags": "",
+      "message": "Reverser 请与官方一致统一译作“反向器”，勿译作“换向器”"
+    },
+    {
+      "id": "domain_bad_063",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "^(?!.*\\bdoors?\\b).*(?:\\brelease(?:d|s|ing)?\\b[^\\n]{0,30}\\b(?:hand)?brakes?\\b|\\b(?:hand)?brakes?\\b[^\\n]{0,30}\\brelease(?:d|s|ing)?\\b)",
+      "src_flags": "I",
+      "bad_zh_regex": "(?:解除|释放|松开)[^\\n]{0,6}(?:手)?制动|(?:手)?制动[^\\n]{0,4}(?:解除|释放|松开)",
+      "bad_zh_flags": "",
+      "message": "制动语境的 release brake/handbrake 应与官方一致译作“缓解制动/缓解手制动”，勿译作“解除/释放/松开”"
+    },
+    {
+      "id": "domain_bad_064",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bcabless\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "司机室",
+      "bad_zh_flags": "",
+      "message": "cabless 请与官方一致译作“无驾驶室”，勿译作“无司机室”"
+    },
+    {
+      "id": "domain_bad_065",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "Branded\\s*FCA",
+      "src_flags": "I",
+      "bad_zh_regex": "品牌\\s*FCA",
+      "bad_zh_flags": "",
+      "message": "Branded FCA 为“涂装 FCA”，勿直译为“品牌 FCA”"
+    },
+    {
+      "id": "domain_bad_066",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bEur(?:p|o)\\s+Tml\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "隧道",
+      "bad_zh_flags": "",
+      "message": "Eurp/Euro Tml 为欧洲货运站（European Terminal），非“欧洲隧道”"
+    },
+    {
+      "id": "domain_bad_067",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bintermodal\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "空陆联运",
+      "bad_zh_flags": "",
+      "message": "intermodal 为铁路“多式联运”，勿译作“空陆联运”"
+    },
+    {
+      "id": "domain_bad_068",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bStatics?\\b",
+      "src_flags": "",
+      "bad_zh_regex": "统计",
+      "bad_zh_flags": "",
+      "message": "铁路编组中的 Statics 指“静态编组”，非“统计”"
+    },
+    {
+      "id": "domain_bad_069",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bPower/Brake\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "功率/制动",
+      "bad_zh_flags": "",
+      "message": "Power/Brake 应译作“牵引/制动”，勿直译为“功率/制动”"
+    },
+    {
+      "id": "domain_bad_070",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bPORTAL\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "传送门|门户",
+      "bad_zh_flags": "",
+      "message": "铁路地图中的 PORTAL 指区外“入口/地图边界”，勿译作“传送门/门户”"
+    },
+    {
+      "id": "domain_bad_071",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bGBRf\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "英铁",
+      "bad_zh_flags": "",
+      "message": "GBRf 为英国私营货运公司简称，请原样保留 GBRf，勿译作“英铁”"
+    },
+    {
+      "id": "domain_bad_072",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bbrakes?\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "刹车",
+      "bad_zh_flags": "",
+      "message": "铁路制动统一译为“制动”，勿口语化译为“刹车”"
+    },
+    {
+      "id": "domain_bad_073",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\b(?:throttle|gas)\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "油门",
+      "bad_zh_flags": "",
+      "message": "铁路牵引统一译为“牵引/牵引手柄”，勿译作“油门”"
+    },
+    {
+      "id": "domain_bad_074",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bThrottle\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "节流阀",
+      "bad_zh_flags": "",
+      "message": "机车/动车组牵引控制语境的 Throttle 应统一译作“牵引手柄”，勿译作“节流阀”"
+    },
+    {
+      "id": "domain_bad_075",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bTraining\\s+Center\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "培训中心",
+      "bad_zh_flags": "",
+      "message": "Training Center 请与游戏官方简中统一译作“训练中心”，勿译作“培训中心”"
+    },
+    {
+      "id": "domain_bad_076",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bPower\\s+Handle\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "功率手柄",
+      "bad_zh_flags": "",
+      "message": "Power Handle 应译作“牵引手柄”或“主控手柄”，勿直译为“功率手柄”"
+    },
+    {
+      "id": "domain_bad_077",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bDeadman\\x27?s\\s+Pedal\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "死人踏板",
+      "bad_zh_flags": "",
+      "message": "Deadman's Pedal 应译作“无人警惕踏板/警惕踏板”，严禁直译为“死人踏板”"
+    },
+    {
+      "id": "domain_bad_078",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "^\\s*Morning\\s*,?\\s*driver\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "早班司机",
+      "bad_zh_flags": "",
+      "message": "Morning driver 是问候语“早上好，司机！”，非“早班司机”"
+    },
+    {
+      "id": "domain_bad_079",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "Zelezny\\s+Brod",
+      "src_flags": "I",
+      "bad_zh_regex": "铁布罗德",
+      "bad_zh_flags": "",
+      "message": "Zelezny Brod 应与 Železný Brod 统一音译为“热莱兹尼布罗德”，严禁意译为“铁布罗德”"
+    },
+    {
+      "id": "domain_bad_080",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "Vlecka\\s+c\\s*:",
+      "src_flags": "I",
+      "bad_zh_regex": "次列车",
+      "bad_zh_flags": "",
+      "message": "捷克语 Vlecka c:（vlečka）指专用线/厂矿支线，非“次列车”"
+    },
+    {
+      "id": "domain_bad_081",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bscenarios?\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "情景",
+      "bad_zh_flags": "",
+      "message": "Scenario 请与游戏官方简中统一译作“场景”，勿译作“情景”"
+    },
+    {
+      "id": "domain_bad_082",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bgo\\s+on\\s+the\\s+slows\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "限速",
+      "bad_zh_flags": "",
+      "message": "英国铁路行话 go on the slows 指“改走慢线”，非“限速运行”"
+    },
+    {
+      "id": "domain_bad_083",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bform\\s+\\d+\\s+of\\s+\\d+\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "第[一二三\\d]+(?:组|项指令)",
+      "bad_zh_flags": "",
+      "message": "德铁行车命令中的 form X of Y 指“命令表第X份（共Y份）”，非“第X组/第X项指令”"
+    },
+    {
+      "id": "domain_bad_084",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bSander\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "桑德|砂纸|打磨",
+      "bad_zh_flags": "",
+      "message": "Sander 为机车“撒砂器”，严禁音译为“桑德”或译作“砂纸/打磨”"
+    },
+    {
+      "id": "domain_bad_085",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bBar\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "酒吧",
+      "bad_zh_flags": "",
+      "message": "铁路气压单位 Bar 应译作“巴”，严禁误译为“酒吧”"
+    },
+    {
+      "id": "domain_bad_086",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bFull\\s+Service\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "全服务|完整服务|全面服务|全功率",
+      "bad_zh_flags": "",
+      "message": "空气制动档位 Full Service 应译作“常用全制动”，严禁直译为“全服务”或误译为“全功率”"
+    },
+    {
+      "id": "domain_bad_087",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bService\\s+Application\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "服务制动",
+      "bad_zh_flags": "",
+      "message": "空气制动档位 Service Application 应译作“常用制动”，勿直译为“服务制动”"
+    },
+    {
+      "id": "domain_bad_088",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bFilling\\s+Impulse\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "注水",
+      "bad_zh_flags": "",
+      "message": "空气制动 Filling Impulse（Füllstoß）应译作“充风脉冲/过充脉冲”，非“注水脉冲”"
+    },
+    {
+      "id": "domain_bad_089",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "^Lap$",
+      "src_flags": "I",
+      "bad_zh_regex": "空转|一圈|膝盖|大腿",
+      "bad_zh_flags": "",
+      "message": "空气制动阀档位 Lap 应译作“保压”，严禁误译为“空转”"
+    },
+    {
+      "id": "domain_bad_090",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bScreen\\s+Heater\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "屏幕加热",
+      "bad_zh_flags": "",
+      "message": "机车驾驶室 Screen Heater 指“风挡加热器”，非“屏幕加热器”"
+    },
+    {
+      "id": "domain_bad_091",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bPower\\s+Controller\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "功率控制器",
+      "bad_zh_flags": "",
+      "message": "Power Controller 应译作“牵引控制器”，勿直译为“功率控制器”"
+    },
+    {
+      "id": "domain_bad_092",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bSaloon\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "沙龙",
+      "bad_zh_flags": "",
+      "message": "客车车厢语境下的 Saloon 指“客室”（如客室门/客室照明），严禁音译为“沙龙”"
+    },
+    {
+      "id": "domain_bad_093",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bBrake\\s+Overcharge\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "制动过载",
+      "bad_zh_flags": "",
+      "message": "Brake Overcharge 应统一译作“制动过充”，非“制动过载”"
+    },
+    {
+      "id": "domain_bad_094",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bEngineer\\x27?s\\s+Seat\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "工程师座椅",
+      "bad_zh_flags": "",
+      "message": "铁路驾驶室 Engineer's Seat 应译作“司机座椅”，非“工程师座椅”"
+    },
+    {
+      "id": "domain_bad_095",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\b(?:Warrington\\s+Bank\\s+Quay|Old\\s+Bank)\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "银行",
+      "bad_zh_flags": "",
+      "message": "英国铁路地名中的 Bank 指河岸/坡道（如沃灵顿班克码头、托顿老班克），严禁译作“银行”"
+    },
+    {
+      "id": "domain_bad_096",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bindustry\\s+Lead\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "工业铅",
+      "bad_zh_flags": "",
+      "message": "美铁股道术语 industry Lead 指“工业牵出线/工业专用线”，非金属“铅”"
+    },
+    {
+      "id": "domain_bad_097",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\brear\\s+cab\\s+wall\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "后驾驶室后壁",
+      "bad_zh_flags": "",
+      "message": "rear cab wall 指当前“驾驶室后壁”，勿误译为“后驾驶室后壁”"
+    },
+    {
+      "id": "domain_bad_098",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bSanta\\s+Fe\\s+Way\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "圣菲铁路路",
+      "bad_zh_flags": "",
+      "message": "Santa Fe Way 为道路名“圣菲路”，勿译作“圣菲铁路路”"
+    },
+    {
+      "id": "domain_bad_099",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "Mühlbergtunnel",
+      "src_flags": "I",
+      "bad_zh_regex": "米特尔贝格隧道",
+      "bad_zh_flags": "",
+      "message": "Mühlbergtunnel 应译作“米尔贝格隧道”，勿错拼为“米特尔贝格隧道”"
+    },
+    {
+      "id": "domain_bad_100",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "^(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)$",
+      "src_flags": "I",
+      "bad_zh_regex": "^(?!\\d{1,2}月$).+",
+      "bad_zh_flags": "",
+      "message": "3字母月份缩写（JAN–DEC）应直接译作“1月–12月”，严禁按设备/制动缩写胡译"
+    },
+    {
+      "id": "domain_bad_101",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "^Bright$",
+      "src_flags": "I",
+      "bad_zh_regex": "布莱[特顿]",
+      "bad_zh_flags": "",
+      "message": "照明/显示亮度档位 Bright 应译作“高亮”，严禁音译为“布莱特/布莱顿”"
+    },
+    {
+      "id": "domain_bad_102",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bDoncaster\\s+Carr\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "卡车库",
+      "bad_zh_flags": "",
+      "message": "Doncaster Carr Depot 为“唐卡斯特卡尔车辆段”，非“卡车库”"
+    },
+    {
+      "id": "domain_bad_103",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bwith\\s+coaches\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "教练陪同|在教练",
+      "bad_zh_flags": "",
+      "message": "铁路语境下 coaches 指“客车车厢”，非体育“教练”"
+    },
+    {
+      "id": "domain_bad_104",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bCut\\s+(?:Bar|Lever)\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "切割杆",
+      "bad_zh_flags": "",
+      "message": "美铁车钩部件 Cut Bar/Cut Lever 应译作“提钩杆”，非“切割杆”"
+    },
+    {
+      "id": "domain_bad_105",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bBuckeye\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "耦合器",
+      "bad_zh_flags": "",
+      "message": "铁路车钩 Coupler/Buckeye 请统一译作“车钩”（如巴克艾车钩），勿译作“耦合器”"
+    },
+    {
+      "id": "domain_bad_106",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bhead\\s*code\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "车头代码",
+      "bad_zh_flags": "",
+      "message": "英国铁路 headcode 指“车次号”，勿直译为“车头代码”"
+    },
+    {
+      "id": "domain_bad_107",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bOverride\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "超驰",
+      "bad_zh_flags": "",
+      "message": "铁路安全/控制语境的 Override 请统一译作“超控”，勿译作“超驰”"
+    },
+    {
+      "id": "domain_bad_108",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bAlderley\\s+Edge\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "奥尔德利奇",
+      "bad_zh_flags": "",
+      "message": "Alderley Edge 应音译为“奥尔德利埃奇”，勿漏音译作“奥尔德利奇”"
+    },
+    {
+      "id": "domain_bad_109",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bUpperby\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "上村",
+      "bad_zh_flags": "",
+      "message": "英国卡莱尔地名 Upperby 应音译为“阿珀比”（Upperby TMD 为“阿珀比机务检修段”），严禁意译为“上村”"
+    },
+    {
+      "id": "domain_bad_110",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bWillesden\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "威尔士登",
+      "bad_zh_flags": "",
+      "message": "英国伦敦地名 Willesden 应统一译作“威尔斯登”，勿误作“威尔士登”"
+    },
+    {
+      "id": "domain_bad_111",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\b(?:Doors?\\s+Release|Release\\s+(?:the\\s+)?Doors?)\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "缓解",
+      "bad_zh_flags": "",
+      "message": "车门语境的 Door Release/Release Doors 应译作“车门解锁/解锁车门”，严禁混用制动术语“缓解”"
+    },
+    {
+      "id": "domain_bad_112",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bDay\\s+Head(?:lamp|light)s?\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "日用前照灯",
+      "bad_zh_flags": "",
+      "message": "Day Headlamp/Headlight 应译作“日间前照灯”，勿译作“日用前照灯”"
+    },
+    {
+      "id": "domain_bad_113",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bRbf\\b",
+      "src_flags": "",
+      "bad_zh_regex": "\\bRbf\\b",
+      "bad_zh_flags": "",
+      "message": "德铁站名缩写 Rbf（Rangierbahnhof）应译作“编组站”，请勿在译文中保留 Rbf"
+    },
+    {
+      "id": "domain_bad_114",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bSDGS\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "\\bSDGS\\b",
+      "bad_zh_flags": "I",
+      "message": "英国铁路股道缩写 SDGS（Sidings）应译作“存车线”，请勿在译文中保留 SDGS"
+    },
+    {
+      "id": "domain_bad_115",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "^Junction$",
+      "src_flags": "I",
+      "bad_zh_regex": "接线盒",
+      "bad_zh_flags": "",
+      "message": "铁路线路术语 Junction 应译作“道岔”，严禁译作电工“接线盒”"
+    },
+    {
+      "id": "domain_bad_116",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "^Service\\s+\\{(?:%|Service)\\}$",
+      "src_flags": "I",
+      "bad_zh_regex": "服务",
+      "bad_zh_flags": "",
+      "message": "制动档位 Service {%}/{Service} 应译作“常用制动”，严禁译作“服务”"
+    },
+    {
+      "id": "domain_bad_117",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bTMD\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "机车维修车库",
+      "bad_zh_flags": "",
+      "message": "英国铁路 TMD（Traction Maintenance Depot）请统一译作“机务检修段”，勿译作“机车维修车库”"
+    },
+    {
+      "id": "domain_bad_118",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\bpantographs?\\b",
+      "src_flags": "I",
+      "bad_zh_regex": "集电弓",
+      "bad_zh_flags": "",
+      "message": "Pantograph 请与大陆铁路规范一致统一译作“受电弓”，禁用“集电弓”"
+    },
+    {
+      "id": "domain_bad_119",
+      "enabled": true,
+      "stages": [
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": ".+",
+      "src_flags": "",
+      "bad_zh_regex": "制动[—\\-/]?制动|站台站台|站车站|站站(?!停)|手柄手柄|执行操纵操作|进行操纵操作|尽量尽可能|发现[^，。；！？\\n]{0,12}知识|厕所盥洗室|列车列车长|总风管风管|调车车辆|尽在在|超控控制",
+      "bad_zh_flags": "",
+      "message": "译文出现重复词根或明显中文病句（如“站站/站车站/手柄手柄/超控控制/厕所盥洗室/总风管风管/尽在在”），请改写为自然通顺的简体中文"
+    },
+    {
+      "id": "policy_reject_001",
+      "enabled": true,
+      "stages": [
+        "extract_official",
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "Swansea",
+      "src_flags": "I",
+      "bad_zh_regex": "梅登黑德",
+      "bad_zh_flags": "",
+      "message": "目的地不符"
+    },
+    {
+      "id": "policy_reject_002",
+      "enabled": true,
+      "stages": [
+        "extract_official",
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "\\ HC\\ service\\ ",
+      "src_flags": "I",
+      "bad_zh_regex": "遗产",
+      "bad_zh_flags": "",
+      "message": "大西快线运营商语义错误"
+    },
+    {
+      "id": "policy_reject_003",
+      "enabled": true,
+      "stages": [
+        "extract_official",
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "Master\\ Key",
+      "src_flags": "I",
+      "bad_zh_regex": "主密钥",
+      "bad_zh_flags": "",
+      "message": "驾驶室钥匙误用计算机术语"
+    },
+    {
+      "id": "policy_reject_004",
+      "enabled": true,
+      "stages": [
+        "extract_official",
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "stopped\\ short\\ of",
+      "src_flags": "I",
+      "bad_zh_regex": "已在连挂范围内",
+      "bad_zh_flags": "",
+      "message": "语义相反：stopped short of 指未到达/提前停车，非已在连挂范围内"
+    },
+    {
+      "id": "policy_reject_005",
+      "enabled": true,
+      "stages": [
+        "extract_official",
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "Dunblane",
+      "src_flags": "I",
+      "bad_zh_regex": "阿洛厄",
+      "bad_zh_flags": "",
+      "message": "站名错译：Dunblane 为邓布兰，非阿洛厄"
+    },
+    {
+      "id": "policy_reject_006",
+      "enabled": true,
+      "stages": [
+        "extract_official",
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "Cardiff\\ Central",
+      "src_flags": "I",
+      "bad_zh_regex": "坎顿车库",
+      "bad_zh_flags": "",
+      "message": "站名错译：Cardiff Central 为卡迪夫中央站，非坎顿车库"
+    },
+    {
+      "id": "policy_reject_007",
+      "enabled": true,
+      "stages": [
+        "extract_official",
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "Stand",
+      "src_flags": "I",
+      "bad_zh_regex": "窗台",
+      "bad_zh_flags": "",
+      "message": "动词 Stand 误译为名词窗台"
+    },
+    {
+      "id": "policy_reject_008",
+      "enabled": true,
+      "stages": [
+        "extract_official",
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "Light\\ Loco",
+      "src_flags": "I",
+      "bad_zh_regex": "轻型机车",
+      "bad_zh_flags": "",
+      "message": "铁路术语误译：Light Loco 应为单机"
+    },
+    {
+      "id": "policy_reject_009",
+      "enabled": true,
+      "stages": [
+        "extract_official",
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "Pantograph",
+      "src_flags": "I",
+      "bad_zh_regex": "集电弓",
+      "bad_zh_flags": "",
+      "message": "大陆标准术语应为受电弓"
+    },
+    {
+      "id": "policy_reject_010",
+      "enabled": true,
+      "stages": [
+        "extract_official",
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "Throttle",
+      "src_flags": "I",
+      "bad_zh_regex": "节流阀",
+      "bad_zh_flags": "",
+      "message": "机车牵引手柄勿译节流阀"
+    },
+    {
+      "id": "policy_reject_011",
+      "enabled": true,
+      "stages": [
+        "extract_official",
+        "translate_hard"
+      ],
+      "action": "block",
+      "scope": "global",
+      "src_regex": "Coast",
+      "src_flags": "I",
+      "bad_zh_regex": "空挡滑行",
+      "bad_zh_flags": "",
+      "message": "铁路术语 Coasting 应为惰行"
+    }
+  ]
+}

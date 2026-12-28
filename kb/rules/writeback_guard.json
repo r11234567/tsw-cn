@@ -1,0 +1,106 @@
+{
+  "schema_version": 1,
+  "description": "二审/仲裁/润色统一写回闸门规则（仅决定直写或暂存，算法保留在 Python）",
+  "rules": [
+    {
+      "id": "wb_allow_legacy_sanitize",
+      "enabled": true,
+      "stages": [
+        "writeback_guard"
+      ],
+      "action": "allow_direct",
+      "operator": "legacy_sanitize",
+      "message": "确定性旧中文清洗结果"
+    },
+    {
+      "id": "wb_allow_token_restore",
+      "enabled": true,
+      "stages": [
+        "writeback_guard"
+      ],
+      "action": "allow_direct",
+      "operator": "token_restore",
+      "message": "仅还原丢失或损坏的占位符"
+    },
+    {
+      "id": "wb_allow_exact_term_replace",
+      "enabled": true,
+      "stages": [
+        "writeback_guard"
+      ],
+      "action": "allow_direct",
+      "operator": "exact_term_replace",
+      "message": "精确命中锁定词典且其余正文不变"
+    },
+    {
+      "id": "wb_allow_exact_term_span_fix",
+      "enabled": true,
+      "stages": [
+        "writeback_guard"
+      ],
+      "action": "allow_direct",
+      "operator": "exact_term_span_fix",
+      "message": "所有修改严格落在锁定术语片段内且未删改数字/否定词"
+    },
+    {
+      "id": "wb_allow_hard_defect_repaired",
+      "enabled": true,
+      "stages": [
+        "writeback_guard"
+      ],
+      "action": "allow_direct",
+      "operator": "hard_defect_repaired",
+      "message": "原译本身存在硬缺陷且新译通过全部硬检"
+    },
+    {
+      "id": "wb_stage_polarity_flip",
+      "enabled": true,
+      "stages": [
+        "writeback_guard"
+      ],
+      "action": "stage_proposal",
+      "operator": "polarity_flip",
+      "message": "疑似正反动作/方向对调"
+    },
+    {
+      "id": "wb_stage_negation_drop",
+      "enabled": true,
+      "stages": [
+        "writeback_guard"
+      ],
+      "action": "stage_proposal",
+      "operator": "negation_drop",
+      "message": "疑似增删否定语义"
+    },
+    {
+      "id": "wb_stage_order_swap",
+      "enabled": true,
+      "stages": [
+        "writeback_guard"
+      ],
+      "action": "stage_proposal",
+      "operator": "order_swap_conflict",
+      "message": "疑似动作/数字起止顺序对调"
+    },
+    {
+      "id": "wb_stage_unit_regressed",
+      "enabled": true,
+      "stages": [
+        "writeback_guard"
+      ],
+      "action": "stage_proposal",
+      "operator": "unit_regressed",
+      "message": "疑似单位篡改（如 mph↔km/h）"
+    },
+    {
+      "id": "wb_stage_english_regression",
+      "enabled": true,
+      "stages": [
+        "writeback_guard"
+      ],
+      "action": "stage_proposal",
+      "operator": "english_regression",
+      "message": "疑似将中文退回裸英文"
+    }
+  ]
+}

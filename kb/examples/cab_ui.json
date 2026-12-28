@@ -1,0 +1,10 @@
+[
+  {"id": "cab_ui_001", "enabled": true, "src": "AWS Breaker", "zh": "AWS断路器", "note": "驾驶室断路器简称", "tags": ["breaker", "aws"]},
+  {"id": "cab_ui_002", "enabled": true, "src": "Pantograph Selector Valve", "zh": "受电弓选择", "note": "3D驾驶室控件省略尾部Valve", "tags": ["pantograph"]},
+  {"id": "cab_ui_003", "enabled": true, "src": "2 High", "zh": "升2弓", "bad_zh": "2高", "note": "受电弓选择档位", "tags": ["pantograph", "state"]},
+  {"id": "cab_ui_004", "enabled": true, "src": "Sifa MCB", "zh": "Sifa 微型断路器", "note": "德铁微型断路器", "tags": ["mcb", "sifa"]},
+  {"id": "cab_ui_005", "enabled": true, "src": "Tripped", "zh": "跳闸", "bad_zh": "已触发", "note": "断路器跳闸状态", "tags": ["breaker", "state"]},
+  {"id": "cab_ui_006", "enabled": true, "src": "Set", "zh": "合闸", "bad_zh": "设置", "note": "断路器合闸档位", "tags": ["breaker", "state"]},
+  {"id": "cab_ui_007", "enabled": true, "src": "Left Demist Switch", "zh": "左侧除雾开关", "note": "明确左右方向", "tags": ["switch", "direction"]},
+  {"id": "cab_ui_008", "enabled": true, "src": "Headout Left", "zh": "左侧探头视角", "bad_zh": "左出线", "note": "探头视角而非出线", "tags": ["camera", "direction"]}
+]

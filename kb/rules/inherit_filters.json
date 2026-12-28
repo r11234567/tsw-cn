@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "description": "母区 L2 词典继承排除规则（ca←us / ch←de_at）",
+  "parent_map": {
+    "ca": "us",
+    "ch": "de_at"
+  },
+  "exclude_regex": {
+    "us": {
+      "pattern": "^(?:Barstow|Cajon Pass|San Bernardino|Victorville|Santa Fe|ATSF|BNSF|US Freight Engineer|US\\s|Amtrak|CSX|Union Pacific|Caltrain|LIRR|MBTA|NJT|Metrolink|Sand Patch|Horseshoe Curve|Clinchfield|Sherman Hill)",
+      "flags": "I"
+    },
+    "de_at": {
+      "pattern": "^(?:DB\\b|BR\\s+\\d|RBH\\b|MBS\\b|RCC\\b|RTS\\b|SETG\\b|STB\\b|ÖBB\\b|VOR$|VVT$|VMOBIL$|SBN$|Neckartalbahn$|Almtalbahn$|Grünau im Almtal$|Cityjet$|CityShuttle$|Railjet$|Regional-Express$|Regionalbahn$|PZB\\b|Wachsam$|Frei$|Befehl\\s+40$|Hp\\s+\\d|Vr\\s+\\d|Sh\\s+\\d|Ks\\s+\\d|Zs\\s+\\d|Ne\\s+\\d|Lf\\s+\\d|Zugart\\s+[OMU]$)",
+      "flags": "I"
+    }
+  }
+}

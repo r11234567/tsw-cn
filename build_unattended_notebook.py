@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 from textwrap import dedent
 
-from build_notebook import load_sections
+from build_notebook import build_inlined_kb_runtime, load_sections
 
 ROOT = Path(__file__).resolve().parent
 NOTEBOOK_OUT = ROOT / 'TSW7-Colab-Unattended-Full.ipynb'
@@ -23,11 +23,23 @@ def _patch_config_for_unattended(cfg_src: str) -> str:
     replacements = [
         (
             "INPUT_ZIP = 'AUTO_LATEST'  # 'AUTO_LATEST' 或文件名（例如 'TSW7-Full-Input.zip'）",
-            "INPUT_ZIP = 'TSW7-V9-Full-Input.zip'  # 无人值守全量输入包（位于 MyDrive/TSW7-LocStudio/inputs/）",
+            "INPUT_ZIP = 'TSW7-Full-Input.zip'  # 无人值守全量输入包（位于 MyDrive/TSW7-LocStudio/inputs/）",
         ),
         (
             "RUN_TAG = ('studio-v9-ctx-' if CONTEXT_FIRST_MODE else 'studio-v8-') + (L4_QUANT if L4_PROFILE == 'quality' else L4_PROFILE)",
-            "RUN_TAG = 'studio-v933-full-auto-Q5_K_M'  # 全新隔离批次名（断线重连后保持不变可无缝续跑）",
+            "RUN_TAG = 'studio-v10-clean-Q5_K_M'  # 全新隔离批次名（断线重连后保持不变可无缝续跑）",
+        ),
+        (
+            "REUSE_DRIVE_TM = False  # V9 语境优先模式默认隔离旧碎片缓存，同一 RUN_TAG 可断线续跑",
+            "REUSE_DRIVE_TM = False  # v10 全新洁净批次：默认不复用旧云盘碎片缓存",
+        ),
+        (
+            "REUSE_OFFICIAL_TM = False  # False(推荐): 禁用官中记忆直接跳过 AI，避免 DTG 机翻混入（即使手动开启也绝不覆盖自建词典）",
+            "REUSE_OFFICIAL_TM = False  # v10 锁定方案 B：永久禁用官中跨包当 TM",
+        ),
+        (
+            "REVIEW_STAGE_PROPOSALS = True  # True(推荐): 复核/仲裁/长段润色共用统一写回闸门，仅程序可证明局部修复直写 TM，其余语义改动一律暂存至 ai_review_proposals.csv",
+            "REVIEW_STAGE_PROPOSALS = True  # v10 统一写回闸门：语义改动一律暂存至 ai_review_proposals.csv",
         ),
     ]
     out = cfg_src
@@ -44,7 +56,7 @@ def _patch_config_for_unattended(cfg_src: str) -> str:
     UNATTENDED_BROWSER_DOWNLOAD = False    # 挂机模式默认关闭浏览器异步下载（避免与销毁 Runtime 竞争或断连卡住；成品已完整归档至 Drive）
     UNATTENDED_AUTO_UNASSIGN = True        # 跑完或最终硬报错后自动销毁 Colab Runtime（防空烧 CU）
     UNATTENDED_UNASSIGN_FLUSH_SEC = 15     # 销毁前等待 Drive 刷盘同步的秒数
-    UNATTENDED_RELEASE_PREFIX = 'v933-full-auto'  # Drive 归档目录前缀: MyDrive/TSW7-LocStudio/releases/<前缀>-<时间戳>/
+    UNATTENDED_RELEASE_PREFIX = 'v10-clean-auto'  # Drive 归档目录前缀: MyDrive/TSW7-LocStudio/releases/<前缀>-<时间戳>/
     ''').strip()
     return out + '\n\n' + unattended_knobs
 
@@ -488,6 +500,7 @@ def build_unattended():
     refs = (ROOT / 'reference_pass.py').read_text(encoding='utf-8')
     locres_core = (ROOT / 'locres.py').read_text(encoding='utf-8').split('\ndef asset_text(')[0].strip()
     text_ops_core = (ROOT / 'text_ops.py').read_text(encoding='utf-8').strip()
+    kb_runtime = build_inlined_kb_runtime()
 
     prepare = dedent('''
     _data = (STRINGS, DLC_TABLES, MOD_TABLES, OFFICIAL_MEM, GLOSSARY)
@@ -519,9 +532,9 @@ def build_unattended():
     add('markdown', '''
     # TSW7 简体中文工作台 · 无人值守全量自动版（点「全部运行」即可挂机）
 
-    - **全新批次隔离**：默认 `RUN_TAG = 'studio-v933-full-auto-Q5_K_M'`，读取 `MyDrive/TSW7-LocStudio/inputs/TSW7-V9-Full-Input.zip`。
-    - **Cell 1（初始化与试译）**：自动配置变量、挂载 Drive、加载输入包、构建单包术语档案、按 GPU 档位启动 `Qwen3.8-27B` 并执行试译自检。
-    - **Cell 2（无人值守闭环）**：一译 → 自动补漏循环（直至待补为 0，或连续 2 轮零进展确认顽固）→ `Gemma 4 31B` 异构二审与 Pass-2b 长段润色 → 审后复检 → 导出 `.pak`（仅确认顽固且 `<= 50` 条时允许附 `fallback.csv`）→ 归档备份到 `MyDrive/TSW7-LocStudio/releases/v933-full-auto-<时间戳>/` 并触发下载 → **刷盘后自动销毁 Runtime**。
+    - **全新批次隔离**：默认 `RUN_TAG = 'studio-v10-clean-Q5_K_M'`，读取 `MyDrive/TSW7-LocStudio/inputs/TSW7-Full-Input.zip`（内嵌 `kb/` 文库快照，Scheme A 自包含）。
+    - **Cell 1（初始化与试译）**：自动配置变量、挂载 Drive、加载输入包与嵌入式 `kb/` 文库、构建单包术语档案、按 GPU 档位启动 `Qwen3.8-27B` 并执行试译自检。
+    - **Cell 2（无人值守闭环）**：一译 → 自动补漏循环（直至待补为 0，或连续 2 轮零进展确认顽固）→ `Gemma 4 31B` 异构二审与 Pass-2b 长段润色 → 审后复检 → 导出 `.pak`（仅确认顽固且 `<= 50` 条时允许附 `fallback.csv`）→ 归档备份到 `MyDrive/TSW7-LocStudio/releases/v10-clean-auto-<时间戳>/` 并触发下载 → **刷盘后自动销毁 Runtime**。
     - **报错自愈**：遇 OOM / 服务断连 / JSONL 坏行 / 超时自动诊断并重试（每阶段最多 2 次）；非崩溃异常会交由在线模型自诊断；若仍失败则写入 `ERROR_DIAGNOSIS.md` 到 Drive 后硬报错并销毁 Runtime，不空烧算力。
     ''')
 
@@ -534,6 +547,7 @@ def build_unattended():
     cell1_code = '\n\n'.join([
         _patch_config_for_unattended(rt['config']),
         rt['load'],
+        kb_runtime,
         locres_core,
         text_ops_core,
         rt['engine'],
