@@ -1,13 +1,29 @@
-"""Unified runtime persistence layer (TM, station cache, audit ledgers, proposals, reports, atomic writes).
+"""Unified runtime persistence layer with strict per-run and input-version isolation.
 
 Layer 2 (L2): depends only on Python stdlib (no upward imports).
+
+Directory layout:
+- Shared (`work_root/library/`):
+  - `manual_overrides.csv` (explicit user overrides)
+  - `ai_tm.jsonl`, `station_tm.jsonl`, `template_tm.jsonl` (records tagged with `run` + `input_sha`)
+  - `ai_review_done.jsonl`, `ai_arbiter_done.jsonl`, `ai_polish_done.jsonl` (filtered by `run` + `audit_ver` + `input_sha`)
+  - `dossiers/`
+  - `mod_state.json` (delta Mod state; respects `allow_cross_run`)
+- Per-run isolated (`work_root/outputs/runs/<safe_run_tag>/`):
+  - `mandatory_audit_state.json`, `ai_review_unresolved.json`
+  - `ai_review_proposals.jsonl`, `ai_review_proposals.csv`
+  - `ai_review_changes.csv`, `ai_review_arbiter.csv`, `ai_polish_changes.csv`
+  - `stage1_stations_review.csv`, `fallback.csv`, `review_report.csv`, `p1_blockers.csv`, `failure_events.jsonl`
+- Exported `.pak` artifacts live under `work_root/outputs/` and are archived to `work_root/releases/<prefix>-<ts>/`.
 """
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import threading
 from datetime import datetime, timezone
@@ -17,6 +33,13 @@ from typing import Any
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec='seconds')
+
+
+def _safe_run_dir_name(run_tag: str) -> str:
+    raw = str(run_tag or 'default').strip() or 'default'
+    slug = re.sub(r'[^A-Za-z0-9._-]+', '_', raw).strip('._-') or 'run'
+    digest = hashlib.sha256(raw.encode('utf-8')).hexdigest()[:8]
+    return f'{slug[:48]}-{digest}'
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -49,7 +72,7 @@ def can_prune_stale(bundle_mode: str, scope: str) -> bool:
 
 
 class RunStorage:
-    """Thread-safe, run_tag-isolated runtime storage for TSW7 localization runs."""
+    """Thread-safe, strictly run_tag- & input_sha-isolated runtime storage."""
 
     def __init__(
         self,
@@ -58,19 +81,28 @@ class RunStorage:
         run_tag: str,
         session_id: str = 'local',
         audit_rule_version: str = 'v10.0-p1',
+        input_sha: str = '',
     ):
         self.work_root = Path(work_root)
         self.run_tag = str(run_tag)
         self.session_id = str(session_id)
         self.audit_rule_version = str(audit_rule_version)
+        self.input_sha = str(input_sha or '')
 
+        # Shared library root
         self.lib_dir = self.work_root / 'library'
         self.output_dir = self.work_root / 'outputs'
         self.releases_dir = self.work_root / 'releases'
         self.dossiers_dir = self.lib_dir / 'dossiers'
+
+        # Strictly per-run isolated output directory
+        self.run_output_dir = self.output_dir / 'runs' / _safe_run_dir_name(self.run_tag)
+
         self.lib_dir.mkdir(parents=True, exist_ok=True)
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.run_output_dir.mkdir(parents=True, exist_ok=True)
 
+        # Shared library files
         self.manual_csv_path = self.lib_dir / 'manual_overrides.csv'
         self.ai_tm_path = self.lib_dir / 'ai_tm.jsonl'
         self.station_tm_path = self.lib_dir / 'station_tm.jsonl'
@@ -80,18 +112,19 @@ class RunStorage:
         self.polish_done_path = self.lib_dir / 'ai_polish_done.jsonl'
         self.mod_state_path = self.lib_dir / 'mod_state.json'
 
-        self.proposals_jsonl_path = self.output_dir / 'ai_review_proposals.jsonl'
-        self.proposals_csv_path = self.output_dir / 'ai_review_proposals.csv'
-        self.review_changes_csv_path = self.output_dir / 'ai_review_changes.csv'
-        self.arbiter_csv_path = self.output_dir / 'ai_review_arbiter.csv'
-        self.polish_changes_csv_path = self.output_dir / 'ai_polish_changes.csv'
-        self.fallback_csv_path = self.output_dir / 'fallback.csv'
-        self.review_report_csv_path = self.output_dir / 'review_report.csv'
-        self.p1_blockers_csv_path = self.output_dir / 'p1_blockers.csv'
-        self.mandatory_audit_path = self.output_dir / 'mandatory_audit_state.json'
-        self.unresolved_legacy_path = self.output_dir / 'ai_review_unresolved.json'
-        self.stage1_stations_csv_path = self.output_dir / 'stage1_stations_review.csv'
-        self.failure_events_path = self.output_dir / 'failure_events.jsonl'
+        # Per-run isolated audit states & reports
+        self.proposals_jsonl_path = self.run_output_dir / 'ai_review_proposals.jsonl'
+        self.proposals_csv_path = self.run_output_dir / 'ai_review_proposals.csv'
+        self.review_changes_csv_path = self.run_output_dir / 'ai_review_changes.csv'
+        self.arbiter_csv_path = self.run_output_dir / 'ai_review_arbiter.csv'
+        self.polish_changes_csv_path = self.run_output_dir / 'ai_polish_changes.csv'
+        self.fallback_csv_path = self.run_output_dir / 'fallback.csv'
+        self.review_report_csv_path = self.run_output_dir / 'review_report.csv'
+        self.p1_blockers_csv_path = self.run_output_dir / 'p1_blockers.csv'
+        self.mandatory_audit_path = self.run_output_dir / 'mandatory_audit_state.json'
+        self.unresolved_legacy_path = self.run_output_dir / 'ai_review_unresolved.json'
+        self.stage1_stations_csv_path = self.run_output_dir / 'stage1_stations_review.csv'
+        self.failure_events_path = self.run_output_dir / 'failure_events.jsonl'
 
         self._lock = threading.RLock()
 
@@ -131,12 +164,47 @@ class RunStorage:
             existing = path.read_bytes() if path.is_file() else b''
             _atomic_write_bytes(path, existing + payload)
 
+    def _matches_input_sha(self, rec: dict[str, Any]) -> bool:
+        if not self.input_sha:
+            return True
+        rec_sha = str(rec.get('input_sha') or '')
+        return rec_sha in ('', self.input_sha)
+
     def _filter_run(self, rows: list[dict[str, Any]], *, reuse_all_runs: bool = False) -> list[dict[str, Any]]:
         if reuse_all_runs:
             return rows
-        return [r for r in rows if r.get('run') == self.run_tag]
+        return [
+            r for r in rows
+            if r.get('run') == self.run_tag and self._matches_input_sha(r)
+        ]
 
-    # --- Manual overrides ---
+    def _filter_done(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            r for r in rows
+            if r.get('run') == self.run_tag
+            and r.get('audit_ver') == self.audit_rule_version
+            and self._matches_input_sha(r)
+        ]
+
+    def _validate_ledger_identity(self, loaded: dict[str, Any], path_name: str) -> None:
+        rec_run = loaded.get('run')
+        if rec_run != self.run_tag:
+            raise RuntimeError(
+                f'必审合并台账 {path_name} 批次不匹配（Fail-Closed）：file_run={rec_run!r} expected={self.run_tag!r}'
+            )
+        rec_ver = loaded.get('audit_ver')
+        if rec_ver != self.audit_rule_version:
+            raise RuntimeError(
+                f'必审合并台账 {path_name} 审核规则版本不匹配（Fail-Closed）：file_ver={rec_ver!r} expected={self.audit_rule_version!r}'
+            )
+        if self.input_sha:
+            rec_sha = str(loaded.get('input_sha') or '')
+            if rec_sha != self.input_sha:
+                raise RuntimeError(
+                    f'必审合并台账 {path_name} 输入包版本不匹配（Fail-Closed）：file_sha={rec_sha!r} expected={self.input_sha!r}'
+                )
+
+    # --- Manual overrides (shared) ---
     def load_manual_overrides(self) -> dict[str, str]:
         with self._lock:
             if not self.manual_csv_path.is_file():
@@ -162,7 +230,12 @@ class RunStorage:
 
     def append_ai_tm(self, rows: list[dict[str, Any]]) -> None:
         tagged = [
-            {**r, 'run': r.get('run') or self.run_tag, 'sess': r.get('sess') or self.session_id}
+            {
+                **r,
+                'run': r.get('run') or self.run_tag,
+                'sess': r.get('sess') or self.session_id,
+                **({'input_sha': self.input_sha} if self.input_sha else {}),
+            }
             for r in rows
         ]
         self._append_jsonl(self.ai_tm_path, tagged)
@@ -178,7 +251,12 @@ class RunStorage:
 
     def append_station_tm(self, rows: list[dict[str, Any]]) -> None:
         tagged = [
-            {**r, 'run': r.get('run') or self.run_tag, 'sess': r.get('sess') or self.session_id}
+            {
+                **r,
+                'run': r.get('run') or self.run_tag,
+                'sess': r.get('sess') or self.session_id,
+                **({'input_sha': self.input_sha} if self.input_sha else {}),
+            }
             for r in rows
         ]
         self._append_jsonl(self.station_tm_path, tagged)
@@ -186,38 +264,62 @@ class RunStorage:
     # --- Review / Arbiter / Polish completion logs ---
     def load_review_done(self) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
-        for rec in self._filter_run(self._read_jsonl_safe(self.review_done_path)):
+        for rec in self._filter_done(self._read_jsonl_safe(self.review_done_path)):
             k = str(rec.get('k') or '')
             if k:
                 out[k] = rec
         return out
 
     def append_review_done(self, rows: list[dict[str, Any]]) -> None:
-        tagged = [{**r, 'run': self.run_tag, 'audit_ver': self.audit_rule_version} for r in rows]
+        tagged = [
+            {
+                **r,
+                'run': self.run_tag,
+                'audit_ver': self.audit_rule_version,
+                **({'input_sha': self.input_sha} if self.input_sha else {}),
+            }
+            for r in rows
+        ]
         self._append_jsonl(self.review_done_path, tagged)
 
     def load_arbiter_done(self) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
-        for rec in self._filter_run(self._read_jsonl_safe(self.arbiter_done_path)):
+        for rec in self._filter_done(self._read_jsonl_safe(self.arbiter_done_path)):
             k = str(rec.get('k') or '')
             if k:
                 out[k] = rec
         return out
 
     def append_arbiter_done(self, rows: list[dict[str, Any]]) -> None:
-        tagged = [{**r, 'run': self.run_tag, 'audit_ver': self.audit_rule_version} for r in rows]
+        tagged = [
+            {
+                **r,
+                'run': self.run_tag,
+                'audit_ver': self.audit_rule_version,
+                **({'input_sha': self.input_sha} if self.input_sha else {}),
+            }
+            for r in rows
+        ]
         self._append_jsonl(self.arbiter_done_path, tagged)
 
     def load_polish_done(self) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
-        for rec in self._filter_run(self._read_jsonl_safe(self.polish_done_path)):
+        for rec in self._filter_done(self._read_jsonl_safe(self.polish_done_path)):
             k = str(rec.get('k') or '')
             if k:
                 out[k] = rec
         return out
 
     def append_polish_done(self, rows: list[dict[str, Any]]) -> None:
-        tagged = [{**r, 'run': self.run_tag, 'audit_ver': self.audit_rule_version} for r in rows]
+        tagged = [
+            {
+                **r,
+                'run': self.run_tag,
+                'audit_ver': self.audit_rule_version,
+                **({'input_sha': self.input_sha} if self.input_sha else {}),
+            }
+            for r in rows
+        ]
         self._append_jsonl(self.polish_done_path, tagged)
 
     # --- Maintenance & recovery ---
@@ -230,6 +332,7 @@ class RunStorage:
             self.review_done_path,
             self.arbiter_done_path,
             self.polish_done_path,
+            self.proposals_jsonl_path,
         ):
             if not p.is_file():
                 continue
@@ -271,18 +374,24 @@ class RunStorage:
                 purged[name] = removed
         return purged
 
-    # --- Mod state ---
-    def load_mod_state(self) -> dict[str, Any]:
+    # --- Mod state (explicit cross-run boundary for mods_delta) ---
+    def load_mod_state(self, *, allow_cross_run: bool = True) -> dict[str, Any]:
         if not self.mod_state_path.is_file():
             return {}
         with self._lock:
-            return json.loads(self.mod_state_path.read_text(encoding='utf-8'))
+            loaded = json.loads(self.mod_state_path.read_text(encoding='utf-8'))
+            if not allow_cross_run and loaded.get('run') != self.run_tag:
+                return {}
+            return loaded
 
     def save_mod_state(self, state: dict[str, Any]) -> None:
         with self._lock:
-            _atomic_write_json(self.mod_state_path, state)
+            tagged = {**state, 'run': self.run_tag}
+            if self.input_sha:
+                tagged['input_sha'] = self.input_sha
+            _atomic_write_json(self.mod_state_path, tagged)
 
-    # --- Staged Review Proposals ---
+    # --- Per-run Staged Review Proposals ---
     def append_proposals(self, rows: list[dict[str, Any]]) -> int:
         if not rows:
             return 0
@@ -291,9 +400,15 @@ class RunStorage:
             by_key: dict[tuple[str, str, str], dict[str, Any]] = {
                 (str(r.get('stage', '')), str(r.get('ctx', '')), str(r.get('sid', ''))): r
                 for r in existing
+                if r.get('run') == self.run_tag
             }
             for row in rows:
-                tagged = {**row, 'run': self.run_tag, 'updated_at': _utc_now_iso()}
+                tagged = {
+                    **row,
+                    'run': self.run_tag,
+                    'input_sha': self.input_sha,
+                    'updated_at': _utc_now_iso(),
+                }
                 key = (str(tagged.get('stage', '')), str(tagged.get('ctx', '')), str(tagged.get('sid', '')))
                 by_key[key] = tagged
             all_rows = list(by_key.values())
@@ -301,11 +416,11 @@ class RunStorage:
                 self.proposals_jsonl_path,
                 ''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in all_rows).encode('utf-8'),
             )
-            headers = ['stage', 'ctx', 'sid', 'reason', 'source', 'old_zh', 'proposed_zh', 'note', 'run', 'updated_at']
+            headers = ['stage', 'ctx', 'sid', 'reason', 'source', 'old_zh', 'proposed_zh', 'note', 'run', 'input_sha', 'updated_at']
             _atomic_write_csv(self.proposals_csv_path, headers, all_rows)
             return len(all_rows)
 
-    # --- Idempotent Fail-Closed Mandatory Audit Ledger ---
+    # --- Strictly Isolated, Idempotent, Fail-Closed Mandatory Audit Ledger ---
     def merge_mandatory_audit_state(
         self,
         *,
@@ -325,6 +440,7 @@ class RunStorage:
                     raise RuntimeError(
                         f'必审合并台账 {self.mandatory_audit_path.name} 结构非法，拒绝重置覆盖（Fail-Closed）！'
                     )
+                self._validate_ledger_identity(loaded, self.mandatory_audit_path.name)
                 items = dict(loaded['items'])
             for rk in (resolved_keys or ()):
                 items.pop(str(rk), None)
@@ -335,6 +451,7 @@ class RunStorage:
                 'version': 2,
                 'run': self.run_tag,
                 'audit_ver': self.audit_rule_version,
+                'input_sha': self.input_sha,
                 'updated_at': _utc_now_iso(),
                 'unresolved_count': len(items),
                 'items': items,
@@ -351,6 +468,8 @@ class RunStorage:
                     raise RuntimeError('ai_review_unresolved.json 格式非法，拒绝出包！')
                 if loaded:
                     raise RuntimeError(f'存在 {len(loaded)} 条必审硬缺陷尚未闭环，拒绝出包！')
+                if require_file:
+                    raise RuntimeError('缺少带批次与输入版本校验的 mandatory_audit_state.json，Fail-Closed 拒绝出包！')
                 return
             if require_file:
                 raise RuntimeError('缺少 mandatory_audit_state.json，Fail-Closed 拒绝出包！')
@@ -361,14 +480,15 @@ class RunStorage:
             raise RuntimeError(f'mandatory_audit_state.json 损坏，Fail-Closed 拒绝出包：{exc}') from exc
         if not isinstance(state, dict) or not isinstance(state.get('items'), dict):
             raise RuntimeError('mandatory_audit_state.json 结构非法，Fail-Closed 拒绝出包！')
+        self._validate_ledger_identity(state, self.mandatory_audit_path.name)
         items = state['items']
         cnt = int(state.get('unresolved_count', len(items)))
         if items or cnt > 0:
             raise RuntimeError(
-                f'存在 {max(len(items), cnt)} 条必审项尚未闭环（详见 mandatory_audit_state.json），拒绝出包！'
+                f'存在 {max(len(items), cnt)} 条必审项尚未闭环（详见 {self.mandatory_audit_path}），拒绝出包！'
             )
 
-    # --- Unified CSV reports ---
+    # --- Per-run CSV reports ---
     def write_stage1_stations_review(self, rows: list[dict[str, Any]]) -> None:
         with self._lock:
             _atomic_write_csv(self.stage1_stations_csv_path, ['key', 'source', 'zh', 'confidence', 'region', 'reason'], rows)
@@ -401,6 +521,7 @@ class RunStorage:
         rec = {
             'ts': _utc_now_iso(),
             'run': self.run_tag,
+            'input_sha': self.input_sha,
             'stage': stage,
             'error': str(error),
             'meta': meta or {},

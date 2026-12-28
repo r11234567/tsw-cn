@@ -9,7 +9,7 @@ from typing import Any
 
 from .dossier import format_dossier_block, load_dossier
 from .kb_loader import KnowledgeBase
-from .llm_client import OpenAICompatClient, translate_with_bisect
+from .llm_client import OpenAICompatClient, StallWatchdog, run_parallel_batches, translate_with_bisect
 from .rules_engine import RulesEngine
 from .storage import RunStorage
 from .text_utils import (
@@ -33,8 +33,10 @@ def run_stage1_stations(
     storage: RunStorage,
     client: OpenAICompatClient,
     batch_rows: int = 20,
+    max_workers: int = 1,
+    watchdog: StallWatchdog | None = None,
 ) -> tuple[dict[str, str], list[dict[str, Any]]]:
-    """Translate unique station atoms, audit confidence, and persist station cache & CSV."""
+    """Translate unique station atoms (with optional concurrency & watchdog), audit confidence, persist CSV."""
     existing = storage.load_station_tm()
     station_zh: dict[str, str] = {k: str(v['zh']) for k, v in existing.items() if v.get('zh')}
     queue: list[str] = [sk for sk in plan.get('station_queue', ()) if sk not in station_zh]
@@ -44,6 +46,7 @@ def run_stage1_stations(
 
     if queue:
         sys_prompt = kb.render_prompt('station')
+        chunks = [queue[i:i + max(1, batch_rows)] for i in range(0, len(queue), max(1, batch_rows))]
 
         def _val(row: dict[str, Any], zh: str) -> list[str]:
             if not zh or not HAN.search(zh):
@@ -52,22 +55,21 @@ def run_stage1_stations(
             p1 = [h.rule_id for h in rules.check_p1(row['src'], zh, stage='translate_hard')]
             return list(dict.fromkeys(bad + p1))
 
-        for i in range(0, len(queue), max(1, batch_rows)):
-            chunk = queue[i:i + max(1, batch_rows)]
-            rows = [
-                {'id': sk, 'src': station_texts[sk], 'region': station_regions.get(sk, 'global')}
-                for sk in chunk
-            ]
-            accepted, failed = translate_with_bisect(client, sys_prompt, rows, validator=_val)
-            to_save: list[dict[str, Any]] = []
+        def _work(chunk: list[str]):
+            rows = [{'id': sk, 'src': station_texts[sk], 'region': station_regions.get(sk, 'global')} for sk in chunk]
+            return translate_with_bisect(client, sys_prompt, rows, validator=_val)
+
+        results = run_parallel_batches(chunks, _work, max_workers=max_workers, watchdog=watchdog)
+        to_save: list[dict[str, Any]] = []
+        for accepted, failed in results:
             for sk, zh in accepted.items():
                 zh_clean = rules.normalize_post(zh.strip())
                 station_zh[sk] = zh_clean
                 to_save.append({'k': sk, 's': station_texts[sk], 'zh': zh_clean, 'region': station_regions.get(sk, 'global')})
-            if to_save:
-                storage.append_station_tm(to_save)
             for f in failed:
                 storage.append_failure_event('stage1_station', str(f.get('error') or f.get('defect') or 'failed'), {'id': f.get('id')})
+        if to_save:
+            storage.append_station_tm(to_save)
 
     for sk, src in sorted(station_texts.items()):
         zh = station_zh.get(sk, '')
@@ -91,6 +93,8 @@ def run_preview(
     rules: RulesEngine,
     client: OpenAICompatClient,
     max_rows: int = 12,
+    max_workers: int = 1,
+    watchdog: StallWatchdog | None = None,
 ) -> list[dict[str, str]]:
     """Read-only preview translation (never persists to storage)."""
     item_meta: dict[str, dict[str, Any]] = plan.get('item_meta') or {}
@@ -98,21 +102,36 @@ def run_preview(
     sample_sids = [sid for sid in plan.get('individual_queue', ()) if sid not in resolved][:max(1, max_rows)]
     if not sample_sids:
         return []
-    role = item_meta[sample_sids[0]]['role']
-    sys_prompt = kb.render_role_system_prompt(role)
-    rows = []
-    saved_maps: dict[str, list[tuple[str, str]]] = {}
+    by_role: dict[str, list[str]] = {}
     for sid in sample_sids:
-        src = item_meta[sid]['source']
-        masked, saved = mask_protected(src)
-        saved_maps[sid] = saved
-        rows.append({'id': sid, 'src': masked, 'pak': item_meta[sid]['pak']})
-    accepted, _failed = translate_with_bisect(client, sys_prompt, rows, max_depth=1)
+        by_role.setdefault(item_meta[sid]['role'], []).append(sid)
+
+    batches = list(by_role.items())
+    saved_maps: dict[str, list[tuple[str, str]]] = {}
+
+    def _work(role_pair: tuple[str, list[str]]) -> dict[str, str]:
+        role, sids = role_pair
+        sys_prompt = kb.render_role_system_prompt(role)
+        rows = []
+        local_maps: dict[str, list[tuple[str, str]]] = {}
+        for sid in sids:
+            src = item_meta[sid]['source']
+            masked, saved = mask_protected(src)
+            local_maps[sid] = saved
+            rows.append({'id': sid, 'src': masked, 'pak': item_meta[sid]['pak']})
+        accepted, _failed = translate_with_bisect(client, sys_prompt, rows, max_depth=1)
+        saved_maps.update(local_maps)
+        return accepted
+
+    merged_acc: dict[str, str] = {}
+    for acc in run_parallel_batches(batches, _work, max_workers=max_workers, watchdog=watchdog):
+        merged_acc.update(acc)
+
     out: list[dict[str, str]] = []
     for sid in sample_sids:
         src = item_meta[sid]['source']
-        raw = accepted.get(sid, '')
-        zh = unmask_protected(raw, saved_maps[sid]) or raw
+        raw = merged_acc.get(sid, '')
+        zh = unmask_protected(raw, saved_maps.get(sid, [])) or raw
         zh = rules.normalize_post(restore_line_endings(src, normalize_zh_punctuation(src, zh)), item_meta[sid]['pak'])
         out.append({'sid': sid, 'pak': item_meta[sid]['pak'], 'role': item_meta[sid]['role'], 'source': src, 'zh': zh})
     return out
@@ -130,8 +149,10 @@ def run_stage2_translate(
     batch_rows: int = 40,
     max_batch_chars: int = 3800,
     rolling_window: int = 6,
+    max_workers: int = 1,
+    watchdog: StallWatchdog | None = None,
 ) -> dict[str, Any]:
-    """Context-first per-module translation with rolling intra-module context reset per module & pak."""
+    """Context-first per-module translation with concurrent batch execution, watchdog & rolling context reset."""
     st_map = station_zh or {}
     dossiers_map = dict(dossiers or {})
     resolved = dict(plan.get('resolved_layers') or {})
@@ -152,19 +173,16 @@ def run_stage2_translate(
 
         cur_pak = item_meta[sids[0]]['pak']
         if cur_pak != last_pak:
-            # Hard context boundary between paks
             last_pak = cur_pak
             if cur_pak not in dossiers_map:
                 disk_dossier = load_dossier(storage.dossiers_dir, cur_pak)
                 if disk_dossier:
                     dossiers_map[cur_pak] = disk_dossier
 
-        # Rolling context resets at every module boundary
         recent_ctx: deque[dict[str, str]] = deque(maxlen=max(0, rolling_window))
-
-        # Assemble deterministic service/track strings from Stage 1 stations first
         pending_llm: list[str] = []
         assembled_to_save: list[dict[str, Any]] = []
+
         for sid in sids:
             meta = item_meta[sid]
             src = meta['source']
@@ -225,7 +243,7 @@ def run_stage2_translate(
             if cur:
                 batches.append(cur)
 
-            for batch_sids in batches:
+            def _run_batch(batch_sids: list[str]):
                 token_maps: dict[str, list[tuple[str, str]]] = {}
                 rows: list[dict[str, Any]] = []
                 recent_snapshot = list(recent_ctx) if rolling_window > 0 else []
@@ -260,7 +278,11 @@ def run_stage2_translate(
                     return list(dict.fromkeys(bad + p1))
 
                 accepted, failed = translate_with_bisect(client, sys_prompt, rows, validator=_validate)
-                to_save: list[dict[str, Any]] = []
+                return token_maps, accepted, failed
+
+            batch_results = run_parallel_batches(batches, _run_batch, max_workers=max_workers, watchdog=watchdog)
+            to_save: list[dict[str, Any]] = []
+            for token_maps, accepted, failed in batch_results:
                 for sid, raw_zh in accepted.items():
                     meta = item_meta[sid]
                     src = meta['source']
@@ -283,11 +305,11 @@ def run_stage2_translate(
                     })
                     recent_ctx.append({'src': src[:120], 'zh': zh[:120]})
                     translated_count += 1
-                if to_save:
-                    storage.append_ai_tm(to_save)
                 for f in failed:
                     failed_items.append(f)
                     storage.append_failure_event('stage2_translate', str(f.get('error') or f.get('defect') or 'failed'), {'id': f.get('id'), 'pak': cur_pak})
+            if to_save:
+                storage.append_ai_tm(to_save)
 
     plan['resolved_layers'] = resolved
     plan['resolved_scoped'] = resolved_scoped

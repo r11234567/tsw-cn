@@ -1,22 +1,34 @@
-"""LLM backend utilities: 4-tier GPU detection, llama-server lifecycle, OpenAI-compat client, bisect, watchdog, recovery.
+"""LLM backend utilities: 4-tier GPU detection, external tool bootstrap, llama-server lifecycle,
+parallel batch scheduler, active watchdog, OpenAI-compat client, bisect, and recovery classifier.
 
 Layer 3 (L3): may import only L1-L2 (`text_utils`).
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import platform
 import shutil
 import socket
 import subprocess
+import tarfile
 import time
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Any, Callable
 
 import requests
 
 from .text_utils import safe_json_loads
+
+LLAMA_CPP_RELEASE = 'b13170'
+LLAMA_CPP_ARTIFACTS: dict[str, str] = {
+    f'llama-{LLAMA_CPP_RELEASE}-bin-ubuntu-cuda-12.8-x64.tar.gz': 'ef4b88ff9064bce6019a40ccfde2aff4cd3477ff52ee79ffa7f90fdc9ddf2e21',
+    f'cudart-llama-{LLAMA_CPP_RELEASE}-bin-ubuntu-cuda-12.8-x64.tar.gz': 'c96e509a42aebbfc0737f27dd0274d580bd3339723df45f1eb77829341cd4aab',
+}
 
 GPU_PROFILES: dict[str, dict[str, Any]] = {
     'G4': {'main_model': 'qwen3.8-27b', 'review_model': 'gemma4-31b', 'ctx_per_slot': 16384, 'batch_rows': 56, 'slots': 4, 'review_slots': 6},
@@ -42,6 +54,82 @@ MODEL_GGUF_SPECS: dict[str, dict[str, dict[str, str]]] = {
         'Q4_K_M': {'repo': 'unsloth/gemma-4-12B-it-GGUF', 'file': 'gemma-4-12B-it-Q4_K_M.gguf'},
     },
 }
+
+
+def ensure_python_dep(package: str, *, installer: Callable[[list[str]], Any] | None = None) -> bool:
+    """Ensure a Python package is importable; installs via pip only when missing."""
+    if find_spec(package) is not None:
+        return True
+    cmd = [__import__('sys').executable, '-m', 'pip', 'install', '-q', package]
+    if installer is not None:
+        installer(cmd)
+    else:
+        subprocess.run(cmd, check=True)
+    return True
+
+
+def ensure_llama_server(
+    cache_dir: Path | str,
+    *,
+    preferred: Path | str | None = None,
+    release: str = LLAMA_CPP_RELEASE,
+    artifacts: dict[str, str] | None = None,
+    downloader: Callable[[str, Path], None] | None = None,
+    extractor: Callable[[Path, Path], None] | None = None,
+    machine: str | None = None,
+) -> tuple[Path, dict[str, str]]:
+    """Locate or bootstrap CUDA llama-server with strict SHA-256 verification and LD_LIBRARY_PATH setup."""
+    if preferred:
+        pref_p = Path(preferred)
+        if pref_p.is_file():
+            return pref_p, {}
+        found_pref = shutil.which(str(preferred))
+        if found_pref:
+            return Path(found_pref), {}
+    if found := shutil.which('llama-server'):
+        return Path(found), {}
+
+    cache_path = Path(cache_dir)
+    install_dir = cache_path / f'llama-{release}'
+    ready_flag = install_dir / 'ready'
+    existing = list(install_dir.rglob('llama-server')) if install_dir.is_dir() else []
+    if existing and ready_flag.is_file():
+        libdirs = sorted({str(p.parent) for p in install_dir.rglob('*.so*')})
+        env_extra = {'LD_LIBRARY_PATH': ':'.join(filter(None, libdirs + [os.environ.get('LD_LIBRARY_PATH')]))} if libdirs else {}
+        return existing[0], env_extra
+
+    arch = (machine or platform.machine()).lower()
+    if downloader is None and arch not in ('x86_64', 'amd64'):
+        raise RuntimeError(f'自动下载 llama-server 需要 x86-64 Linux 环境，当前架构: {arch}')
+
+    install_dir.mkdir(parents=True, exist_ok=True)
+    art_map = artifacts if artifacts is not None else LLAMA_CPP_ARTIFACTS
+    for fname, expected_sha in art_map.items():
+        arc_path = cache_path / fname
+        url = f'https://github.com/ggml-org/llama.cpp/releases/download/{release}/{fname}'
+        if downloader is not None:
+            downloader(url, arc_path)
+        else:
+            subprocess.run(['curl', '--fail', '--location', '--retry', '3', '-o', str(arc_path), url], check=True)
+        actual_sha = hashlib.sha256(arc_path.read_bytes()).hexdigest()
+        if actual_sha != expected_sha:
+            arc_path.unlink(missing_ok=True)
+            raise ValueError(f'llama-server 下载校验失败 ({fname}): expected={expected_sha[:12]} actual={actual_sha[:12]}')
+        if extractor is not None:
+            extractor(arc_path, install_dir)
+        else:
+            with tarfile.open(arc_path, 'r:gz') as tf:
+                tf.extractall(install_dir)
+        arc_path.unlink(missing_ok=True)
+
+    found_bins = list(install_dir.rglob('llama-server'))
+    if not found_bins:
+        raise RuntimeError(f'解压后未找到 llama-server: {install_dir}')
+    found_bins[0].chmod(0o755)
+    ready_flag.touch()
+    libdirs = sorted({str(p.parent) for p in install_dir.rglob('*.so*')})
+    env_extra = {'LD_LIBRARY_PATH': ':'.join(filter(None, libdirs + [os.environ.get('LD_LIBRARY_PATH')]))} if libdirs else {}
+    return found_bins[0], env_extra
 
 
 def detect_gpu_tier(requested: str = 'auto') -> tuple[str, dict[str, Any]]:
@@ -104,7 +192,62 @@ class StallWatchdog:
 
     def check(self) -> None:
         if time.monotonic() - self._last_progress > self.timeout_sec:
-            raise TimeoutError(f'看门狗熔断：连续 {self.timeout_sec:.0f}s 无有效产出')
+            raise TimeoutError(f'看门狗熔断：连续 {self.timeout_sec:.2f}s 无有效产出')
+
+
+def run_parallel_batches(
+    batches: list[Any],
+    worker_fn: Callable[[Any], Any],
+    *,
+    max_workers: int = 1,
+    watchdog: StallWatchdog | None = None,
+    poll_interval_sec: float = 0.05,
+) -> list[Any]:
+    """Execute independent batches sequentially or concurrently while enforcing StallWatchdog."""
+    if not batches:
+        return []
+    workers = max(1, int(max_workers or 1))
+    if workers == 1 or len(batches) == 1:
+        results: list[Any] = []
+        for batch in batches:
+            if watchdog is not None:
+                watchdog.check()
+            res = worker_fn(batch)
+            if watchdog is not None:
+                watchdog.heartbeat()
+            results.append(res)
+        return results
+
+    results_by_idx: dict[int, Any] = {}
+    pool = ThreadPoolExecutor(max_workers=min(workers, len(batches)))
+    pending: dict[Future, int] = {}
+    next_idx = 0
+    interrupted = False
+    try:
+        while next_idx < len(batches) or pending:
+            while next_idx < len(batches) and len(pending) < workers:
+                fut = pool.submit(worker_fn, batches[next_idx])
+                pending[fut] = next_idx
+                next_idx += 1
+            wait_sec = min(poll_interval_sec, max(0.005, watchdog.timeout_sec / 4)) if watchdog is not None else poll_interval_sec
+            done, _not_done = wait(pending.keys(), timeout=wait_sec, return_when=FIRST_COMPLETED)
+            if not done:
+                if watchdog is not None:
+                    watchdog.check()
+                continue
+            for fut in done:
+                idx = pending.pop(fut)
+                results_by_idx[idx] = fut.result()
+                if watchdog is not None:
+                    watchdog.heartbeat()
+    except BaseException:
+        interrupted = True
+        for fut in pending:
+            fut.cancel()
+        raise
+    finally:
+        pool.shutdown(wait=not interrupted, cancel_futures=True)
+    return [results_by_idx[i] for i in range(len(batches))]
 
 
 class OpenAICompatClient:
@@ -194,18 +337,12 @@ class OpenAICompatClient:
                 return ordered
             raise ValueError(f'Expected {len(rows)} rows in {{"rows": ...}}, got {len(ordered)}')
         if isinstance(parsed, list) and len(parsed) == len(rows):
-            out: list[str] = []
-            for item in parsed:
-                if isinstance(item, dict) and 'zh' in item:
-                    out.append(str(item['zh']))
-                else:
-                    out.append(str(item))
-            return out
+            return [str(item['zh']) if (isinstance(item, dict) and 'zh' in item) else str(item) for item in parsed]
         raise ValueError(f'Expected JSON array or {{"rows": [...]}} of length {len(rows)}, got {type(parsed).__name__}')
 
 
 class LlamaServerManager:
-    """Manages local or Colab llama-server lifecycle with OOM slot backoff and Drive GGUF mirror caching."""
+    """Manages local or Colab llama-server lifecycle with optional auto-bootstrap, OOM backoff & Drive GGUF caching."""
 
     def __init__(
         self,
@@ -214,12 +351,16 @@ class LlamaServerManager:
         cache_dir: Path | None = None,
         drive_models_dir: Path | None = None,
         port: int | None = None,
+        env_extra: dict[str, str] | None = None,
+        auto_bootstrap: bool = False,
     ):
         self.binary = Path(binary)
         self.cache_dir = Path(cache_dir) if cache_dir else (Path.home() / '.cache' / 'tsw7-studio')
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.drive_models_dir = Path(drive_models_dir) if drive_models_dir else None
         self.port = port
+        self.env_extra = dict(env_extra or {})
+        self.auto_bootstrap = bool(auto_bootstrap)
         self.proc: subprocess.Popen | None = None
         self.base_url: str = ''
         self.active_model: str = ''
@@ -232,6 +373,18 @@ class LlamaServerManager:
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             return int(sock.getsockname()[1])
+
+    def _resolve_binary(self) -> Path:
+        if self.binary.is_file():
+            return self.binary
+        if found := shutil.which(str(self.binary)):
+            return Path(found)
+        if self.auto_bootstrap:
+            bin_path, extra = ensure_llama_server(self.cache_dir, preferred=self.binary)
+            self.binary = bin_path
+            self.env_extra.update(extra)
+            return bin_path
+        raise FileNotFoundError(f'未找到 llama-server 可执行文件: {self.binary}')
 
     def ensure_gguf(self, model: str, quant: str | None = None) -> Path:
         specs = MODEL_GGUF_SPECS.get(model)
@@ -252,6 +405,7 @@ class LlamaServerManager:
             if mirror.is_file() and mirror.stat().st_size > 1_000_000:
                 shutil.copy2(mirror, local_path)
                 return local_path
+        ensure_python_dep('huggingface_hub')
         from huggingface_hub import hf_hub_download
         downloaded = Path(hf_hub_download(repo_id=spec['repo'], filename=filename, local_dir=str(local_path.parent)))
         if self.drive_models_dir:
@@ -275,16 +429,21 @@ class LlamaServerManager:
         startup_timeout: float = 240.0,
     ) -> OpenAICompatClient:
         self.stop()
+        bin_path = self._resolve_binary()
         weights = Path(gguf_path) if gguf_path else self.ensure_gguf(model, quant=quant)
         _tier, prof = detect_gpu_tier('auto')
         max_slots = max(1, int(slots if slots is not None else prof['slots']))
         port = self._free_port()
         url = f'http://127.0.0.1:{port}'
         log_path = self.cache_dir / f'server-{model}.log'
+        run_env = os.environ.copy()
+        run_env.update(self.env_extra)
+        run_env.setdefault('PYTHONUNBUFFERED', '1')
+        run_env.setdefault('HF_HUB_DISABLE_TELEMETRY', '1')
 
         for cur_slots in range(max_slots, 0, -1):
             cmd = [
-                str(self.binary), '-m', str(weights), '--alias', model,
+                str(bin_path), '-m', str(weights), '--alias', model,
                 '--host', '127.0.0.1', '--port', str(port), '--no-webui', '--jinja',
                 '-ngl', '999', '-np', str(cur_slots), '-c', str(ctx_per_slot * cur_slots),
                 '-fa', 'on', '-ctk', 'q8_0', '-ctv', 'q8_0', '-b', '512', '-ub', '256',
@@ -299,7 +458,7 @@ class LlamaServerManager:
                 cmd.append('--no-mmproj')
             with log_path.open('a', encoding='utf-8') as lf:
                 proc = subprocess.Popen(
-                    cmd, stdout=lf, stderr=subprocess.STDOUT,
+                    cmd, stdout=lf, stderr=subprocess.STDOUT, env=run_env,
                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
                 )
             deadline = time.monotonic() + startup_timeout
@@ -348,6 +507,20 @@ class LlamaServerManager:
             yield self.start(model, **kwargs)
         finally:
             self.stop()
+
+
+def is_fatal_backend_error(exc: BaseException) -> bool:
+    """Return True for OOM / dead server / watchdog errors that must bubble up to stage recovery."""
+    if isinstance(exc, TimeoutError) and '看门狗熔断' in str(exc):
+        return True
+    if isinstance(exc, (requests.ConnectionError, ConnectionError, BrokenPipeError)):
+        return True
+    low = str(exc).lower()
+    return any(k in low for k in (
+        'out of memory', 'cuda error', 'ggml_backend_cuda', 'cudamalloc',
+        'failed to allocate', 'connection refused', 'remotedisconnected',
+        'broken pipe', 'server exited',
+    ))
 
 
 def decide_recovery_action(
@@ -409,6 +582,8 @@ def translate_with_bisect(
     try:
         outputs = client.translate_batch(system_prompt, payload_rows)
     except Exception as exc:
+        if is_fatal_backend_error(exc):
+            raise
         if len(rows) == 1:
             if _depth < max_depth:
                 return translate_with_bisect(

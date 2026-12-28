@@ -3,11 +3,15 @@
 Layer 5 (L5): orchestrates L1-L4 modules.
 
 Supports:
-- Staged API (`plan`, `prepare_dossiers`, `preview`, `run_translate`, `run_review`, `run_pack`) for interactive Colab & CLI.
-- Continuous API (`run_unattended`) for unattended Colab runs with recovery, post-review heal, Fail-Closed gates & finalize hook.
+- Explicit 4-level config precedence (`user > zip_policy > kb_policy > default`) with recorded provenance.
+- Strict `input_sha` + `run_tag` + `audit_rule_version` isolation passed into `RunStorage`.
+- Active `StallWatchdog` + `max_workers` concurrent batch dispatch across translate/review/arbiter/polish.
+- Staged API (`plan`, `prepare_dossiers`, `preview`, `run_translate`, `run_review`, `run_pack`).
+- Continuous stage-aware unattended API (`run_unattended`) with model-specific recovery & post-review heal.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import traceback
 from dataclasses import dataclass, field
@@ -18,7 +22,7 @@ from zipfile import ZipFile
 
 from .dossier import build_dossier
 from .kb_loader import KnowledgeBase, load_kb
-from .llm_client import OpenAICompatClient, capture_gpu_snapshot, decide_recovery_action
+from .llm_client import OpenAICompatClient, StallWatchdog, capture_gpu_snapshot, decide_recovery_action
 from .packer import pack_and_archive
 from .planner import build_work_plan
 from .reviewer import run_review_and_arbiter
@@ -66,8 +70,26 @@ class WorkflowConfig:
     arbiter_batch_rows: int = 4
     polish_batch_rows: int = 4
     rolling_window: int = 6
+    max_workers: int = 1
+    stall_timeout_sec: float = 900.0
     dossier_enabled: bool = False
     require_audit_file: bool = True
+
+
+def _resolve_setting(
+    user_val: Any,
+    zip_val: Any,
+    kb_val: Any,
+    default_val: Any,
+) -> dict[str, Any]:
+    """Explicit 4-level precedence: user > zip_policy > kb_policy > default."""
+    if user_val is not None:
+        return {'value': user_val, 'source': 'user'}
+    if zip_val is not None:
+        return {'value': zip_val, 'source': 'zip_policy'}
+    if kb_val is not None:
+        return {'value': kb_val, 'source': 'kb_policy'}
+    return {'value': default_val, 'source': 'default'}
 
 
 class TranslationWorkflow:
@@ -93,7 +115,9 @@ class TranslationWorkflow:
         self.station_zh: dict[str, str] = {}
         self.confirmed_stubborn = False
 
-        self.storage = RunStorage(cfg.work_root, run_tag=cfg.run_tag)
+        # Compute deterministic input ZIP digest for strict run/input isolation
+        self.input_sha = hashlib.sha256(Path(cfg.input_zip).read_bytes()).hexdigest()[:16]
+        self.storage = RunStorage(cfg.work_root, run_tag=cfg.run_tag, input_sha=self.input_sha)
         self.kb: KnowledgeBase = self._load_kb_from_input_or_dir()
         self.rules = RulesEngine(self.kb)
 
@@ -103,6 +127,7 @@ class TranslationWorkflow:
             if self.meta.get('schema') not in (2, None):
                 raise ValueError(f'不兼容的输入 ZIP schema 版本: {self.meta.get("schema")} (需要 2)')
             kb_meta = self.meta.get('kb') or {}
+            self.input_compatibility = 'v10_native' if (self.meta.get('schema') == 2 and bool(kb_meta)) else 'legacy_compat'
             if cfg.kb_dir is None and kb_meta.get('sha256') and kb_meta['sha256'] != self.kb.sha256:
                 raise RuntimeError(
                     f'输入包内嵌 kb/ 快照校验不匹配: meta={kb_meta["sha256"][:12]} actual={self.kb.sha256[:12]}'
@@ -120,11 +145,32 @@ class TranslationWorkflow:
                 if n.startswith('binary_patches/') and not n.endswith('/')
             }
 
-        # Inherit policy defaults from meta['dlc_selection'] unless explicitly overridden
-        sel_meta = self.meta.get('dlc_selection') or {}
-        self.reuse_drive_tm = bool(sel_meta.get('reuse_previous_drive_tm', False)) if cfg.reuse_drive_tm is None else bool(cfg.reuse_drive_tm)
-        self.reuse_official_tm = bool(sel_meta.get('reuse_official_as_tm', False)) if cfg.reuse_official_tm is None else bool(cfg.reuse_official_tm)
-        self.separate_overhaul_pak = bool(sel_meta.get('output_overhaul_to_separate_pak', True)) if cfg.separate_overhaul_pak is None else bool(cfg.separate_overhaul_pak)
+        # Resolve effective configuration with explicit 4-level provenance
+        zip_sel = self.meta.get('dlc_selection') or {}
+        kb_sel = self.kb.load_dlc_selection()
+        self.effective_config: dict[str, dict[str, Any]] = {
+            'input_compatibility': {'value': self.input_compatibility, 'source': 'zip_meta'},
+            'reuse_drive_tm': _resolve_setting(
+                cfg.reuse_drive_tm, zip_sel.get('reuse_previous_drive_tm'), kb_sel.get('reuse_previous_drive_tm'), False,
+            ),
+            'reuse_official_tm': _resolve_setting(
+                cfg.reuse_official_tm, zip_sel.get('reuse_official_as_tm'), kb_sel.get('reuse_official_as_tm'), False,
+            ),
+            'separate_overhaul_pak': _resolve_setting(
+                cfg.separate_overhaul_pak, zip_sel.get('output_overhaul_to_separate_pak'), kb_sel.get('output_overhaul_to_separate_pak'), True,
+            ),
+            'max_workers': _resolve_setting(cfg.max_workers, None, None, 1),
+            'stall_timeout_sec': _resolve_setting(cfg.stall_timeout_sec, None, None, 900.0),
+            'dossier_enabled': _resolve_setting(cfg.dossier_enabled, None, None, False),
+            'review_enabled': _resolve_setting(cfg.review_enabled, None, None, True),
+            'arbiter_enabled': _resolve_setting(cfg.arbiter_enabled, None, None, True),
+            'polish_enabled': _resolve_setting(cfg.polish_enabled, None, None, False),
+            'stage_proposals': _resolve_setting(cfg.stage_proposals, None, None, True),
+        }
+
+        self.reuse_drive_tm = bool(self.effective_config['reuse_drive_tm']['value'])
+        self.reuse_official_tm = bool(self.effective_config['reuse_official_tm']['value'])
+        self.separate_overhaul_pak = bool(self.effective_config['separate_overhaul_pak']['value'])
         self.bundle_mode = str(self.meta.get('bundle_mode') or 'full')
         self.separate_assets = self.meta.get('binary_mode') == 'separate'
         self.active_mod_paks = self.meta.get('active_mod_paks')
@@ -143,11 +189,13 @@ class TranslationWorkflow:
 
     def _log(self, msg: str) -> None:
         ts = datetime.now(timezone.utc).strftime('%H:%M:%S')
-        line = f'[{ts} UTC] {msg}'
-        self.log.append(line)
+        self.log.append(f'[{ts} UTC] {msg}')
 
     def _remaining_ids(self, plan: dict[str, Any]) -> set[str]:
         return {sid for sid in plan['selected_sids'] if sid not in plan['resolved_layers']}
+
+    def _make_watchdog(self) -> StallWatchdog:
+        return StallWatchdog(timeout_sec=float(self.cfg.stall_timeout_sec))
 
     # --- Staged Public API (shared by Ordinary Notebook & Studio CLI) ---
 
@@ -183,19 +231,30 @@ class TranslationWorkflow:
             'individual': len(p['individual_queue']),
             'source_bytes': p['source_bytes'],
             'layers': dict(p['layer_counts']),
+            'input_compatibility': self.input_compatibility,
+            'input_sha': self.input_sha,
         }
 
-    def prepare_dossiers(self, *, llm_call: Callable[[str, str], str] | None = None) -> dict[str, dict[str, Any]]:
+    def prepare_dossiers(
+        self,
+        *,
+        llm_call: Callable[[str, str], str] | None = None,
+        client: OpenAICompatClient | None = None,
+    ) -> dict[str, dict[str, Any]]:
         if not self.cfg.dossier_enabled:
             return self.dossiers
+        effective_call = llm_call
+        cli = client or self.main_client
+        if effective_call is None and cli is not None:
+            effective_call = lambda sys_p, usr_p: cli.complete(sys_p, usr_p, temperature=0.1)
         p = self.plan()
         by_pak: dict[str, list[str]] = {}
-        for sid, meta in p['item_meta'].items():
+        for _sid, meta in p['item_meta'].items():
             by_pak.setdefault(meta['pak'], []).append(meta['source'])
         for pak_name, samples in sorted(by_pak.items()):
             self.dossiers[pak_name] = build_dossier(
                 pak_name, samples[:20],
-                kb=self.kb, dossier_dir=self.storage.dossiers_dir, llm_call=llm_call,
+                kb=self.kb, dossier_dir=self.storage.dossiers_dir, llm_call=effective_call,
             )
         return self.dossiers
 
@@ -203,7 +262,10 @@ class TranslationWorkflow:
         cli = client or self.main_client
         if cli is None:
             raise RuntimeError('preview 需要提供 main_client')
-        return run_preview(self.plan(), kb=self.kb, rules=self.rules, client=cli, max_rows=max_rows)
+        return run_preview(
+            self.plan(), kb=self.kb, rules=self.rules, client=cli,
+            max_rows=max_rows, max_workers=self.cfg.max_workers, watchdog=self._make_watchdog(),
+        )
 
     def run_translate(self, *, client: OpenAICompatClient | None = None) -> dict[str, Any]:
         cli = client or self.main_client
@@ -212,6 +274,7 @@ class TranslationWorkflow:
         plan = self.plan()
         self.confirmed_stubborn = False
         stall_rounds = 0
+        wd = self._make_watchdog()
 
         for rnd in range(1, max(1, self.cfg.max_heal_rounds) + 1):
             rem_before = self._remaining_ids(plan)
@@ -220,6 +283,7 @@ class TranslationWorkflow:
                 break
             self.station_zh, st_audit = run_stage1_stations(
                 plan, kb=self.kb, rules=self.rules, storage=self.storage, client=cli,
+                max_workers=self.cfg.max_workers, watchdog=wd,
             )
             self.low_conf_stations = {r['source'] for r in st_audit if r.get('confidence') == 'low'}
             run_stage2_translate(
@@ -228,6 +292,8 @@ class TranslationWorkflow:
                 batch_rows=self.cfg.batch_rows,
                 max_batch_chars=self.cfg.max_batch_chars,
                 rolling_window=self.cfg.rolling_window,
+                max_workers=self.cfg.max_workers,
+                watchdog=wd,
             )
             plan = self.plan()
             rem_after = self._remaining_ids(plan)
@@ -279,6 +345,8 @@ class TranslationWorkflow:
             arbiter_batch_rows=self.cfg.arbiter_batch_rows,
             polish_batch_rows=self.cfg.polish_batch_rows,
             low_conf_stations=self.low_conf_stations,
+            max_workers=self.cfg.max_workers,
+            watchdog=self._make_watchdog(),
         )
         self._log(f'review: {stats}')
         return stats
@@ -291,6 +359,10 @@ class TranslationWorkflow:
     ) -> dict[str, Any]:
         plan = work_plan or self.plan()
         partial = self.cfg.allow_partial if allow_partial is None else allow_partial
+        cfg_lines = [
+            f'input_sha={self.input_sha} compatibility={self.input_compatibility} kb_sha256={self.kb.sha256[:12]}',
+            *[f"config.{k}={v['value']!r} (source={v['source']})" for k, v in self.effective_config.items()],
+        ]
         return pack_and_archive(
             plan,
             self.strings,
@@ -317,25 +389,36 @@ class TranslationWorkflow:
             strict_p1_gate=self.cfg.strict_p1_gate,
             release_prefix=self.cfg.release_prefix,
             require_audit_file=self.cfg.require_audit_file,
-            extra_log=self.log,
+            extra_log=cfg_lines + self.log,
         )
 
     def run(self) -> dict[str, Any]:
-        """Standard staged run: translate -> review/arbiter/polish -> pack & archive."""
+        self.prepare_dossiers()
         tr = self.run_translate()
         rev = self.run_review(tr['plan'])
         pack_res = self.run_pack(tr['plan'])
         return {
             'kb_sha256': self.kb.sha256,
+            'input_sha': self.input_sha,
+            'effective_config': self.effective_config,
             'confirmed_stubborn': tr['confirmed_stubborn'],
             'review': rev,
             'pack': pack_res,
             'log': self.log,
         }
 
-    # --- Continuous Unattended API (for Unattended Colab Notebook) ---
+    # --- Stage-Aware Continuous Unattended API ---
 
-    def _run_with_recovery(self, stage: str, fn: Callable[[], Any], on_recover: Callable[[str, str], None] | None = None) -> Any:
+    def _run_with_recovery(
+        self,
+        stage_name: str,
+        model_kind: str,
+        fn: Callable[[], Any],
+        *,
+        slots_state: dict[str, int | None],
+        on_ensure_stage_model: Callable[[str, int | None], OpenAICompatClient] | None = None,
+        on_recover: Callable[[str, str, str], None] | None = None,
+    ) -> Any:
         for attempt in range(self.cfg.max_recoveries + 1):
             try:
                 return fn()
@@ -343,46 +426,118 @@ class TranslationWorkflow:
                 raise
             except Exception as exc:
                 tb = traceback.format_exc()
-                self._log(f'error in {stage} attempt {attempt + 1}: {type(exc).__name__}: {exc}')
+                self._log(f'error in {stage_name} (model={model_kind}) attempt {attempt + 1}: {type(exc).__name__}: {exc}')
                 if attempt >= self.cfg.max_recoveries:
                     raise
-                action, reason = decide_recovery_action(stage, exc, tb, client=self.main_client)
-                self._log(f'recovery action={action} reason={reason}')
+                diag_client = self.review_client if model_kind == 'review' else self.main_client
+                action, reason = decide_recovery_action(stage_name, exc, tb, client=diag_client)
+                self._log(f'recovery stage={stage_name} model={model_kind} action={action} reason={reason}')
                 if action == 'ABORT':
                     raise
                 if action == 'REPAIR_JSONL':
                     self.storage.repair_corrupt_jsonl_files()
+                elif action == 'LOWER_SLOTS':
+                    cur = int(slots_state.get(model_kind) or self.cfg.max_workers or 1)
+                    slots_state[model_kind] = max(1, cur // 2)
+                    if on_ensure_stage_model is not None:
+                        restarted = on_ensure_stage_model(model_kind, slots_state[model_kind])
+                        if model_kind == 'review':
+                            self.review_client = restarted
+                        else:
+                            self.main_client = restarted
+                elif action == 'RETRY_SAME':
+                    if on_ensure_stage_model is not None:
+                        restarted = on_ensure_stage_model(model_kind, slots_state.get(model_kind))
+                        if model_kind == 'review':
+                            self.review_client = restarted
+                        else:
+                            self.main_client = restarted
                 if on_recover is not None:
-                    on_recover(action, reason)
+                    on_recover(stage_name, action, reason)
 
     def run_unattended(
         self,
         *,
         review_only: bool = False,
         on_switch_to_review: Callable[[], OpenAICompatClient] | None = None,
-        on_recover: Callable[[str, str], None] | None = None,
+        on_ensure_stage_model: Callable[[str, int | None], OpenAICompatClient] | None = None,
+        on_recover: Callable[..., None] | None = None,
         on_finalize: Callable[[BaseException | None], None] | None = None,
     ) -> dict[str, Any]:
         hard_err: BaseException | None = None
+        slots_state: dict[str, int | None] = {
+            'translate': self.cfg.max_workers,
+            'review': self.cfg.max_workers,
+        }
+
+        def _ensure(kind: str, cap: int | None) -> OpenAICompatClient:
+            if on_ensure_stage_model is not None:
+                cli = on_ensure_stage_model(kind, cap)
+            elif kind == 'review' and on_switch_to_review is not None:
+                cli = on_switch_to_review()
+            elif kind == 'review':
+                cli = self.review_client or self.main_client
+            else:
+                cli = self.main_client
+            if cli is None:
+                raise RuntimeError(f'阶段 {kind} 缺少可用模型客户端')
+            if kind == 'review':
+                self.review_client = cli
+            else:
+                self.main_client = cli
+            return cli
+
+        def _notify_recover(stage_name: str, action: str, reason: str) -> None:
+            if on_recover is None:
+                return
+            try:
+                on_recover(stage_name, action, reason)
+            except TypeError:
+                on_recover(action, reason)
+
         try:
             if review_only:
                 plan = self.plan()
                 self.confirmed_stubborn = True
                 self._log(f'review_only=True remaining={len(self._remaining_ids(plan))}')
             else:
-                tr = self._run_with_recovery('translate', self.run_translate, on_recover=on_recover)
+                _ensure('translate', slots_state['translate'])
+                self.prepare_dossiers()
+                tr = self._run_with_recovery(
+                    'translate', 'translate', lambda: self.run_translate(client=self.main_client),
+                    slots_state=slots_state,
+                    on_ensure_stage_model=_ensure if (on_ensure_stage_model or on_switch_to_review) else None,
+                    on_recover=_notify_recover,
+                )
                 plan = tr['plan']
 
-            rev_cli = on_switch_to_review() if on_switch_to_review is not None else (self.review_client or self.main_client)
-            rev = self._run_with_recovery('review', lambda: self.run_review(plan, client=rev_cli), on_recover=on_recover)
+            _ensure('review', slots_state['review'])
+            rev = self._run_with_recovery(
+                'review', 'review', lambda: self.run_review(plan, client=self.review_client),
+                slots_state=slots_state,
+                on_ensure_stage_model=_ensure if (on_ensure_stage_model or on_switch_to_review) else None,
+                on_recover=_notify_recover,
+            )
 
-            # Post-review heal round if new gaps appeared and not confirmed stubborn
+            # Post-review heal: explicitly switch back to translate model, then re-switch to review model
             rem_final = len(self._remaining_ids(plan))
             if rem_final > 0 and not self.confirmed_stubborn and not review_only:
                 self._log(f'post_review_heal remaining={rem_final}')
-                tr2 = self._run_with_recovery('post_review_heal', self.run_translate, on_recover=on_recover)
+                _ensure('translate', slots_state['translate'])
+                tr2 = self._run_with_recovery(
+                    'post_review_heal', 'translate', lambda: self.run_translate(client=self.main_client),
+                    slots_state=slots_state,
+                    on_ensure_stage_model=_ensure if (on_ensure_stage_model or on_switch_to_review) else None,
+                    on_recover=_notify_recover,
+                )
                 plan = tr2['plan']
-                rev = self._run_with_recovery('post_review_recheck', lambda: self.run_review(plan, client=rev_cli), on_recover=on_recover)
+                _ensure('review', slots_state['review'])
+                rev = self._run_with_recovery(
+                    'post_review_recheck', 'review', lambda: self.run_review(plan, client=self.review_client),
+                    slots_state=slots_state,
+                    on_ensure_stage_model=_ensure if (on_ensure_stage_model or on_switch_to_review) else None,
+                    on_recover=_notify_recover,
+                )
                 rem_final = len(self._remaining_ids(plan))
 
             self.storage.verify_mandatory_audit_gate(require_file=True)
@@ -394,9 +549,16 @@ class TranslationWorkflow:
                     f'最终仍有 {rem_final} 条未完成（confirmed_stubborn={self.confirmed_stubborn}, '
                     f'fallback上限={self.cfg.stubborn_fallback_max}），拒绝导出残缺包！'
                 )
-            pack_res = self._run_with_recovery('pack', lambda: self.run_pack(plan, allow_partial=allow_partial), on_recover=on_recover)
+            pack_res = self._run_with_recovery(
+                'pack', 'review', lambda: self.run_pack(plan, allow_partial=allow_partial),
+                slots_state=slots_state,
+                on_ensure_stage_model=None,
+                on_recover=_notify_recover,
+            )
             return {
                 'kb_sha256': self.kb.sha256,
+                'input_sha': self.input_sha,
+                'effective_config': self.effective_config,
                 'confirmed_stubborn': self.confirmed_stubborn,
                 'review': rev,
                 'pack': pack_res,
@@ -411,6 +573,7 @@ class TranslationWorkflow:
                 f'# TSW7 无人值守硬报错诊断单 ({ts} UTC)',
                 '',
                 f'- **RUN_TAG**: `{self.cfg.run_tag}`',
+                f'- **INPUT_SHA**: `{self.input_sha}`',
                 f'- **异常**: `{type(exc).__name__}: {exc}`',
                 '',
                 '## Traceback',

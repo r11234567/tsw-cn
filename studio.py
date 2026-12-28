@@ -55,6 +55,10 @@ def arguments(argv=None):
     p.add_argument('--send', action='store_true', help='Explicitly enable paid API on listed packages')
     p.add_argument('--budget', type=float)
     p.add_argument('--prices', nargs=2, type=float, metavar=('INPUT', 'OUTPUT'), help='Per million tokens, same unit as budget')
+    p.add_argument('--reuse-drive-tm', dest='reuse_drive_tm', action='store_true', default=None,
+                   help='Explicitly reuse historical Drive TM across runs (overrides ZIP/KB policy)')
+    p.add_argument('--no-reuse-drive-tm', dest='reuse_drive_tm', action='store_false',
+                   help='Explicitly disable cross-run Drive TM reuse (overrides ZIP/KB policy)')
     p.add_argument('--max-calls', type=int, default=20)
     args = p.parse_args(argv)
 
@@ -113,9 +117,10 @@ def _build_workflow(args) -> TranslationWorkflow:
         allow_partial=bool(args.partial),
         batch_rows=PRESETS[args.mode]['rows'],
         max_batch_chars=args.chars,
+        max_workers=args.slots,
         dossier_enabled=bool(args.web_lookup),
         require_audit_file=False,
-        reuse_drive_tm=True,
+        reuse_drive_tm=args.reuse_drive_tm,
     )
     return TranslationWorkflow(cfg)
 
@@ -224,8 +229,13 @@ def main(argv=None):
             profiles = l4_profiles(slots) if args.mode == 'l4' else [(1, 900), (1, 1350), (2, 1350)]
             if slots == 1 and args.mode == 'l4':
                 profiles = [(1, 1200), (1, 1800)]
+            bench_dir = args.work / 'bench'
+            bench_dir.mkdir(parents=True, exist_ok=True)
             data = (wf.strings, wf.dlc_tables, wf.mod_tables, wf.official_mem, wf.glossary)
-            return sweep({'MODEL': args.model, 'OUTPUT_DIR': args.work}, data, cli.base_url, args.model, slots, profiles, args.work / 'bench', args.stations, args.general)
+            return sweep(
+                {'workflow': wf, 'client': cli, 'MODEL': args.model, 'OUTPUT_DIR': args.work},
+                data, cli.base_url, args.model, slots, profiles, bench_dir, args.stations, args.general,
+            )
 
     if not stats['stations'] and not stats['individual']:
         print('选定范围没有待译任务。')
@@ -235,6 +245,8 @@ def main(argv=None):
     with backend_client(args) as (cli, _slots):
         wf.main_client = cli
         try:
+            if wf.cfg.dossier_enabled:
+                wf.prepare_dossiers()
             tr = wf.run_translate()
             if wf.cfg.review_enabled:
                 wf.review_client = cli

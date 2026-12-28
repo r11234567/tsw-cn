@@ -821,5 +821,498 @@ class TestV10ArchitectureAcceptance(unittest.TestCase):
             self.assertTrue(wf.storage.mod_state_path.is_file())
 
 
+class TestV10Round3ArchitectureClosure(unittest.TestCase):
+    """Real-execution Round-3 closure tests (no grep-only assertions, zero live GPU required)."""
+
+    def _make_v10_zip(
+        self,
+        zpath: Path,
+        rows: list[tuple[str, str, str, str]],
+        *,
+        include_kb: bool = True,
+        kb_sha_override: str | None = None,
+        schema: int = 2,
+        dlc_selection: dict | None = None,
+        pak_name: str = 'PakA',
+    ) -> dict[str, str]:
+        strings: dict[str, dict] = {}
+        entries = []
+        sids: dict[str, str] = {}
+        for key, src, role, _label in rows:
+            sid = text_sha16(src)
+            sids[key] = sid
+            strings[sid] = {'s': src, 'paks': [pak_name], 'scopes': ['dlc'], 'role': role}
+            entries.append([key, native_hash(src), None, sid])
+        dlc_tables = {
+            f'TS2Prototype/Plugins/DLC/{pak_name}/Content/Localization/{pak_name}/zh/{pak_name}.locres': {
+                'pak': pak_name,
+                'entries': entries,
+            },
+        }
+        mod_tables = {'core_path': 'TS2Prototype/Content/Localization/CSXHeavyHaul/zh/CSXHeavyHaul.locres', 'stock_core': [], 'mods': {}}
+        kb = load_kb(ROOT / 'kb')
+        kb_entries = kb.build_zip_snapshot_entries() if include_kb else []
+        meta = {
+            'schema': schema,
+            'bundle_mode': 'full',
+            'binary_mode': 'none',
+            'dlc_selection': dlc_selection if dlc_selection is not None else {
+                'mode': 'audit_driven',
+                'reuse_official_as_tm': False,
+                'reuse_previous_drive_tm': False,
+                'output_overhaul_to_separate_pak': True,
+            },
+        }
+        if include_kb:
+            meta['kb'] = {
+                'schema_version': 1,
+                'sha256': kb_sha_override if kb_sha_override is not None else kb.sha256,
+                'files': len(kb_entries),
+            }
+        with ZipFile(zpath, 'w', compression=ZIP_DEFLATED) as zf:
+            zf.writestr('meta.json', json.dumps(meta))
+            zf.writestr('strings.json', json.dumps(strings))
+            zf.writestr('dlc_tables.json', json.dumps(dlc_tables))
+            zf.writestr('mod_tables.json', json.dumps(mod_tables))
+            zf.writestr('official_memory.json', '{}')
+            zf.writestr('glossary.json', '{}')
+            zf.writestr('dictionaries.json', '{}')
+            for zname, raw in kb_entries:
+                zf.writestr(zname, raw)
+        return sids
+
+    def test_01_same_run_tag_checkpoint_resume(self):
+        from tswloc.workflow import TranslationWorkflow
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            zpath = root / 'resume.zip'
+            self._make_v10_zip(zpath, [('UI/1', 'Open the passenger doors', 'objective', 's1')])
+            calls = []
+
+            def _mock_main(_sys, user, _opts):
+                calls.append(user)
+                rows = json.loads(user)
+                return json.dumps([{'id': r['id'], 'zh': '打开乘客车门'} for r in rows], ensure_ascii=False)
+
+            cfg = WorkflowConfig(
+                work_root=root / 'ws', input_zip=zpath, run_tag='run-resume',
+                repak_bin=REPAK, review_enabled=False,
+            )
+            wf1 = TranslationWorkflow(cfg, main_client=OpenAICompatClient('http://mock', 'm', transport=_mock_main))
+            r1 = wf1.run_translate()
+            wf1.run_review(r1['plan'])
+            self.assertEqual(r1['remaining'], 0)
+            self.assertEqual(len(calls), 1)
+
+            calls.clear()
+            wf2 = TranslationWorkflow(cfg, main_client=OpenAICompatClient('http://mock', 'm', transport=_mock_main))
+            self.assertEqual(wf2.plan_summary()['individual'], 0)
+            r2 = wf2.run_translate()
+            self.assertEqual(r2['remaining'], 0)
+            self.assertEqual(len(calls), 0)
+            wf2.storage.verify_mandatory_audit_gate(require_file=True)
+
+    def test_02_cross_run_tag_audit_ledger_and_unresolved_isolation(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / 'ws'
+            st_a = RunStorage(ws, run_tag='run-A', input_sha='sha1111111111111')
+            st_b = RunStorage(ws, run_tag='run-B', input_sha='sha1111111111111')
+            self.assertNotEqual(st_a.run_output_dir, st_b.run_output_dir)
+
+            # Exp 1: Run A writes passing empty ledger; Run B MUST reject it
+            st_a.merge_mandatory_audit_state(upserts=[], resolved_keys=[])
+            with self.assertRaises(RuntimeError):
+                st_b.verify_mandatory_audit_gate(require_file=True)
+
+            # Even if Run A's ledger file is copied into Run B's directory, Fail-Closed rejects run mismatch
+            st_b.mandatory_audit_path.write_text(st_a.mandatory_audit_path.read_text(encoding='utf-8'), encoding='utf-8')
+            with self.assertRaisesRegex(RuntimeError, '批次不匹配'):
+                st_b.verify_mandatory_audit_gate(require_file=True)
+            with self.assertRaisesRegex(RuntimeError, '批次不匹配'):
+                st_b.merge_mandatory_audit_state(upserts=[])
+            st_b.mandatory_audit_path.unlink()
+
+            # Exp 2: Run A writes an unresolved item; Run B MUST NOT inherit it
+            st_a.merge_mandatory_audit_state(upserts=[{'key': 'A::1', 'ctx': 'A', 'sid': '1'}])
+            state_b = st_b.merge_mandatory_audit_state(upserts=[])
+            self.assertEqual(state_b['items'], {})
+            self.assertEqual(state_b['unresolved_count'], 0)
+
+            # Mod state boundary respects allow_cross_run
+            st_a.save_mod_state({'mods': {'ModX': {'k': 'v'}}})
+            self.assertEqual(st_b.load_mod_state(allow_cross_run=False), {})
+            self.assertIn('ModX', st_b.load_mod_state(allow_cross_run=True)['mods'])
+
+            # Shared TM isolates runs unless reuse_all_runs=True
+            st_a.append_ai_tm([{'k': 'k1', 'sid': 's1', 'zh': '甲'}])
+            self.assertEqual(st_b.load_ai_tm(reuse_all_runs=False), {})
+            self.assertIn('k1', st_b.load_ai_tm(reuse_all_runs=True))
+
+    def test_03_cross_input_sha_isolation_on_same_run_tag(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / 'ws'
+            st_v1 = RunStorage(ws, run_tag='same-tag', input_sha='1111aaaa2222bbbb')
+            st_v2 = RunStorage(ws, run_tag='same-tag', input_sha='9999cccc8888dddd')
+            st_v1.merge_mandatory_audit_state(upserts=[], resolved_keys=[])
+            st_v1.append_ai_tm([{'k': 'k1', 'sid': 's1', 'zh': '旧输入译文'}])
+            st_v1.append_review_done([{'k': 'r1', 'status': 'ok'}])
+
+            with self.assertRaisesRegex(RuntimeError, '输入包版本不匹配'):
+                st_v2.verify_mandatory_audit_gate(require_file=True)
+            with self.assertRaisesRegex(RuntimeError, '输入包版本不匹配'):
+                st_v2.merge_mandatory_audit_state(upserts=[])
+            self.assertEqual(st_v2.load_ai_tm(reuse_all_runs=False), {})
+            self.assertEqual(st_v2.load_review_done(), {})
+
+    def test_04_studio_bench_v10_end_to_end_no_legacy_keyerror(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import benchmark
+        from tswloc.workflow import TranslationWorkflow
+
+        class _MockHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                payload = json.loads(self.rfile.read(length).decode('utf-8'))
+                rows = json.loads(payload['messages'][1]['content'])
+                content = json.dumps({'rows': [{'id': r['id'], 'zh': '测试译文'} for r in rows]}, ensure_ascii=False)
+                body = json.dumps({'choices': [{'message': {'content': content}}]}).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                return
+
+        srv = ThreadingHTTPServer(('127.0.0.1', 0), _MockHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            url = f'http://127.0.0.1:{srv.server_port}/v1'
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                zpath = root / 'bench.zip'
+                self._make_v10_zip(zpath, [
+                    ('UI/1', 'London Euston', 'general', 'st'),
+                    ('UI/2', 'Proceed to the next signal safely', 'objective', 'g1'),
+                ])
+                cfg = WorkflowConfig(work_root=root / 'ws', input_zip=zpath, run_tag='bench-v10', repak_bin=REPAK)
+                wf = TranslationWorkflow(cfg)
+                cli = OpenAICompatClient(url, 'mock-model')
+                bench_dir = root / 'bench_out'
+                bench_dir.mkdir()
+                data = (wf.strings, wf.dlc_tables, wf.mod_tables, wf.official_mem, wf.glossary)
+                res = benchmark.sweep(
+                    {'workflow': wf, 'client': cli, 'MODEL': 'mock-model', 'OUTPUT_DIR': root / 'ws'},
+                    data, url, 'mock-model', 2, [(1, 1200)], bench_dir, 0, 2,
+                )
+                self.assertEqual(res['model'], 'mock-model')
+                self.assertEqual(res['slots'], 1)
+                self.assertTrue((bench_dir / 'winner.json').is_file())
+                # Calibration MUST NOT pollute live TM
+                self.assertFalse(wf.storage.ai_tm_path.exists())
+                summaries = list(bench_dir.rglob('general-summary.json'))
+                self.assertEqual(len(summaries), 1)
+                self.assertEqual(json.loads(summaries[0].read_text(encoding='utf-8'))['passed'], 2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_05_dossier_plan_and_verify_actually_called_and_injected(self):
+        from tswloc.workflow import TranslationWorkflow
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            zpath = root / 'dossier.zip'
+            self._make_v10_zip(zpath, [('UI/1', 'Depart from Paddington station', 'objective', 's1')], pak_name='GWE')
+            kb = load_kb(ROOT / 'kb')
+            seen_sys: list[str] = []
+
+            def _mock_main(sys_prompt, user_content, _opts):
+                seen_sys.append(sys_prompt)
+                if sys_prompt == kb.render_prompt('dossier_plan'):
+                    return json.dumps({'summary': '大西部铁路主干线', 'terms': {'Paddington': '帕丁顿站'}}, ensure_ascii=False)
+                if sys_prompt == kb.render_prompt('dossier_verify'):
+                    return json.dumps({'verified': True, 'summary': '大西部铁路主干线（已核验）', 'terms': {'Paddington': '帕丁顿站'}, 'notes': '伦敦枢纽'}, ensure_ascii=False)
+                rows = json.loads(user_content)
+                return json.dumps([{'id': r['id'], 'zh': '从帕丁顿站发车'} for r in rows], ensure_ascii=False)
+
+            cfg = WorkflowConfig(
+                work_root=root / 'ws', input_zip=zpath, run_tag='dos-v10',
+                repak_bin=REPAK, dossier_enabled=True, review_enabled=False,
+            )
+            wf = TranslationWorkflow(cfg, main_client=OpenAICompatClient('http://mock', 'm', transport=_mock_main))
+            # No explicit llm_call passed -> MUST default to main_client!
+            dossiers = wf.prepare_dossiers()
+            self.assertTrue(dossiers['GWE']['verified'])
+            self.assertIn(kb.render_prompt('dossier_plan'), seen_sys)
+            self.assertIn(kb.render_prompt('dossier_verify'), seen_sys)
+            self.assertTrue((wf.storage.dossiers_dir / 'GWE.json').is_file())
+
+            seen_sys.clear()
+            wf.run_translate()
+            self.assertTrue(any('大西部铁路主干线（已核验）' in s for s in seen_sys))
+            self.assertTrue(any('Paddington -> 帕丁顿站' in s for s in seen_sys))
+
+    def test_06_unattended_stage_aware_model_switching_and_recovery(self):
+        from tswloc.workflow import TranslationWorkflow
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            zpath = root / 'unattended.zip'
+            self._make_v10_zip(zpath, [('UI/1', 'Release the parking brake', 'objective', 's1')])
+
+            events: list[tuple[str, int | None]] = []
+            recoveries: list[tuple[str, str]] = []
+            state = {'tr_fails': 1, 'rev_fails': 1}
+
+            def _mock_tr(_sys, user, _opts):
+                if state['tr_fails'] > 0:
+                    state['tr_fails'] -= 1
+                    raise RuntimeError('CUDA error: out of memory')
+                rows = json.loads(user)
+                return json.dumps([{'id': r['id'], 'zh': '缓解停放制动'} for r in rows], ensure_ascii=False)
+
+            def _mock_rev(_sys, user, _opts):
+                if state['rev_fails'] > 0:
+                    state['rev_fails'] -= 1
+                    raise RuntimeError('CUDA error: out of memory')
+                rows = json.loads(user)
+                return json.dumps(['OK' for _ in rows], ensure_ascii=False)
+
+            def _ensure(kind: str, slots_override: int | None):
+                events.append((kind, slots_override))
+                if kind == 'review':
+                    return OpenAICompatClient('http://mock', 'r', transport=_mock_rev)
+                return OpenAICompatClient('http://mock', 'm', transport=_mock_tr)
+
+            cfg = WorkflowConfig(
+                work_root=root / 'ws', input_zip=zpath, run_tag='unatt-rec',
+                repak_bin=REPAK, max_workers=4, max_recoveries=2, review_scope='all',
+            )
+            wf = TranslationWorkflow(cfg)
+            res = wf.run_unattended(
+                on_ensure_stage_model=_ensure,
+                on_recover=lambda st, act, _reason: recoveries.append((st, act)),
+            )
+            self.assertEqual(res['pack']['remaining'], 0)
+            # Translate OOM lowers translate slots 4->2; review starts at 4, OOM lowers review slots 4->2
+            self.assertEqual(events, [('translate', 4), ('translate', 2), ('review', 4), ('review', 2)])
+            self.assertEqual(recoveries, [('translate', 'LOWER_SLOTS'), ('review', 'LOWER_SLOTS')])
+
+            # RETRY_SAME restarts the exact failing model with unchanged slots
+            retry_ev: list[tuple[str, int | None]] = []
+            retry_state = {'n': 0}
+
+            def _flaky():
+                retry_state['n'] += 1
+                if retry_state['n'] == 1:
+                    raise RuntimeError('ReadTimeout: temporary upstream timeout')
+                return 'ok'
+
+            ans = wf._run_with_recovery(
+                'translate', 'translate', _flaky,
+                slots_state={'translate': 3, 'review': 2},
+                on_ensure_stage_model=lambda k, s: (retry_ev.append((k, s)), OpenAICompatClient('http://mock', 'm'))[1],
+            )
+            self.assertEqual(ans, 'ok')
+            self.assertEqual(retry_ev, [('translate', 3)])
+
+            # review_only=True path skips translate model and ensures review model directly
+            ev2: list[tuple[str, int | None]] = []
+            wf2 = TranslationWorkflow(cfg)
+            wf2.run_unattended(
+                review_only=True,
+                on_ensure_stage_model=lambda k, s: (ev2.append((k, s)), OpenAICompatClient('http://mock', 'r', transport=lambda _s, u, _o: json.dumps(['OK' for _ in json.loads(u)])))[1],
+            )
+            self.assertEqual(ev2, [('review', 4)])
+
+    def test_07_real_concurrent_batch_execution(self):
+        import threading
+        from tswloc.llm_client import run_parallel_batches
+
+        barrier = threading.Barrier(2, timeout=2.0)
+
+        def _worker(x: int) -> int:
+            # Will time out if batches execute sequentially!
+            barrier.wait()
+            return x * 10
+
+        out = run_parallel_batches([1, 2], _worker, max_workers=2)
+        self.assertEqual(out, [10, 20])
+
+    def test_08_stall_watchdog_triggers_timeout(self):
+        import threading
+        import time
+        from tswloc.llm_client import StallWatchdog, run_parallel_batches
+
+        wd = StallWatchdog(timeout_sec=0.06)
+        stop = threading.Event()
+
+        def _hang(_x: int) -> int:
+            stop.wait(5.0)
+            return 1
+
+        t0 = time.monotonic()
+        try:
+            with self.assertRaisesRegex(TimeoutError, '看门狗熔断'):
+                run_parallel_batches([1, 2], _hang, max_workers=2, watchdog=wd, poll_interval_sec=0.01)
+            self.assertLess(time.monotonic() - t0, 2.0)
+        finally:
+            stop.set()
+
+    def test_09_external_tool_bootstrap_repak_and_llama_server(self):
+        import hashlib
+        import io
+        import tarfile
+        from types import SimpleNamespace
+        from tswloc.llm_client import ensure_llama_server
+        from tswloc.packer import ensure_repak
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Synthetic repak tar.xz
+            buf_xz = io.BytesIO()
+            with tarfile.open(fileobj=buf_xz, mode='w:xz') as tf:
+                payload = b'#!/bin/sh\necho repak 0.2.3\n'
+                ti = tarfile.TarInfo('repak_dir/repak')
+                ti.size = len(payload)
+                tf.addfile(ti, io.BytesIO(payload))
+            xz_bytes = buf_xz.getvalue()
+            xz_sha = hashlib.sha256(xz_bytes).hexdigest()
+
+            calls = {'repak': 0}
+
+            def _fake_get(_url, **_kw):
+                calls['repak'] += 1
+                return SimpleNamespace(content=xz_bytes, raise_for_status=lambda: None)
+
+            with self.assertRaises(ValueError):
+                ensure_repak(root / 'r_bad', preferred='__missing_repak__', http_get=_fake_get, expected_sha256='0' * 64, machine='x86_64')
+            r_bin = ensure_repak(root / 'r_ok', preferred='__missing_repak__', http_get=_fake_get, expected_sha256=xz_sha, machine='x86_64')
+            self.assertTrue(r_bin.is_file())
+            prev_calls = calls['repak']
+            r_bin2 = ensure_repak(root / 'r_ok', preferred='__missing_repak__', http_get=_fake_get, expected_sha256=xz_sha, machine='x86_64')
+            self.assertEqual(r_bin, r_bin2)
+            self.assertEqual(calls['repak'], prev_calls)  # cached reuse!
+
+            # 2. Synthetic llama-server tar.gz
+            buf_gz = io.BytesIO()
+            with tarfile.open(fileobj=buf_gz, mode='w:gz') as tf:
+                b1 = b'FAKE_LLAMA_SERVER'
+                t1 = tarfile.TarInfo('bin/llama-server')
+                t1.size = len(b1)
+                tf.addfile(t1, io.BytesIO(b1))
+                b2 = b'FAKE_SO'
+                t2 = tarfile.TarInfo('bin/libtest.so')
+                t2.size = len(b2)
+                tf.addfile(t2, io.BytesIO(b2))
+            gz_bytes = buf_gz.getvalue()
+            gz_sha = hashlib.sha256(gz_bytes).hexdigest()
+            dl_calls = {'llama': 0}
+
+            def _dl(_url, dst: Path):
+                dl_calls['llama'] += 1
+                dst.write_bytes(gz_bytes)
+
+            with self.assertRaises(ValueError):
+                ensure_llama_server(
+                    root / 'l_bad', preferred='__missing_llama__', release='test',
+                    artifacts={'a.tar.gz': 'f' * 64}, downloader=_dl, machine='x86_64',
+                )
+            self.assertFalse((root / 'l_bad' / 'a.tar.gz').exists())  # corrupt file deleted!
+
+            l_bin, env_extra = ensure_llama_server(
+                root / 'l_ok', preferred='__missing_llama__', release='test',
+                artifacts={'a.tar.gz': gz_sha}, downloader=_dl, machine='x86_64',
+            )
+            self.assertTrue(l_bin.is_file())
+            self.assertIn('LD_LIBRARY_PATH', env_extra)
+            prev_dl = dl_calls['llama']
+            l_bin2, _ = ensure_llama_server(
+                root / 'l_ok', preferred='__missing_llama__', release='test',
+                artifacts={'a.tar.gz': gz_sha}, downloader=_dl, machine='x86_64',
+            )
+            self.assertEqual(l_bin, l_bin2)
+            self.assertEqual(dl_calls['llama'], prev_dl)  # cached reuse!
+
+    def test_10_config_precedence_and_provenance(self):
+        from tswloc.workflow import TranslationWorkflow
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            zpath = root / 'prec.zip'
+            self._make_v10_zip(
+                zpath,
+                [('UI/1', 'Confirm route selection', 'objective', 's1')],
+                dlc_selection={
+                    'reuse_previous_drive_tm': True,
+                    'output_overhaul_to_separate_pak': False,
+                },
+            )
+            # reuse_drive_tm=None -> zip_policy (True); reuse_official_tm=None -> kb_policy (False);
+            # separate_overhaul_pak=True -> user (True overrides zip False!)
+            cfg = WorkflowConfig(
+                work_root=root / 'ws', input_zip=zpath, run_tag='prec-v10',
+                repak_bin=REPAK, reuse_drive_tm=None, reuse_official_tm=None,
+                separate_overhaul_pak=True, review_enabled=False,
+            )
+            wf = TranslationWorkflow(
+                cfg,
+                main_client=OpenAICompatClient('http://mock', 'm', transport=lambda _s, u, _o: json.dumps([{'id': r['id'], 'zh': '确认线路选择'} for r in json.loads(u)], ensure_ascii=False)),
+            )
+            self.assertEqual(wf.effective_config['reuse_drive_tm'], {'value': True, 'source': 'zip_policy'})
+            self.assertEqual(wf.effective_config['reuse_official_tm'], {'value': False, 'source': 'kb_policy'})
+            self.assertEqual(wf.effective_config['separate_overhaul_pak'], {'value': True, 'source': 'user'})
+            tr = wf.run_translate()
+            wf.run_review(tr['plan'])
+            pack_res = wf.run_pack(tr['plan'])
+            summary_txt = (pack_res['release_dir'] / 'RUN_SUMMARY.md').read_text(encoding='utf-8')
+            self.assertIn("config.reuse_drive_tm=True (source=zip_policy)", summary_txt)
+            self.assertIn("config.reuse_official_tm=False (source=kb_policy)", summary_txt)
+            self.assertIn("config.separate_overhaul_pak=True (source=user)", summary_txt)
+
+    def test_11_input_zip_compatibility_and_kb_tamper_detection(self):
+        from tswloc.workflow import TranslationWorkflow
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            z_native = root / 'native.zip'
+            z_legacy = root / 'legacy.zip'
+            z_tamper = root / 'tamper.zip'
+            z_badver = root / 'badver.zip'
+            rows = [('UI/1', 'Start engine', 'objective', 's1')]
+            self._make_v10_zip(z_native, rows, include_kb=True)
+            self._make_v10_zip(z_legacy, rows, include_kb=False)
+            self._make_v10_zip(z_tamper, rows, include_kb=True, kb_sha_override='0' * 64)
+            self._make_v10_zip(z_badver, rows, include_kb=False, schema=99)
+
+            self.assertEqual(TranslationWorkflow(WorkflowConfig(work_root=root / 'w1', input_zip=z_native, run_tag='t1', repak_bin=REPAK)).input_compatibility, 'v10_native')
+            self.assertEqual(TranslationWorkflow(WorkflowConfig(work_root=root / 'w2', input_zip=z_legacy, run_tag='t2', repak_bin=REPAK)).input_compatibility, 'legacy_compat')
+            with self.assertRaisesRegex(RuntimeError, '校验不匹配'):
+                TranslationWorkflow(WorkflowConfig(work_root=root / 'w3', input_zip=z_tamper, run_tag='t3', repak_bin=REPAK))
+            with self.assertRaisesRegex(ValueError, '不兼容的输入 ZIP schema'):
+                TranslationWorkflow(WorkflowConfig(work_root=root / 'w4', input_zip=z_badver, run_tag='t4', repak_bin=REPAK))
+
+    def test_12_score_golden_defaults_to_v10_kb_not_legacy_runtime(self):
+        from unittest import mock
+        from eval import score_golden
+
+        kb = load_kb(ROOT / 'kb')
+        orig_read_text = Path.read_text
+
+        def _guarded_read_text(self_path: Path, *args, **kwargs):
+            if 'colab_runtime.py' in str(self_path):
+                raise AssertionError(f'Default score_golden must NOT read legacy runtime: {self_path}')
+            return orig_read_text(self_path, *args, **kwargs)
+
+        with mock.patch.object(Path, 'read_text', _guarded_read_text):
+            helpers = score_golden.load_prod_runtime_helpers()
+            core, suffixes = score_golden.load_prod_role_prompts()
+            matcher = score_golden.build_prod_matcher_for('uk', 'TestPak', helpers=helpers)
+            self.assertEqual(helpers.get('mode'), 'v10_kb')
+            self.assertEqual(core, kb.render_prompt('core_rules'))
+            self.assertIn('cab_ui', suffixes)
+            self.assertTrue(callable(matcher))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -4,19 +4,75 @@ Layer 4 (L4): may import only L1-L3 (`locres`, `text_utils`, `rules_engine`, `st
 """
 from __future__ import annotations
 
+import hashlib
+import io
 import json
+import platform
 import shutil
 import subprocess
+import tarfile
 import tempfile
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Callable
+
+import requests
 
 from .locres import build_locmeta_bytes, read as read_locres, save as save_locres
 from .rules_engine import RulesEngine
 from .storage import RunStorage, can_prune_stale
 from .text_utils import check_table_term_consistency, is_translatable, normalize_zh_punctuation
+
+REPAK_LINUX_URL = 'https://github.com/trumank/repak/releases/download/v0.2.3/repak_cli-x86_64-unknown-linux-gnu.tar.xz'
+REPAK_LINUX_SHA256 = '933bdb8e26f34e8fd70ea50201efca39df041de58aa83b1cd6eb83da124a2046'
+
+
+def ensure_repak(
+    cache_dir: Path | str,
+    *,
+    preferred: Path | str | None = None,
+    http_get: Callable[..., Any] | None = None,
+    expected_sha256: str = REPAK_LINUX_SHA256,
+    machine: str | None = None,
+) -> Path:
+    """Locate or bootstrap `repak` CLI with strict SHA-256 verification and `--version` self-check."""
+    if preferred:
+        pref_p = Path(preferred)
+        if pref_p.is_file():
+            return pref_p
+        if found_pref := shutil.which(str(preferred)):
+            return Path(found_pref)
+    if installed := shutil.which('repak'):
+        return Path(installed)
+    cache_path = Path(cache_dir)
+    cache_path.mkdir(parents=True, exist_ok=True)
+    ready = cache_path / 'repak'
+    if ready.is_file():
+        return ready
+    arch = (machine or platform.machine()).lower()
+    if http_get is None and arch not in ('x86_64', 'amd64'):
+        raise RuntimeError(f'自动下载 repak 需要 x86-64 Linux 环境，当前架构: {arch}')
+    getter = http_get or requests.get
+    resp = getter(REPAK_LINUX_URL, timeout=(10, 120))
+    resp.raise_for_status()
+    data = resp.content
+    actual_sha = hashlib.sha256(data).hexdigest()
+    if actual_sha != expected_sha256:
+        raise ValueError(f'repak 下载校验失败: expected={expected_sha256[:12]} actual={actual_sha[:12]}')
+    with tempfile.TemporaryDirectory(dir=cache_path) as tmp:
+        target = Path(tmp) / 'repak'
+        with tarfile.open(fileobj=io.BytesIO(data), mode='r:xz') as tf:
+            member = next(m for m in tf if m.isfile() and m.name.split('/')[-1] == 'repak')
+            extracted = tf.extractfile(member)
+            if extracted is None:
+                raise RuntimeError('repak 压缩包缺少可执行文件')
+            target.write_bytes(extracted.read())
+        target.chmod(0o755)
+        if http_get is None:
+            subprocess.run([str(target), '--version'], check=True)
+        target.replace(ready)
+    return ready
 
 MOD_PLUGIN_NAME = 'TSW7ZHMods'
 MOD_LOCRES_ZH = f'TS2Prototype/Plugins/DLC/{MOD_PLUGIN_NAME}/Content/Localization/{MOD_PLUGIN_NAME}/zh/{MOD_PLUGIN_NAME}.locres'

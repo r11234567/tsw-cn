@@ -98,8 +98,49 @@ def evaluate_dataset(
     return results, summary
 
 
-def load_prod_runtime_helpers() -> dict:
-    """Extract production role prompts, tiered dictionary loader, and build_term_matcher from colab_runtime.py without executing top-level code."""
+def load_v10_prod_helpers(kb_dir: Path | None = None) -> dict:
+    """Load V10 production prompts, stopwords, and tiered dictionaries from kb/ + tswloc (no legacy runtime)."""
+    from tswloc.kb_loader import load_kb
+    from tswloc.rules_engine import RulesEngine
+
+    kb = load_kb(kb_dir=kb_dir or (ROOT / 'kb'))
+    engine = RulesEngine(kb)
+    raw_dicts = kb.load_raw_dictionaries(repo_root=ROOT)
+    role_suffixes = {
+        k[len('roles/'):]: v
+        for k, v in kb.prompts.items()
+        if k.startswith('roles/')
+    }
+
+    def _build_matcher(compiled):
+        def _match(src: str) -> dict[str, str]:
+            out: dict[str, str] = {}
+            for pat, en, zh in compiled:
+                if pat.search(src):
+                    out[en] = zh
+            return out
+        return _match
+
+    return {
+        'mode': 'v10_kb',
+        '_KB': kb,
+        '_RULES': engine,
+        '_ROLE_PROMPT_CORE': kb.render_prompt('core_rules'),
+        'ROLE_PROMPT_SUFFIXES': role_suffixes,
+        '_PROMPT_TERM_STOPWORDS': engine.prompt_stopwords,
+        'load_tiered_dictionaries': lambda zip_dicts=None, drive_dir=None: {
+            'L1': dict(raw_dicts.get('L1') or {}),
+            'L2': dict(raw_dicts.get('L2') or {}),
+            'L3': dict(raw_dicts.get('L3') or {}),
+        },
+        'build_term_matcher': _build_matcher,
+    }
+
+
+def load_prod_runtime_helpers(*, legacy_v9: bool = False) -> dict:
+    """Load production helpers (defaults to V10 kb/ + tswloc; pass legacy_v9=True only for V9.4 comparison)."""
+    if not legacy_v9:
+        return load_v10_prod_helpers()
     src = (ROOT / 'archive_legacy' / 'colab_runtime.py').read_text(encoding='utf-8')
     tree = ast.parse(src)
     ns: dict = {'re': re, 'json': json, 'Path': Path, 'ZIP_DICTIONARIES': {}, 'DICTIONARIES_DIR': ROOT / 'dictionaries'}
@@ -118,9 +159,9 @@ def load_prod_runtime_helpers() -> dict:
     return ns
 
 
-def load_prod_role_prompts() -> tuple[str, dict[str, str]]:
-    """Extract production _ROLE_PROMPT_CORE and ROLE_PROMPT_SUFFIXES directly from colab_runtime.py without executing it."""
-    ns = load_prod_runtime_helpers()
+def load_prod_role_prompts(*, legacy_v9: bool = False) -> tuple[str, dict[str, str]]:
+    """Return (core_prompt, role_suffixes) from V10 kb/ by default, or legacy V9.4 when legacy_v9=True."""
+    ns = load_prod_runtime_helpers(legacy_v9=legacy_v9)
     return ns['_ROLE_PROMPT_CORE'], ns['ROLE_PROMPT_SUFFIXES']
 
 
@@ -145,11 +186,11 @@ def build_prod_matcher_for(region: str, pak: str = '', helpers: dict | None = No
     return ns['build_term_matcher'](compiled)
 
 
-def translate_online(items: list[dict], endpoint: str, model: str, api_key: str = '') -> dict[str, str]:
+def translate_online(items: list[dict], endpoint: str, model: str, api_key: str = '', *, legacy_v9: bool = False) -> dict[str, str]:
     import reference_pass
 
     url = endpoint.rstrip('/') + '/v1/chat/completions'
-    helpers = load_prod_runtime_helpers()
+    helpers = load_prod_runtime_helpers(legacy_v9=legacy_v9)
     core_prompt = helpers['_ROLE_PROMPT_CORE']
     role_suffixes = helpers['ROLE_PROMPT_SUFFIXES']
     matcher_cache: dict[tuple[str, str], object] = {}
@@ -251,6 +292,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument('--api-key', default='')
     ap.add_argument('--out', type=Path, default=None, help='Optional JSONL output path for online predictions')
     ap.add_argument('--check-glossary', action='store_true')
+    ap.add_argument('--legacy-v9', action='store_true', help='Evaluate using archived V9.4 prompts for historical comparison')
     ap.add_argument('--strict', action='store_true', help='Exit non-zero if any item fails')
     args = ap.parse_args(argv)
 
@@ -259,7 +301,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == 'online':
         if not args.endpoint:
             raise SystemExit('--endpoint is required when --mode online')
-        preds = translate_online(items, args.endpoint, args.model, args.api_key)
+        preds = translate_online(items, args.endpoint, args.model, args.api_key, legacy_v9=args.legacy_v9)
         if args.out:
             args.out.parent.mkdir(parents=True, exist_ok=True)
             with args.out.open('w', encoding='utf-8') as f:

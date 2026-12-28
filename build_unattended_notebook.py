@@ -26,9 +26,10 @@ SCOPE = 'all'
 INPUT_ZIP = 'TSW7-Full-Input.zip'
 RUN_TAG = 'studio-v10-clean-Q5_K_M'
 
-REUSE_DRIVE_TM = False
-REUSE_OFFICIAL_TM = False
+REUSE_DRIVE_TM = None
+REUSE_OFFICIAL_TM = None
 USE_GLOSSARY_EXACT = True
+DOSSIER_ENABLED = False
 REVIEW_ONLY = False
 AI_REVIEW_ENABLED = True
 AI_REVIEW_SCOPE = 'risky'
@@ -77,15 +78,22 @@ EFFECTIVE_MAIN_MODEL = GPU_PROFILE['main_model']
 EFFECTIVE_REVIEW_MODEL = GPU_PROFILE['review_model']
 _FORCED_SLOTS = GPU_PROFILE['slots']
 
+ensure_python_dep('huggingface_hub')
+_repak_path = ensure_repak(LOCAL_CACHE, preferred=REPAK_BIN)
+_llama_bin, _llama_env = (
+    ensure_llama_server(LOCAL_CACHE, preferred=LLAMA_SERVER_BIN)
+    if IN_COLAB else (Path(shutil.which(LLAMA_SERVER_BIN) or LLAMA_SERVER_BIN), {})
+)
 CFG = WorkflowConfig(
     work_root=WORK_ROOT,
     input_zip=INPUT_FILE,
     run_tag=RUN_TAG,
-    repak_bin=Path(shutil.which(REPAK_BIN) or REPAK_BIN),
+    repak_bin=_repak_path,
     scope=SCOPE,
     reuse_drive_tm=REUSE_DRIVE_TM,
     reuse_official_tm=REUSE_OFFICIAL_TM,
     use_glossary_exact=USE_GLOSSARY_EXACT,
+    dossier_enabled=DOSSIER_ENABLED,
     review_enabled=AI_REVIEW_ENABLED,
     review_scope=AI_REVIEW_SCOPE,
     review_tiered=AI_REVIEW_TIERED,
@@ -99,13 +107,16 @@ CFG = WorkflowConfig(
     max_heal_rounds=UNATTENDED_MAX_HEAL_ROUNDS,
     max_recoveries=UNATTENDED_MAX_RECOVERIES,
     stubborn_fallback_max=UNATTENDED_STUBBORN_FALLBACK_MAX,
+    max_workers=_FORCED_SLOTS,
     release_prefix=UNATTENDED_RELEASE_PREFIX,
 )
 WF = TranslationWorkflow(CFG)
 SERVER_MGR = LlamaServerManager(
-    binary=LLAMA_SERVER_BIN,
+    binary=_llama_bin,
     cache_dir=LOCAL_CACHE,
     drive_models_dir=(WORK_ROOT / 'models') if SAVE_TO_DRIVE else None,
+    env_extra=_llama_env,
+    auto_bootstrap=IN_COLAB,
 )
 if not REVIEW_ONLY:
     WF.main_client = SERVER_MGR.start(
@@ -115,6 +126,8 @@ if not REVIEW_ONLY:
         ctx_per_slot=GPU_PROFILE['ctx_per_slot'],
         reasoning_effort='off',
     )
+    if DOSSIER_ENABLED:
+        WF.prepare_dossiers()
     print('试译预览:', len(WF.preview(max_rows=6)))
 print(f'无人值守初始化完成 | GPU={GPU_NAME} | kb_sha256={WF.kb.sha256[:12]} | plan={WF.plan_summary()}')
 ''').strip()
@@ -122,33 +135,35 @@ print(f'无人值守初始化完成 | GPU={GPU_NAME} | kb_sha256={WF.kb.sha256[:
 UNATTENDED_CELL2 = dedent('''
 import os
 
-def _switch_to_review():
+def _ensure_stage_model(model_kind: str, slots_override: int | None = None):
+    if model_kind == 'review':
+        if not AI_REVIEW_ENABLED:
+            return WF.main_client
+        target_model = EFFECTIVE_REVIEW_MODEL
+        target_slots = int(slots_override or GPU_PROFILE['review_slots'])
+        effort, budget = 'low', 512
+        quant = None
+    else:
+        target_model = EFFECTIVE_MAIN_MODEL
+        target_slots = int(slots_override or _FORCED_SLOTS)
+        effort, budget = 'off', 0
+        quant = L4_QUANT if 'qwen3.8' in target_model else None
+
+    if SERVER_MGR.active_model == target_model and SERVER_MGR.active_slots == target_slots and SERVER_MGR.proc is not None and SERVER_MGR.proc.poll() is None:
+        return WF.review_client if model_kind == 'review' else WF.main_client
     SERVER_MGR.stop()
+    time.sleep(2)
     return SERVER_MGR.start(
-        EFFECTIVE_REVIEW_MODEL,
-        slots=GPU_PROFILE['review_slots'],
+        target_model,
+        quant=quant,
+        slots=target_slots,
         ctx_per_slot=GPU_PROFILE['ctx_per_slot'],
-        reasoning_effort='low',
-        reasoning_budget=512,
+        reasoning_effort=effort,
+        reasoning_budget=budget,
     )
 
-def _on_recover(action: str, reason: str):
-    global _FORCED_SLOTS
-    print(f'[自动恢复] action={action} reason={reason}', flush=True)
-    if action == 'LOWER_SLOTS':
-        _FORCED_SLOTS = max(1, _FORCED_SLOTS // 2)
-        SERVER_MGR.stop()
-        if not REVIEW_ONLY:
-            WF.main_client = SERVER_MGR.start(
-                EFFECTIVE_MAIN_MODEL,
-                quant=L4_QUANT if 'qwen3.8' in EFFECTIVE_MAIN_MODEL else None,
-                slots=_FORCED_SLOTS,
-                ctx_per_slot=GPU_PROFILE['ctx_per_slot'],
-                reasoning_effort='off',
-            )
-    elif action == 'RETRY_SAME':
-        SERVER_MGR.stop()
-        time.sleep(10)
+def _on_recover(stage_name: str, action: str, reason: str):
+    print(f'[自动恢复] stage={stage_name} action={action} reason={reason}', flush=True)
 
 def _on_finalize(hard_err):
     try:
@@ -175,7 +190,7 @@ def _on_finalize(hard_err):
 
 RESULT = WF.run_unattended(
     review_only=REVIEW_ONLY,
-    on_switch_to_review=_switch_to_review if AI_REVIEW_ENABLED else None,
+    on_ensure_stage_model=_ensure_stage_model,
     on_recover=_on_recover,
     on_finalize=_on_finalize,
 )

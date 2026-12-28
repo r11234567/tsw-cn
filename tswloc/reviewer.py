@@ -9,7 +9,7 @@ import re
 from typing import Any
 
 from .kb_loader import KnowledgeBase
-from .llm_client import OpenAICompatClient
+from .llm_client import OpenAICompatClient, StallWatchdog, is_fatal_backend_error, run_parallel_batches
 from .rules_engine import RulesEngine
 from .storage import RunStorage
 from .text_utils import (
@@ -81,7 +81,6 @@ def partition_review_tiers(
     min_chars: int = 80,
     min_words: int = 12,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Split review candidates into Tier 0 (short, no-thinking fast review) and Tier 1 (medium/long, low-thinking)."""
     tier0: list[dict[str, Any]] = []
     tier1: list[dict[str, Any]] = []
     for c in candidates:
@@ -108,8 +107,9 @@ def run_review_stage(
     tier1_min_chars: int = 80,
     tier1_min_words: int = 12,
     low_conf_stations: set[str] | None = None,
+    max_workers: int = 1,
+    watchdog: StallWatchdog | None = None,
 ) -> dict[str, Any]:
-    """Run Tier0/Tier1 critic review with unified writeback gate and mandatory ledger."""
     candidates = select_review_candidates(
         plan, rules=rules, storage=storage, scope=scope, low_conf_stations=low_conf_stations,
     )
@@ -133,8 +133,9 @@ def run_review_stage(
         if not tier_items:
             continue
         sys_prompt = kb.render_prompt(prompt_name)
-        for i in range(0, len(tier_items), max(1, batch_rows)):
-            chunk = tier_items[i:i + max(1, batch_rows)]
+        chunks = [tier_items[i:i + max(1, batch_rows)] for i in range(0, len(tier_items), max(1, batch_rows))]
+
+        def _work(chunk: list[dict[str, Any]]):
             req_payload = [{'id': c['sid'], 'src': c['source'], 'zh': c['zh'], 'reasons': c['reasons'], 'terms': c.get('terms') or {}} for c in chunk]
             try:
                 raw = client.complete(sys_prompt, json.dumps(req_payload, ensure_ascii=False), temperature=0.2)
@@ -143,7 +144,14 @@ def run_review_stage(
                     parsed = parsed['rows']
                 if not isinstance(parsed, list) or len(parsed) != len(chunk):
                     raise ValueError('review_response_length_mismatch')
+                return chunk, parsed, None
             except Exception as exc:
+                if is_fatal_backend_error(exc):
+                    raise
+                return chunk, None, exc
+
+        for chunk, parsed, exc in run_parallel_batches(chunks, _work, max_workers=max_workers, watchdog=watchdog):
+            if exc is not None:
                 for c in chunk:
                     if c['is_mandatory']:
                         upserts.append({'key': f"{c['pak']}::{c['sid']}", 'ctx': c['pak'], 'sid': c['sid'], 'status': 'review_error', 'error': str(exc)})
@@ -233,8 +241,9 @@ def run_arbiter_stage(
     client: OpenAICompatClient,
     stage_proposals: bool = True,
     batch_rows: int = 4,
+    max_workers: int = 1,
+    watchdog: StallWatchdog | None = None,
 ) -> dict[str, Any]:
-    """Independent Stage-A screener + Stage-B medium-thinking arbiter using kb/prompts/arbiter.md."""
     flagged = rules.detect_suspicious_review_changes(changes)
     if not flagged:
         storage.write_arbiter_csv([])
@@ -253,8 +262,9 @@ def run_arbiter_stage(
     done_rows: list[dict[str, Any]] = []
 
     todo = [f for f in flagged if f"{f['sid']}::{text_sha16(str(f.get('new_zh') or ''))}" not in arb_done]
-    for i in range(0, len(todo), max(1, batch_rows)):
-        chunk = todo[i:i + max(1, batch_rows)]
+    chunks = [todo[i:i + max(1, batch_rows)] for i in range(0, len(todo), max(1, batch_rows))]
+
+    def _work(chunk: list[dict[str, Any]]):
         payload = [
             {'id': f['sid'], 'ctx': f.get('ctx', ''), 'src': f['source'], 'old': f['old_zh'], 'cur': f['new_zh'], 'flags': f.get('flags', [])}
             for f in chunk
@@ -266,7 +276,14 @@ def run_arbiter_stage(
                 parsed = parsed['rows']
             if not isinstance(parsed, list) or len(parsed) != len(chunk):
                 raise ValueError('arbiter_response_length_mismatch')
+            return chunk, parsed, None
         except Exception as exc:
+            if is_fatal_backend_error(exc):
+                raise
+            return chunk, None, exc
+
+    for chunk, parsed, exc in run_parallel_batches(chunks, _work, max_workers=max_workers, watchdog=watchdog):
+        if exc is not None:
             for f in chunk:
                 storage.append_failure_event('arbiter_batch', str(exc), {'sid': f['sid']})
             continue
@@ -292,7 +309,6 @@ def run_arbiter_stage(
             final_zh = old_zh
             if verdict == 'KEEP_OLD':
                 counts['KEEP_OLD'] += 1
-                final_zh = old_zh
             else:
                 target_zh = new_zh if verdict == 'ACCEPT_NEW' else cand_zh
                 dec, reason = rules.evaluate_writeback(f['source'], old_zh, target_zh, pak_name=ctx, stage_semantic=stage_proposals)
@@ -386,8 +402,9 @@ def run_polish_stage(
     min_words: int = 12,
     general_min_chars: int = 140,
     general_min_words: int = 22,
+    max_workers: int = 1,
+    watchdog: StallWatchdog | None = None,
 ) -> dict[str, Any]:
-    """Optional Pass-2b long-prose anti-translationese polish using kb/prompts/polish.md."""
     candidates = select_long_prose_polish_candidates(
         plan, storage=storage,
         min_chars=min_chars, min_words=min_words,
@@ -406,8 +423,9 @@ def run_polish_stage(
     direct = 0
     staged = 0
 
-    for i in range(0, len(candidates), max(1, batch_rows)):
-        chunk = candidates[i:i + max(1, batch_rows)]
+    chunks = [candidates[i:i + max(1, batch_rows)] for i in range(0, len(candidates), max(1, batch_rows))]
+
+    def _work(chunk: list[dict[str, Any]]):
         payload = [{'id': c['sid'], 'role': c['role'], 'src': c['source'], 'zh': c['zh']} for c in chunk]
         try:
             raw = client.complete(sys_prompt, json.dumps(payload, ensure_ascii=False), temperature=0.35)
@@ -416,7 +434,14 @@ def run_polish_stage(
                 parsed = parsed['rows']
             if not isinstance(parsed, list) or len(parsed) != len(chunk):
                 raise ValueError('polish_response_length_mismatch')
+            return chunk, parsed, None
         except Exception as exc:
+            if is_fatal_backend_error(exc):
+                raise
+            return chunk, None, exc
+
+    for chunk, parsed, exc in run_parallel_batches(chunks, _work, max_workers=max_workers, watchdog=watchdog):
+        if exc is not None:
             for c in chunk:
                 storage.append_failure_event('polish_batch', str(exc), {'sid': c['sid']})
             continue
@@ -477,13 +502,15 @@ def run_review_and_arbiter(
     arbiter_batch_rows: int = 4,
     polish_batch_rows: int = 4,
     low_conf_stations: set[str] | None = None,
+    max_workers: int = 1,
+    watchdog: StallWatchdog | None = None,
 ) -> dict[str, Any]:
-    """Run critic (Tier0/Tier1) -> Stage-A/B independent arbiter -> optional Pass-2b long-prose polish."""
     rev = run_review_stage(
         plan, kb=kb, rules=rules, storage=storage, client=client,
         scope=scope, tiered=tiered, fast_review=fast_review,
         stage_proposals=stage_proposals, batch_rows=batch_rows,
         low_conf_stations=low_conf_stations,
+        max_workers=max_workers, watchdog=watchdog,
     )
     arb = {'flagged': 0, 'accepted': 0, 'reverted': 0, 'rewritten': 0, 'staged': 0}
     if arbiter_enabled and rev.get('changes'):
@@ -491,6 +518,7 @@ def run_review_and_arbiter(
             plan, rev['changes'], kb=kb, rules=rules, storage=storage,
             client=arbiter_client or client,
             stage_proposals=stage_proposals, batch_rows=arbiter_batch_rows,
+            max_workers=max_workers, watchdog=watchdog,
         )
     pol = {'polished': 0, 'direct': 0, 'staged': 0}
     if polish_enabled:
@@ -498,6 +526,7 @@ def run_review_and_arbiter(
             plan, kb=kb, rules=rules, storage=storage,
             client=polish_client or arbiter_client or client,
             stage_proposals=stage_proposals, batch_rows=polish_batch_rows,
+            max_workers=max_workers, watchdog=watchdog,
         )
     return {
         'reviewed': rev['reviewed'],

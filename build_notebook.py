@@ -114,7 +114,14 @@ def bundle_tswloc_modules() -> str:
         return pkg
 
     _install_tswloc_bundle()
-    from tswloc.llm_client import LlamaServerManager, OpenAICompatClient, detect_gpu_tier
+    from tswloc.llm_client import (
+        LlamaServerManager,
+        OpenAICompatClient,
+        detect_gpu_tier,
+        ensure_llama_server,
+        ensure_python_dep,
+    )
+    from tswloc.packer import ensure_repak
     from tswloc.workflow import TranslationWorkflow, WorkflowConfig
     print('已加载自包含 tswloc v10 核心包（12 模块 / 5 层 DAG）')
     ''').strip()
@@ -130,9 +137,9 @@ SCOPE = 'all'                  # 'all' | 'dlc' | 'mods'
 INPUT_ZIP = 'AUTO_LATEST'      # 'AUTO_LATEST' 或具体文件名，如 'TSW7-Full-Input.zip'
 RUN_TAG = 'studio-v10-clean-Q5_K_M'
 
-# --- 缓存隔离与策略（默认继承输入包内嵌 kb/policies/dlc_selection.json） ---
-REUSE_DRIVE_TM = False
-REUSE_OFFICIAL_TM = False
+# --- 缓存隔离与策略（None 表示严格继承输入包内嵌 kb/policies/dlc_selection.json） ---
+REUSE_DRIVE_TM = None
+REUSE_OFFICIAL_TM = None
 USE_GLOSSARY_EXACT = True
 FORCE_RETRANSLATE_PAKS = []    # 可填 ['ALL'] 或包名列表
 CANARY_PAKS = []               # 金丝雀验证包（优先于 PILOT_PAKS）
@@ -210,7 +217,12 @@ GPU_NAME, GPU_PROFILE = detect_gpu_tier(GPU_TIER)
 EFFECTIVE_MAIN_MODEL = MAIN_MODEL or GPU_PROFILE['main_model']
 EFFECTIVE_REVIEW_MODEL = REVIEW_MODEL or GPU_PROFILE['review_model']
 
-_repak_path = Path(shutil.which(REPAK_BIN) or REPAK_BIN)
+ensure_python_dep('huggingface_hub')
+_repak_path = ensure_repak(LOCAL_CACHE, preferred=REPAK_BIN)
+_llama_bin, _llama_env = (
+    ensure_llama_server(LOCAL_CACHE, preferred=LLAMA_SERVER_BIN)
+    if IN_COLAB else (Path(shutil.which(LLAMA_SERVER_BIN) or LLAMA_SERVER_BIN), {})
+)
 CFG = WorkflowConfig(
     work_root=WORK_ROOT,
     input_zip=INPUT_FILE,
@@ -243,13 +255,16 @@ CFG = WorkflowConfig(
     review_batch_rows=AI_REVIEW_BATCH_ROWS,
     arbiter_batch_rows=AI_REVIEW_ARBITER_BATCH_ROWS,
     polish_batch_rows=LONG_PROSE_BATCH_ROWS,
+    max_workers=GPU_PROFILE['slots'],
     dossier_enabled=DOSSIER_ENABLED,
 )
 WF = TranslationWorkflow(CFG)
 SERVER_MGR = LlamaServerManager(
-    binary=LLAMA_SERVER_BIN,
+    binary=_llama_bin,
     cache_dir=LOCAL_CACHE,
     drive_models_dir=(WORK_ROOT / 'models') if SAVE_TO_DRIVE else None,
+    env_extra=_llama_env,
+    auto_bootstrap=IN_COLAB,
 )
 print(f'工作流就绪 | GPU={GPU_NAME} | main={EFFECTIVE_MAIN_MODEL} | review={EFFECTIVE_REVIEW_MODEL}')
 print(f'输入包={INPUT_FILE.name} | kb_sha256={WF.kb.sha256[:12]} | plan={WF.plan_summary()}')

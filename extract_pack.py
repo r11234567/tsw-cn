@@ -1449,6 +1449,25 @@ def main(argv=None):
             'audit_source': dlc_selection_cfg.get('audit_source', '') if audit_driven_mode else '',
             'overhaul_paks': sorted(resolved_overhaul_paks),
             'overhaul_sources': {k: sorted(set(v)) for k, v in overhaul_sources.items()},
+            'overhaul_comparison': {
+                'force_list': sorted(set(overhaul_sources['force_list'])),
+                'threshold_promoted': sorted(set(overhaul_sources['threshold'])),
+                'audit_json': sorted(set(overhaul_sources['audit_json'])),
+                'cli': sorted(set(overhaul_sources['cli'])),
+                'final_union': sorted(resolved_overhaul_paks),
+                'pak_reasons': {
+                    pk: sorted(
+                        src_name
+                        for src_name, pks in overhaul_sources.items()
+                        if pk in pks
+                    )
+                    for pk in sorted(resolved_overhaul_paks)
+                },
+                'diff_vs_force_list': {
+                    'added_beyond_force_list': sorted(resolved_overhaul_paks - set(overhaul_sources['force_list'])),
+                    'in_force_list_not_promoted_by_threshold': sorted(set(overhaul_sources['force_list']) - set(overhaul_sources['threshold'])),
+                },
+            },
             'hold_paks': policy_hold_paks,
             'held_slots': sorted(held_slots),
         },
