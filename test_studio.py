@@ -1799,32 +1799,40 @@ class StudioTests(unittest.TestCase):
             self.assertEqual(r_a3['id'], 3)
             self.assertEqual(build_calls['n'], 2)  # called once per unique key across make_batches + lookups!
 
-            # 3. Curated overrides seeded to library/curated_overrides.json & user-editable + ref precedence in prompt
+            # 3. Curated overrides: default one-way authority (Drive does NOT reverse-override ZIP seed),
+            #    while explicit allow_drive_override=True still allows user-editable Drive overrides + ref precedence in prompt
             self.assertTrue(ns['CURATED_OVERRIDES_PATH'].is_file())
             self.assertIn('ref', ns['SYSTEM_GENERAL'])
             self.assertIn('以英文 src 为准', ns['SYSTEM_GENERAL'])
             saved_curated = json.loads(ns['CURATED_OVERRIDES_PATH'].read_text(encoding='utf-8'))
+            orig_class70_fl = saved_curated.get('Class 70 FL')
             saved_curated['Class 70 FL'] = '用户自定义货运 70 型'
-            saved_curated['Class 70'] = ''  # empty string disables seed override
+            saved_curated['Class 70'] = ''  # empty string disables seed override when allow_drive_override=True
             ns['CURATED_OVERRIDES_PATH'].write_text(json.dumps(saved_curated, ensure_ascii=False), encoding='utf-8')
-            reloaded = ns['load_curated_overrides']()
-            self.assertEqual(reloaded['Class 70 FL'], '用户自定义货运 70 型')
-            self.assertNotIn('Class 70', reloaded)
+            # Default: Drive edit is ignored to prevent stale Drive snapshots from poisoning GitHub baseline
+            reloaded_default = ns['load_curated_overrides']()
+            if orig_class70_fl is not None:
+                self.assertEqual(reloaded_default['Class 70 FL'], orig_class70_fl)
+            self.assertIn('Class 70', reloaded_default)
+            # Explicit opt-in: allow_drive_override=True honors Drive edits
+            reloaded_optin = ns['load_curated_overrides'](allow_drive_override=True)
+            self.assertEqual(reloaded_optin['Class 70 FL'], '用户自定义货运 70 型')
+            self.assertNotIn('Class 70', reloaded_optin)
 
-            # 4. Untouched seed auto-upgrades cleanly when seed changes, while customized file keeps edits
+            # 4. With allow_drive_override=True, untouched seed auto-upgrades cleanly while customized file keeps edits
             auto_dir = root / 'auto_curated'
             auto_dir.mkdir()
             cur_file = auto_dir / 'curated_overrides.json'
-            ns['load_curated_overrides'](drive_path=cur_file, seed_overrides={'A': '旧A', 'B': 'B1'})
-            upgraded = ns['load_curated_overrides'](drive_path=cur_file, seed_overrides={'A': '新A', 'B': 'B1'})
+            ns['load_curated_overrides'](drive_path=cur_file, seed_overrides={'A': '旧A', 'B': 'B1'}, allow_drive_override=True)
+            upgraded = ns['load_curated_overrides'](drive_path=cur_file, seed_overrides={'A': '新A', 'B': 'B1'}, allow_drive_override=True)
             self.assertEqual(upgraded['A'], '新A')
             self.assertEqual(json.loads(cur_file.read_text(encoding='utf-8'))['A'], '新A')
 
-            # User customizes file -> future seed update must NOT overwrite user's edited value for A
+            # User customizes file -> future seed update must NOT overwrite user's edited value for A when allow_drive_override=True
             user_data = json.loads(cur_file.read_text(encoding='utf-8'))
             user_data['A'] = '用户保留A'
             cur_file.write_text(json.dumps(user_data, ensure_ascii=False), encoding='utf-8')
-            kept = ns['load_curated_overrides'](drive_path=cur_file, seed_overrides={'A': '再新A', 'B': 'B2', 'C': '新C'})
+            kept = ns['load_curated_overrides'](drive_path=cur_file, seed_overrides={'A': '再新A', 'B': 'B2', 'C': '新C'}, allow_drive_override=True)
             self.assertEqual(kept['A'], '用户保留A')
             self.assertEqual(kept['C'], '新C')
 
@@ -1963,7 +1971,7 @@ class StudioTests(unittest.TestCase):
             self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['Trafford Park F.L.T.'], '特拉福德公园货运集装箱站')
             self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['Tilbury'], '蒂尔伯里')
             self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['South Yorkshire Jn.'], '南约克郡枢纽')
-            self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['Grampus - Medway Valley Line'], '格兰普斯道砟车 - 梅德韦河谷线')
+            self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['Grampus - Medway Valley Line'], '格兰普斯道砟车—梅德韦河谷线')
             self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['FKA'], 'FKA')
             self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['M.C.T.'], '海运集装箱码头')
             self.assertEqual(ns['BUILTIN_TERM_OVERRIDES']['Southampton M.C.T.'], '南安普敦海运集装箱码头')

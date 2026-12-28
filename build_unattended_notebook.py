@@ -72,14 +72,17 @@ def _log_event(msg: str):
     print(line, flush=True)
 
 
+def _remaining_ids(plan: dict) -> set[str]:
+    out = {sid for sid in plan['selected_sids'] if sid not in plan['resolved_layers']}
+    out.update(plan.get('isolated_extra_unresolved') or ())
+    return out
+
+
 def _count_remaining() -> tuple[int, int, dict]:
     _data = (STRINGS, DLC_TABLES, MOD_TABLES, OFFICIAL_MEM, GLOSSARY)
     plan = compute_work_plan(*_data, reuse_drive_tm=REUSE_DRIVE_TM, run_tag=RUN_TAG, session_id=SESSION_ID)
-    rem = (
-        sum(sid not in plan['resolved_layers'] for sid in plan['selected_sids'])
-        + len(plan['isolated_extra_unresolved'])
-    )
-    return rem, len(plan['selected_sids']), plan
+    rem_ids = _remaining_ids(plan)
+    return len(rem_ids), len(plan['selected_sids']), plan
 
 
 def _capture_snapshot() -> str:
@@ -283,17 +286,23 @@ try:
         _log_event(f'[续审直通] REVIEW_ONLY=True，跳过一译与补漏（当前待补 {rem_ro:,} / {total_ro:,}），直接进入二审与打包。')
     else:
         for heal_round in range(1, UNATTENDED_MAX_HEAL_ROUNDS + 1):
-            rem_before, total_sel, _ = _count_remaining()
+            rem_before, total_sel, plan_before = _count_remaining()
+            rem_ids_before = _remaining_ids(plan_before)
             _log_event(f'[一译/补漏 第 {heal_round}/{UNATTENDED_MAX_HEAL_ROUNDS} 轮] 当前待译/待补 {rem_before:,} / {total_sel:,}')
             if rem_before == 0:
-                _log_event('[一译完成] 待补已清零，直接进入二审与长段润色。')
+                _log_event('[一译完成] 待补已清零，直接进入二审。')
                 break
             _run_stage_with_recovery(f'translate_round_{heal_round}', _do_translate_pass)
             flush_jsonl_tm()
-            rem_after, total_sel, _ = _count_remaining()
+            rem_after, total_sel, plan_after = _count_remaining()
+            rem_ids_after = _remaining_ids(plan_after)
             _log_event(f'[一译/补漏 第 {heal_round} 轮结束] 剩余待补 {rem_after:,} / {total_sel:,}')
             if rem_after == 0:
                 _log_event('[一译完成] 所有条目已全部补齐。')
+                break
+            if rem_ids_after == rem_ids_before:
+                confirmed_stubborn = True
+                _log_event(f'[顽固早停] 本轮对完全相同的 {rem_after:,} 条零进展，立即确认顽固并停止继续空转烧 CU。')
                 break
             if rem_after >= rem_before:
                 stall_rounds += 1
@@ -325,20 +334,41 @@ try:
         rem_final = rem_after_post
         _log_event(f'[审后补漏结束] 最终剩余待补 {rem_final:,} 条（确认顽固={confirmed_stubborn}）。')
 
-    # --- 阶段 4：严格门禁判定（缺译数 + 必审未解决项双门禁，与可选润色解耦） ---
-    unresolved_mandatory = []
+    # --- 阶段 4：严格门禁判定（缺译数 + 必审合并台账双门禁，Fail-Closed，与可选润色解耦） ---
+    _state_path = OUTPUT_DIR / 'mandatory_audit_state.json'
     _unres_path = OUTPUT_DIR / 'ai_review_unresolved.json'
-    if _unres_path.is_file():
+    if not _state_path.is_file():
+        if _unres_path.is_file():
+            try:
+                _loaded_unres = json.loads(_unres_path.read_text(encoding='utf-8'))
+            except (OSError, ValueError) as exc:
+                raise RuntimeError(f'必审未解决项文件 ai_review_unresolved.json 损坏，拒绝自动出包：{exc}') from exc
+            if not isinstance(_loaded_unres, list):
+                raise RuntimeError('必审未解决项文件 ai_review_unresolved.json 格式非法，拒绝自动出包！')
+            if _loaded_unres:
+                raise RuntimeError(
+                    f'存在 {len(_loaded_unres)} 条必审硬缺陷尚未闭环（详见 ai_review_unresolved.json），拒绝自动出包！'
+                )
+        else:
+            raise RuntimeError('缺少必审合并台账 mandatory_audit_state.json（审核阶段未正常落盘），Fail-Closed 拒绝自动出包！')
+    else:
         try:
-            _loaded_unres = json.loads(_unres_path.read_text(encoding='utf-8'))
-            if isinstance(_loaded_unres, list):
-                unresolved_mandatory = _loaded_unres
-        except (OSError, ValueError):
-            unresolved_mandatory = []
-    if unresolved_mandatory:
-        raise RuntimeError(
-            f'存在 {len(unresolved_mandatory)} 条必审硬缺陷尚未得出有效修复结论（详见 ai_review_unresolved.json），拒绝自动出包！'
-        )
+            _audit_state = json.loads(_state_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f'必审合并台账 mandatory_audit_state.json 损坏，Fail-Closed 拒绝自动出包：{exc}') from exc
+        if not isinstance(_audit_state, dict) or not isinstance(_audit_state.get('items'), dict):
+            raise RuntimeError('必审合并台账 mandatory_audit_state.json 结构非法，Fail-Closed 拒绝自动出包！')
+        _unres_items = _audit_state['items']
+        _unres_cnt = int(_audit_state.get('unresolved_count', len(_unres_items)))
+        if _unres_items or _unres_cnt > 0:
+            _status_counts: dict[str, int] = {}
+            for _it in _unres_items.values():
+                _st = str(_it.get('status', 'unknown')) if isinstance(_it, dict) else 'unknown'
+                _status_counts[_st] = _status_counts.get(_st, 0) + 1
+            raise RuntimeError(
+                f'存在 {max(len(_unres_items), _unres_cnt)} 条必审硬缺陷/无响应/顺序争议尚未闭环 '
+                f'({_status_counts}，详见 mandatory_audit_state.json），拒绝自动出包！'
+            )
 
     allow_partial_pack = False
     if rem_final == 0:
@@ -371,6 +401,8 @@ try:
     _extra_audit_artifacts = [
         OUTPUT_DIR / 'stage1_stations_review.csv',
         OUTPUT_DIR / 'ai_review_proposals.csv',
+        OUTPUT_DIR / 'ai_review_proposals.jsonl',
+        OUTPUT_DIR / 'mandatory_audit_state.json',
         OUTPUT_DIR / 'ai_review_unresolved.json',
     ]
     for p in list(outputs) + [a for a in _extra_audit_artifacts if a.is_file()]:

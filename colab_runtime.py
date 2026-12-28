@@ -5,6 +5,7 @@ L4_QUANT = 'Q5_K_M'  # quality 也可选 Q5_K_XL
 CONTEXT_FIRST_MODE = True  # True(推荐/A方案): 按车辆/线路/模块顺序大上下文翻译，每包结束清空上下文，隔离驾驶室短状态
 OFFICIAL_MEM_CAB_OVERRIDE = False  # False(推荐): 禁止官中记忆硬覆盖驾驶室控件，保证整车风格与档位一致
 PILOT_PAKS = []  # 试点过滤列表（空=全量），可填包名或槽位名如 ['NEK_DBB_BR140', 'LBSP_Class843', 'AABS_Class70', 'AABS_Class70_Gameplay']
+CANARY_PAKS = []  # 金丝雀验证包列表（非空时优先于 PILOT_PAKS，用于全流程低 CU 冒烟验证，如 ['AiredaleWharfedaleLines']）
 CONTEXT_BATCH_ROWS = 40  # 语境优先模式每批条数（G4/A100 自动放宽至 56，T4 自动收紧至 24）
 CONTEXT_MAX_BATCH_CHARS = 3800  # 语境优先模式每批最大字符数
 CALIBRATE = False  # 首次可设 True 比较实际吞吐，测速消耗 CU
@@ -14,7 +15,10 @@ USE_OFFICIAL_EXAMPLES = False  # False(推荐): V9 语境优先与角色专属�
 WEB_LOOKUP = True  # True(推荐): 每条线/每台车翻前自动联网检索维基/铁路术语并生成单包术语档案 (library/dossiers/)
 USE_WEB_CONTEXT = True  # True: 允许注入已核验的联网/缓存维基背景；False: 即使存在缓存也彻底屏蔽联网背景
 WEB_LIMIT = 12
-REVIEW_STAGE_PROPOSALS = True  # True(推荐): 复核阶段仅可证明修复直接写入正式 TM，语义改写落盘至 ai_review_proposals.csv 供确认
+ALLOW_DRIVE_DICT_OVERRIDE = False  # False(推荐): 输入包/仓库内 L1-L3 词典为唯一权威基线，禁止云盘旧 library/dictionaries/ 反向覆盖
+ALLOW_DRIVE_CURATED_OVERRIDE = False  # False(推荐): 输入包/仓库内 curated_overrides.json 为唯一基线，人工微调统一走 manual_overrides.csv
+AUDIT_RULE_VERSION = 'v9.4-p1'  # 必审规则版本号：规则升级或新增强制理由时自动失效旧完成记录，防止跳审
+REVIEW_STAGE_PROPOSALS = True  # True(推荐): 复核/仲裁/长段润色共用统一写回闸门，仅程序可证明局部修复直写 TM，其余语义改动一律暂存至 ai_review_proposals.csv
 REVIEW_ONLY = False  # 断线续审时设为 True，运行 1、2、3、5b，跳过 4 和 5a
 SCOPE = 'all'  # 'all' | 'dlc' | 'mods'
 INPUT_ZIP = 'AUTO_LATEST'  # 'AUTO_LATEST' 或文件名（例如 'TSW7-Full-Input.zip'）
@@ -75,7 +79,7 @@ AI_REVIEW_ARBITER_BACKFILL = True  # True(推荐): 续跑/重跑时自动从 ai_
 AI_REVIEW_ARBITER_REASONING_EFFORT = 'medium'  # 仲裁思考档位（与 Tier2 复用同一 medium/1024 服务，无需额外重启）
 AI_REVIEW_ARBITER_REASONING_BUDGET = 1024      # 仲裁思考硬上限（token）
 AI_REVIEW_ARBITER_BATCH_ROWS = 4  # 仲裁小批量，确保中度思考不截断
-LONG_PROSE_POLISH_ENABLED = True  # True(推荐): Tier 2 长段叙事去翻译腔母语化精润
+LONG_PROSE_POLISH_ENABLED = False  # False(推荐/省CU): 默认关闭长段自由润色（开启时同样受统一暂存闸门保护，按需针对长文本手动开启）
 LONG_PROSE_REASONING_EFFORT = 'medium'  # Tier 2 思考档位（medium=1024 budget，充分重组欧化长难句）
 LONG_PROSE_REASONING_BUDGET = 1024      # Tier 2 思考硬上限（token）
 LONG_PROSE_MIN_CHARS = 80         # lore/dialogue 进入 Tier 2 的最短英文字符数
@@ -89,6 +93,7 @@ BATCH_STALL_TIMEOUT_SEC = 900     # 并发看门狗：连续 15 分钟无任何�
 
 TERM_OVERRIDES = {}  # 例如 {'Strood': '斯特鲁德'}
 SAVE_TO_DRIVE = True
+CACHE_MODEL_ON_DRIVE = True  # True(推荐): 优先从 Drive models/ 镜像复用 GGUF 权重并在空间充足时自动回写，避免断连重下触发 HF 429 空烧 CU
 LOCAL_WORK_DIR = '.'
 
 # %% load
@@ -412,8 +417,17 @@ def detect_gpu_tier(gpu_name: str, free_mib: int, *, requested_tier: str = 'auto
 CURATED_OVERRIDES_RAW_URL = 'https://raw.githubusercontent.com/r11234567/tsw-cn/main/curated_overrides.json'
 
 
-def load_curated_overrides(drive_path: Path | None = None, seed_overrides: dict | None = None) -> dict[str, str]:
-    """Load built-in curated overrides from ZIP/GitHub seed merged with Drive library/curated_overrides.json."""
+def load_curated_overrides(
+    drive_path: Path | None = None,
+    seed_overrides: dict | None = None,
+    *,
+    allow_drive_override: bool | None = None,
+) -> dict[str, str]:
+    """Load built-in curated overrides from ZIP/GitHub seed.
+
+    By default (ALLOW_DRIVE_CURATED_OVERRIDE=False), ZIP/GitHub seed is the single source of truth
+    so stale Drive library/curated_overrides.json files can never reverse-override repo updates.
+    """
     seed_raw = globals().get('ZIP_CURATED_OVERRIDES', {}) if seed_overrides is None else seed_overrides
     seed = {
         str(k).strip(): str(v).strip()
@@ -421,6 +435,7 @@ def load_curated_overrides(drive_path: Path | None = None, seed_overrides: dict 
         if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
     }
     target = drive_path or globals().get('CURATED_OVERRIDES_PATH') or (LIB_DIR / 'curated_overrides.json')
+    use_drive = bool(globals().get('ALLOW_DRIVE_CURATED_OVERRIDE', False)) if allow_drive_override is None else bool(allow_drive_override)
     if not seed and target and not target.is_file() and globals().get('IN_COLAB', False):
         try:
             resp = requests.get(CURATED_OVERRIDES_RAW_URL, timeout=10)
@@ -466,7 +481,7 @@ def load_curated_overrides(drive_path: Path | None = None, seed_overrides: dict 
             except Exception:
                 pass
     merged = dict(seed)
-    if target and target.is_file():
+    if (use_drive or not seed) and target and target.is_file():
         try:
             user_raw = json.loads(target.read_text(encoding='utf-8'))
             if isinstance(user_raw, dict):
@@ -1262,8 +1277,15 @@ def load_tiered_dictionaries(
     zip_dicts: dict | None = None,
     drive_dir: Path | None = None,
     legacy_curated: dict[str, str] | None = None,
+    *,
+    allow_drive_override: bool | None = None,
 ) -> dict:
-    """Merge L1/L2/L3 static dictionaries from ZIP + Drive overrides + non-region legacy curated items."""
+    """Load L1/L2/L3 static dictionaries with ZIP/repo as authoritative baseline.
+
+    By default (ALLOW_DRIVE_DICT_OVERRIDE=False), Drive library/dictionaries/ will NOT
+    reverse-override ZIP/GitHub dictionaries unless ZIP has no dictionaries at all or
+    allow_drive_override=True is explicitly requested.
+    """
     base = globals().get('ZIP_DICTIONARIES', {}) if zip_dicts is None else zip_dicts
     l1 = _clean_dict_kv(base.get('L1', {})) if isinstance(base, dict) else {}
     l2: dict[str, dict[str, str]] = {
@@ -1275,8 +1297,16 @@ def load_tiered_dictionaries(
         for k, d in ((base.get('L3') or {}).items() if isinstance(base, dict) else ())
     }
 
+    has_zip_dicts = bool(l1 or l2 or l3)
+    if allow_drive_override is not None:
+        use_drive = bool(allow_drive_override)
+    elif drive_dir is not None and not has_zip_dicts:
+        use_drive = True
+    else:
+        use_drive = bool(globals().get('ALLOW_DRIVE_DICT_OVERRIDE', False)) or not has_zip_dicts
+
     ddir = drive_dir if drive_dir is not None else globals().get('DICTIONARIES_DIR')
-    if isinstance(ddir, Path) and ddir.is_dir():
+    if use_drive and isinstance(ddir, Path) and ddir.is_dir():
         l1_p = ddir / 'L1_global.json'
         if l1_p.is_file():
             try:
@@ -1633,7 +1663,7 @@ def compute_work_plan(
         use_template_compression = bool(globals().get('USE_TEMPLATE_COMPRESSION', False))
 
     scope_filter = {'all': {'dlc', 'mod'}, 'dlc': {'dlc'}, 'mods': {'mod'}}[scope]
-    pilot_raw = globals().get('PILOT_PAKS') or []
+    pilot_raw = globals().get('CANARY_PAKS') or globals().get('PILOT_PAKS') or []
     pilot_set = {p.strip().lower() for p in pilot_raw if isinstance(p, str) and p.strip()}
     pilot_sids: set[str] | None = None
     if pilot_set:
@@ -2302,7 +2332,31 @@ def compute_work_plan(
         if added:
             _scoped_cache.clear()
 
-    add_stage1_station_terms(station_resolved)
+    _assess_sta_plan_fn = globals().get('assess_station_confidence')
+    if _assess_sta_plan_fn is None:
+        try:
+            from text_ops import assess_station_confidence as _assess_sta_plan_fn
+        except Exception:
+            _assess_sta_plan_fn = None
+    if callable(_assess_sta_plan_fn) and station_resolved:
+        _user_ovr_plan_cf = {k.strip().casefold() for k in (globals().get('TERM_OVERRIDES') or {}) if str(k).strip()}
+        _high_cached_stations: dict[str, str] = {}
+        for _ep_id, _zh_s in station_resolved.items():
+            _ep_en = station_texts.get(_ep_id, '')
+            if not _ep_en or not _zh_s:
+                continue
+            _, _st_pak, _ = station_scopes.get(_ep_id, ('global', '', 'GLOBAL'))
+            _is_locked = (
+                _ep_en.strip().casefold() in _user_ovr_plan_cf
+                or _ep_en in (trusted_stations(_st_pak) if _st_pak else {})
+                or _ep_en in tiered_dicts.get('L3', {}).get(_st_pak, {})
+            )
+            _conf, _reasons = _assess_sta_plan_fn(_ep_en, _zh_s, in_locked_dict=_is_locked, wiki_checked=False)
+            if _conf == 'high' or (_conf == 'medium' and _reasons == ['unverified_offline']):
+                _high_cached_stations[_ep_id] = _zh_s
+        add_stage1_station_terms(_high_cached_stations)
+    else:
+        add_stage1_station_terms(station_resolved)
 
     # Stage 2: Template compression (optional; skipped when USE_TEMPLATE_COMPRESSION=False for higher quality)
     remaining_after_svc = [
@@ -3150,11 +3204,12 @@ def execute_translation_plan(
         return not _blocked_pair(src_text, zh_text) and is_acceptable_translation(src_text, zh_text, mode=mode)
 
     # Stage 1: Stations / Endpoints (with optional Wikipedia geographic lookup & confidence audit)
+    _use_web_ctx_s1 = bool(globals().get('USE_WEB_CONTEXT', True))
     _sta_wiki_hints: dict[tuple[str, str], dict] = {}
-    _sta_wiki_checked = bool(globals().get('WEB_LOOKUP', False))
+    _sta_wiki_checked = bool(globals().get('WEB_LOOKUP', False)) and _use_web_ctx_s1
     if plan['station_queue']:
         _sta_wiki_fn = globals().get('lookup_station_wiki_hints')
-        if callable(_sta_wiki_fn):
+        if _use_web_ctx_s1 and callable(_sta_wiki_fn):
             try:
                 _sta_pairs = [
                     (station_scopes.get(ep_id, ('global', '', 'GLOBAL'))[0], plan['station_texts'][ep_id])
@@ -3178,9 +3233,10 @@ def execute_translation_plan(
             terms = match_terms_for(masked, st_reg, st_pak)
             if terms:
                 row['terms'] = terms
-            w_hint = _sta_wiki_hints.get(((st_reg or 'global').lower(), ep.strip()))
-            if w_hint and w_hint.get('summary'):
-                row['wiki'] = f"{w_hint.get('title') or ep}: {w_hint['summary'][:160]}"
+            if _use_web_ctx_s1:
+                w_hint = _sta_wiki_hints.get(((st_reg or 'global').lower(), ep.strip()))
+                if w_hint and w_hint.get('summary'):
+                    row['wiki'] = f"{w_hint.get('title') or ep}: {w_hint['summary'][:160]}"
             rej = rejected_by_key.get(('station', ep_id))
             if rej:
                 row['prev_bad'] = rej['prev_bad']
@@ -3261,7 +3317,7 @@ def execute_translation_plan(
             )
             if conf == 'low':
                 _low_ep_keys.add(ep_id)
-            elif conf == 'high':
+            elif conf == 'high' or (conf == 'medium' and reasons == ['unverified_offline']):
                 _trusted_stage1_map[ep_id] = zh_s
             _sta_audit_rows.append((conf, st_pak, st_reg, ep_en, zh_s, '|'.join(reasons), (w_info or {}).get('title', '')))
         if _sta_audit_rows:
@@ -3305,12 +3361,24 @@ def execute_translation_plan(
                     plan['resolved'][sid] = res
                 plan['resolved_scoped'][(item_meta[sid][1], item_meta[sid][0])] = res
 
-    # Persist low-confidence station audit_force flags to disk so plan rebuilds / restarts never drop them
+    # Persist low-confidence station audit_force flags (services + tracks/portals) atomically without overwriting prior runs
     if _low_ep_keys:
         _af_pairs = plan.setdefault('audit_force_pairs', set())
         _af_meta = plan.setdefault('audit_force_meta', {})
-        _persist_pairs = []
-        _persist_meta = {}
+        _persist_pairs_set: set[tuple[str, str]] = set()
+        _persist_meta: dict[str, dict] = {}
+        _af_file = LIB_DIR / 'stage1_station_audit_force.json'
+        if _af_file.is_file():
+            try:
+                _prev_af = json.loads(_af_file.read_text(encoding='utf-8'))
+                if isinstance(_prev_af, dict):
+                    for _p in (_prev_af.get('pairs') or ()):
+                        if isinstance(_p, list) and len(_p) == 2:
+                            _persist_pairs_set.add((str(_p[0]).lower(), str(_p[1])))
+                    if isinstance(_prev_af.get('meta'), dict):
+                        _persist_meta.update(_prev_af['meta'])
+            except (OSError, ValueError):
+                pass
         for sid, parts in (plan.get('decomposed') or {}).items():
             pak_n = item_meta[sid][1]
             o_k = endpoint_key(pak_n, parts['origin'])
@@ -3318,17 +3386,29 @@ def execute_translation_plan(
             if o_k in _low_ep_keys or d_k in _low_ep_keys:
                 pair = (pak_n.lower(), item_meta[sid][0])
                 _af_pairs.add(pair)
-                _persist_pairs.append([pair[0], pair[1]])
+                _persist_pairs_set.add(pair)
                 mk = f'{pak_n}::{item_meta[sid][0]}'
                 mv = {'reason': 'Stage 1 低置信度站名复核'}
                 _af_meta.setdefault(mk, mv)
                 _persist_meta[mk] = mv
+        for sid, t_parts in (plan.get('decomposed_tracks') or {}).items():
+            pak_n = item_meta[sid][1]
+            if any(endpoint_key(pak_n, pl) in _low_ep_keys for pl in t_parts.get('places', ())):
+                pair = (pak_n.lower(), item_meta[sid][0])
+                _af_pairs.add(pair)
+                _persist_pairs_set.add(pair)
+                mk = f'{pak_n}::{item_meta[sid][0]}'
+                mv = {'reason': 'Stage 1 低置信度站名复核(股道/边界)'}
+                _af_meta.setdefault(mk, mv)
+                _persist_meta[mk] = mv
         try:
             LIB_DIR.mkdir(parents=True, exist_ok=True)
-            (LIB_DIR / 'stage1_station_audit_force.json').write_text(
-                json.dumps({'pairs': _persist_pairs, 'meta': _persist_meta}, ensure_ascii=False, indent=2) + '\n',
-                encoding='utf8',
+            _tmp_af = _af_file.with_suffix('.json.tmp')
+            _tmp_af.write_text(
+                json.dumps({'pairs': [[a, b] for a, b in sorted(_persist_pairs_set)], 'meta': _persist_meta}, ensure_ascii=False, indent=2) + '\n',
+                encoding='utf-8',
             )
+            os.replace(_tmp_af, _af_file)
         except OSError:
             pass
 
@@ -4239,20 +4319,34 @@ def llm_review_batch(
     return out
 
 
-def load_review_done(path: Path | None = None, run_tag=None) -> set[tuple[str, str]]:
-    """Return set of (sid, cur_zh_sha16) pairs already verified by AI pass-2 review."""
+def _audit_reason_hash(af_info: dict | None) -> str:
+    reason = str((af_info or {}).get('reason') or 'audit_force').strip()
+    return text_sha16(reason)
+
+
+def load_review_done_meta(path: Path | None = None, run_tag=None) -> dict[tuple[str, str], dict]:
+    """Return latest metadata per (tm_k, cur_zh_sha16) from review/polish done JSONL."""
     p = path or AI_REVIEW_DONE_PATH
     flush_jsonl_tm(p)
-    done: set[tuple[str, str]] = set()
+    done: dict[tuple[str, str], dict] = {}
     if not p.is_file():
         return done
     for rec in _iter_jsonl_tm_records(p):
-        if run_tag is not None and rec.get('run')!=run_tag:
+        if run_tag is not None and rec.get('run') != run_tag:
             continue
         k, h = rec.get('k'), rec.get('h')
         if isinstance(k, str) and isinstance(h, str):
-            done.add((k, h))
+            done[(k, h)] = {
+                'av': str(rec.get('av') or ''),
+                'rf': str(rec.get('rf') or ''),
+                'ok': bool(rec.get('ok', True)),
+            }
     return done
+
+
+def load_review_done(path: Path | None = None, run_tag=None) -> set[tuple[str, str]]:
+    """Return set of (sid, cur_zh_sha16) pairs already verified by AI pass-2 review."""
+    return set(load_review_done_meta(path, run_tag).keys())
 
 
 def append_review_done(records: list[dict], path: Path | None = None) -> None:
@@ -4288,7 +4382,8 @@ def select_ai_review_candidates(
         trusted.update(tiered.get('L3', {}).get(pak, {}))
         records = {wid: strings[plan['item_meta'][wid][0]] for wid in targets}
         drift_map.update(find_station_consistency_issues(targets, records, trusted))
-    done_set = load_review_done(done_path, review_run) if skip_done else set()
+    done_meta = load_review_done_meta(done_path, review_run) if skip_done else {}
+    cur_audit_ver = str(globals().get('AUDIT_RULE_VERSION', 'v9.4-p1'))
 
     item_meta = plan.get('item_meta', {})
     resolved_scoped = plan.get('resolved_scoped', {})
@@ -4315,9 +4410,6 @@ def select_ai_review_candidates(
         if wid == sid and plan['resolved_layers'].get(sid) in ('manual_override', 'curated_override', 'track_assembled', 'formation_composed'):
             continue
         src = strings[sid]['s']
-        if skip_done and ((tm_k, text_sha16(cur)) in done_set or (not _route_mode() and wid == sid and (sid, text_sha16(cur)) in done_set)):
-            continue
-
         pak_low = pak_name.lower()
         pak_short = pak_name.removeprefix('TS2Prototype-WindowsNoEditor-').lower()
         af_info = audit_force_meta.get(f'{pak_name}::{sid}') or audit_force_meta.get(f'{pak_name.removeprefix("TS2Prototype-WindowsNoEditor-")}::{sid}')
@@ -4326,6 +4418,17 @@ def select_ai_review_candidates(
             or (pak_low, sid) in audit_force_pairs
             or (pak_short, sid) in audit_force_pairs
         )
+        if skip_done:
+            cur_h = text_sha16(cur)
+            done_rec = done_meta.get((tm_k, cur_h))
+            if done_rec is None and not _route_mode() and wid == sid:
+                done_rec = done_meta.get((sid, cur_h))
+            if done_rec is not None:
+                if is_audit_forced:
+                    if done_rec.get('av') == cur_audit_ver and done_rec.get('rf') == _audit_reason_hash(af_info):
+                        continue
+                else:
+                    continue
         soft = audit_translation(src, cur)
         drifts = drift_map.get(wid, [])
         is_flagged = bool(soft or drifts)
@@ -4472,6 +4575,296 @@ def _review_with_bisect(
     return answers
 
 
+def _lookup_audit_force_info(plan: dict, pak_name: str, sid: str) -> tuple[bool, dict | None]:
+    audit_force_pairs = plan.get('audit_force_pairs') or set()
+    audit_force_meta = plan.get('audit_force_meta') or {}
+    pak_low = pak_name.lower()
+    pak_short = pak_name.removeprefix('TS2Prototype-WindowsNoEditor-').lower()
+    af_info = audit_force_meta.get(f'{pak_name}::{sid}') or audit_force_meta.get(f'{pak_name.removeprefix("TS2Prototype-WindowsNoEditor-")}::{sid}')
+    is_forced = bool(af_info or (pak_low, sid) in audit_force_pairs or (pak_short, sid) in audit_force_pairs)
+    return is_forced, af_info if isinstance(af_info, dict) else None
+
+
+def is_strictly_provable_review_fix(
+    src: str,
+    old_zh: str,
+    new_zh: str,
+    row_terms: dict[str, str] | None = None,
+) -> tuple[bool, str]:
+    """Return (True, reason) ONLY when new_zh is deterministically derivable from old_zh
+    with all surrounding text unchanged (legacy sanitize, exact token restore, or bounded term swap).
+    Broader rewrites—even when old_zh is broken—must be staged for confirmation.
+    """
+    if not old_zh or not new_zh or old_zh.strip() == new_zh.strip():
+        return False, ''
+    if sanitize_legacy_zh(old_zh).strip() == new_zh.strip():
+        return True, 'legacy_sanitize'
+    src_tokens = TOKEN.findall(src)
+    if src_tokens and TOKEN.findall(old_zh) != src_tokens and TOKEN.findall(new_zh) == src_tokens:
+        old_body = re.sub(r'\s+', '', TOKEN.sub('', old_zh))
+        new_body = re.sub(r'\s+', '', TOKEN.sub('', new_zh))
+        if old_body == new_body:
+            return True, 'token_restore'
+    if not row_terms:
+        return False, ''
+    old_cmp = re.sub(r'\s+', '', old_zh)
+    new_cmp = re.sub(r'\s+', '', new_zh)
+    if old_cmp == new_cmp:
+        return False, ''
+    src_low = src.lower()
+    valid_targets: list[tuple[str, str]] = []
+    for k_t, v_t in row_terms.items():
+        if k_t and v_t and k_t.lower() in src_low and v_t in new_zh and v_t not in old_zh:
+            valid_targets.append((k_t, re.sub(r'\s+', '', v_t)))
+    if not valid_targets:
+        return False, ''
+    # 1) Direct exact source-token -> canonical-zh replacement
+    for k_t, v_cmp in valid_targets:
+        k_cmp = re.sub(r'\s+', '', k_t)
+        if k_cmp and re.sub(re.escape(k_cmp), v_cmp, old_cmp, flags=re.I) == new_cmp:
+            return True, 'exact_term_replace'
+    # 2) Bounded span replacement where every edited character falls strictly inside a matched canonical term
+    import difflib
+    opcodes = [op for op in difflib.SequenceMatcher(None, old_cmp, new_cmp).get_opcodes() if op[0] != 'equal']
+    if not opcodes or len(opcodes) > 3:
+        return False, ''
+    covered_spans: list[tuple[int, int]] = []
+    max_term_len = 0
+    for k_t, v_cmp in valid_targets:
+        if not v_cmp:
+            continue
+        max_term_len = max(max_term_len, len(v_cmp), len(k_t))
+        start = 0
+        while True:
+            idx = new_cmp.find(v_cmp, start)
+            if idx < 0:
+                break
+            covered_spans.append((idx, idx + len(v_cmp)))
+            start = idx + 1
+    if not covered_spans:
+        return False, ''
+    for tag, i1, i2, j1, j2 in opcodes:
+        del_len = i2 - i1
+        if del_len > max_term_len + 4:
+            return False, ''
+        # Reject if deleted span removes digits or polarity/negation cues outside pure term substitution
+        if re.search(r'\d|[不未没勿禁止]', old_cmp[i1:i2]):
+            return False, ''
+        if j1 == j2:
+            # Pure deletion must touch a covered term span boundary
+            if not any(s <= j1 <= e for s, e in covered_spans):
+                return False, ''
+        else:
+            if not any(s <= j1 and j2 <= e for s, e in covered_spans):
+                return False, ''
+    return True, 'exact_term_span_fix'
+
+
+def evaluate_and_commit_review_edit(
+    *,
+    wid: str,
+    sid: str,
+    pak_name: str,
+    tm_k: str,
+    src: str,
+    old_zh: str,
+    res: dict,
+    stage: str,
+    run_tag: str,
+    session_id: str,
+    model_name: str,
+    now_iso: str,
+    row_terms: dict[str, str] | None = None,
+    is_mandatory: bool = False,
+    af_info: dict | None = None,
+    stage_proposals: bool = True,
+    audit_ver: str | None = None,
+) -> dict:
+    """Single authoritative writeback gate shared by Tier0/Tier1 review, Arbiter, and Tier2 long-prose polish."""
+    av = str(audit_ver or globals().get('AUDIT_RULE_VERSION', 'v9.4-p1'))
+    rf = _audit_reason_hash(af_info) if is_mandatory else ''
+    state_key = f'{pak_name}::{sid}'
+    cur_broken = bool(res.get('cur_broken'))
+    out: dict = {
+        'tm_update': None,
+        'done_record': None,
+        'change': None,
+        'proposal': None,
+        'unresolved': None,
+        'resolved_key': None,
+    }
+    if res.get('conflict'):
+        final_zh = res['zh']
+        tags = '|'.join(res.get('conflict_tags') or ('order_swap_conflict',))
+        out['proposal'] = {
+            'wid': wid, 'sid': sid, 'ctx': pak_name, 'stage': stage,
+            'note': f'[争议暂存:{tags}] {res.get("note", "")}'.strip(),
+            'source': src, 'old_zh': old_zh, 'proposed_zh': final_zh,
+            'conflict': tags, 'cur_broken': cur_broken,
+            'run': run_tag, 'model': model_name, 'ts': now_iso,
+        }
+        out['unresolved'] = {
+            'key': state_key, 'wid': wid, 'sid': sid, 'ctx': pak_name, 'tm_k': tm_k,
+            'cur_zh_sha16': text_sha16(old_zh), 'audit_ver': av, 'stage': stage,
+            'status': 'order_swap_conflict', 'reason': tags,
+            'source': src, 'cur_zh': old_zh, 'proposed_zh': final_zh,
+            'run': run_tag, 'ts': now_iso,
+        }
+        return out
+
+    final_zh = res['zh']
+    if res.get('ok'):
+        if cur_broken:
+            out['unresolved'] = {
+                'key': state_key, 'wid': wid, 'sid': sid, 'ctx': pak_name, 'tm_k': tm_k,
+                'cur_zh_sha16': text_sha16(old_zh), 'audit_ver': av, 'stage': stage,
+                'status': 'broken_original_unrepaired', 'reason': 'broken_original_unrepaired',
+                'source': src, 'cur_zh': old_zh, 'proposed_zh': '',
+                'run': run_tag, 'ts': now_iso,
+            }
+        else:
+            done_rec = {'k': tm_k, 'h': text_sha16(final_zh), 'ok': True, 'run': run_tag, 'ts': now_iso, 'av': av}
+            if rf:
+                done_rec['rf'] = rf
+            out['done_record'] = done_rec
+            out['resolved_key'] = state_key
+        return out
+
+    provable, prov_reason = is_strictly_provable_review_fix(src, old_zh, final_zh, row_terms)
+    if provable or not stage_proposals:
+        done_rec = {'k': tm_k, 'h': text_sha16(final_zh), 'ok': False, 'run': run_tag, 'ts': now_iso, 'av': av}
+        if rf:
+            done_rec['rf'] = rf
+        out['done_record'] = done_rec
+        out['tm_update'] = {
+            'k': tm_k, 'sid': sid, 'ctx': pak_name, 's': src, 'zh': final_zh,
+            'stage': stage, 'note': f'[{prov_reason}] {res.get("note", "")}'.strip() if prov_reason else res.get('note', ''),
+            'run': run_tag, 'sess': session_id, 'model': model_name, 'ts': now_iso,
+        }
+        out['change'] = {
+            'wid': wid, 'sid': sid, 'ctx': pak_name, 'note': res.get('note', ''),
+            'source': src, 'old_zh': old_zh, 'new_zh': final_zh,
+        }
+        out['resolved_key'] = state_key
+        return out
+
+    out['proposal'] = {
+        'wid': wid, 'sid': sid, 'ctx': pak_name, 'stage': stage,
+        'note': res.get('note', ''),
+        'source': src, 'old_zh': old_zh, 'proposed_zh': final_zh,
+        'cur_broken': cur_broken,
+        'run': run_tag, 'model': model_name, 'ts': now_iso,
+    }
+    if cur_broken:
+        out['unresolved'] = {
+            'key': state_key, 'wid': wid, 'sid': sid, 'ctx': pak_name, 'tm_k': tm_k,
+            'cur_zh_sha16': text_sha16(old_zh), 'audit_ver': av, 'stage': stage,
+            'status': 'broken_original_staged_fix', 'reason': 'broken_original_needs_confirmation',
+            'source': src, 'cur_zh': old_zh, 'proposed_zh': final_zh,
+            'run': run_tag, 'ts': now_iso,
+        }
+    else:
+        done_rec = {'k': tm_k, 'h': text_sha16(old_zh), 'ok': True, 'staged_proposal': True, 'run': run_tag, 'ts': now_iso, 'av': av}
+        if rf:
+            done_rec['rf'] = rf
+        out['done_record'] = done_rec
+        out['resolved_key'] = state_key
+    return out
+
+
+def persist_review_proposals(proposals: list[dict], output_dir: Path | None = None) -> None:
+    """Append new proposals to JSONL and rebuild deduplicated CSV cumulatively (never overwriting earlier tiers)."""
+    if not proposals:
+        return
+    out_dir = output_dir or OUTPUT_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+    jsonl_path = out_dir / 'ai_review_proposals.jsonl'
+    csv_path = out_dir / 'ai_review_proposals.csv'
+    with _TM_LOCK:
+        with jsonl_path.open('a', encoding='utf-8') as pf:
+            for p_row in proposals:
+                pf.write(json.dumps(p_row, ensure_ascii=False) + '\n')
+        dedup_prop: dict[tuple[str, str, str, str], dict] = {}
+        try:
+            with jsonl_path.open('r', encoding='utf-8') as rf:
+                for line in rf:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        p_row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(p_row, dict):
+                        continue
+                    pk = (str(p_row.get('ctx', '')), str(p_row.get('source', '')), str(p_row.get('old_zh', '')), str(p_row.get('proposed_zh', '')))
+                    if pk not in dedup_prop:
+                        dedup_prop[pk] = {**p_row, 'count': 1}
+                    else:
+                        dedup_prop[pk]['count'] += 1
+        except OSError:
+            for p_row in proposals:
+                pk = (str(p_row.get('ctx', '')), str(p_row.get('source', '')), str(p_row.get('old_zh', '')), str(p_row.get('proposed_zh', '')))
+                dedup_prop[pk] = {**p_row, 'count': dedup_prop.get(pk, {}).get('count', 0) + 1}
+        tmp_csv = csv_path.with_suffix('.csv.tmp')
+        with tmp_csv.open('w', encoding='utf-8-sig', newline='') as cf:
+            cw = csv.writer(cf)
+            cw.writerow(['ctx', 'stage', 'count', 'cur_broken', 'source', 'old_zh', 'proposed_zh', 'note'])
+            for d_row in dedup_prop.values():
+                cw.writerow([
+                    d_row.get('ctx', ''), d_row.get('stage', 'ai_review'), d_row.get('count', 1),
+                    bool(d_row.get('cur_broken', False)), d_row.get('source', ''),
+                    d_row.get('old_zh', ''), d_row.get('proposed_zh', ''), d_row.get('note', ''),
+                ])
+        os.replace(tmp_csv, csv_path)
+
+
+def update_mandatory_audit_state(
+    *,
+    upserts: list[dict],
+    resolved_keys: set[str] | list[str],
+    run_tag: str,
+    audit_ver: str | None = None,
+    output_dir: Path | None = None,
+) -> dict:
+    """Merge mandatory audit unresolved/pending/conflict items across all review tiers atomically."""
+    out_dir = output_dir or OUTPUT_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+    state_path = out_dir / 'mandatory_audit_state.json'
+    legacy_path = out_dir / 'ai_review_unresolved.json'
+    av = str(audit_ver or globals().get('AUDIT_RULE_VERSION', 'v9.4-p1'))
+    now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
+    with _TM_LOCK:
+        items: dict[str, dict] = {}
+        if state_path.is_file():
+            try:
+                loaded = json.loads(state_path.read_text(encoding='utf-8'))
+                if isinstance(loaded, dict) and isinstance(loaded.get('items'), dict):
+                    items = dict(loaded['items'])
+            except (OSError, ValueError):
+                items = {}
+        for rk in resolved_keys:
+            items.pop(rk, None)
+        for rec in upserts:
+            k = str(rec.get('key') or f"{rec.get('ctx', '')}::{rec.get('sid', '')}")
+            items[k] = {**rec, 'key': k}
+        payload = {
+            'version': 2,
+            'run': run_tag,
+            'audit_ver': av,
+            'updated_at': now_iso,
+            'unresolved_count': len(items),
+            'items': items,
+        }
+        tmp_state = state_path.with_suffix('.json.tmp')
+        tmp_state.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        os.replace(tmp_state, state_path)
+        tmp_leg = legacy_path.with_suffix('.json.tmp')
+        tmp_leg.write_text(json.dumps(list(items.values()), ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        os.replace(tmp_leg, legacy_path)
+    return payload
+
+
 def run_ai_review(
     strings: dict,
     dlc_tables: dict,
@@ -4546,6 +4939,8 @@ def run_ai_review(
     changes: list[dict] = []
     staged_proposals: list[dict] = []
     unresolved_mandatory: list[dict] = []
+    resolved_state_keys: set[str] = set()
+    answered_wids: set[str] = set()
     reviewed_total = 0
 
     if candidates:
@@ -4564,14 +4959,6 @@ def run_ai_review(
             if wid in hints_by_sid:
                 row['hint'] = '；'.join(hints_by_sid[wid])
             return row, (src_saved, cur_raw)
-
-        def _is_provable_dict_fix(src_s: str, old_s: str, new_s: str, r_terms: dict[str, str]) -> bool:
-            if not r_terms:
-                return False
-            for k_t, v_t in r_terms.items():
-                if k_t and v_t and k_t.lower() in src_s.lower() and v_t not in old_s and v_t in new_s:
-                    return True
-            return False
 
         def _rev_val(wid, res, tok):
             src_saved, cur_raw = tok
@@ -4616,13 +5003,19 @@ def run_ai_review(
                 if len(name) >= 5 and name in src and canonical in cur_raw and canonical not in fixed:
                     guards.add('confirmed_term_changed')
                     break
+            order_tags = {g for g in guards if g.startswith('polarity_order_swapped:') or g == 'number_order_regressed'}
+            non_order_guards = guards - order_tags
+            if order_tags and not non_order_guards and not _blocked_pair(src, fixed) and not fixed_hard:
+                return {
+                    'ok': False, 'conflict': True, 'conflict_tags': sorted(order_tags),
+                    'zh': fixed, 'note': res['note'] or '顺序/极性对调争议', 'cur_broken': cur_is_broken,
+                }
             if guards or _blocked_pair(src, fixed) or fixed_hard:
                 _request_state.reject = '|'.join(sorted(guards or issues or fixed_hard)) or 'blocked_pair'
                 if guards and not cur_is_broken and is_acceptable_translation(src, cur_raw, mode='general'):
                     return {'ok': True, 'zh': cur_raw, 'note': '', 'cur_broken': False}
                 return None
-            provable = cur_is_broken or _is_provable_dict_fix(src, cur_raw, fixed, row_terms)
-            return {'ok': False, 'zh': fixed, 'note': res['note'] or 'AI二审修正', 'provable': provable, 'cur_broken': cur_is_broken}
+            return {'ok': False, 'zh': fixed, 'note': res['note'] or 'AI二审修正', 'cur_broken': cur_is_broken, 'row_terms': row_terms}
 
         # Pre-load read-only per-pak dossiers (offline from LIB_DIR/dossiers) so Pass-2 review has full station/term/route_brief + batch-matched wiki context
         _rev_dossier_sys: dict[str, str] = {}
@@ -4699,48 +5092,49 @@ def run_ai_review(
                 )
             now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
             stage_proposals = bool(globals().get('REVIEW_STAGE_PROPOSALS', True))
+            cur_audit_ver = str(globals().get('AUDIT_RULE_VERSION', 'v9.4-p1'))
             tm_updates = []
             done_records = []
             local_changes = []
             local_proposals = []
             local_unresolved = []
+            local_resolved: set[str] = set()
             for wid, res in ans.items():
-                sid, pak_name, _reg, _lbl, tm_k = item_meta[wid]
-                final_zh = res['zh']
+                sid, pak_name, reg_n, _lbl, tm_k = item_meta[wid]
+                src_s = strings[sid]['s']
                 old_zh = resolved_scoped.get((pak_name, sid)) or plan['resolved'][sid]
-                if res['ok']:
-                    if res.get('cur_broken'):
-                        local_unresolved.append({'wid': wid, 'sid': sid, 'ctx': pak_name, 'source': strings[sid]['s'], 'cur_zh': old_zh, 'reason': 'broken_original_unrepaired'})
-                    else:
-                        done_records.append({'k': tm_k, 'h': text_sha16(final_zh), 'ok': True, 'run': run_tag, 'ts': now_iso})
-                else:
-                    if res.get('provable') or not stage_proposals:
-                        done_records.append({'k': tm_k, 'h': text_sha16(final_zh), 'ok': False, 'run': run_tag, 'ts': now_iso})
-                        tm_updates.append({
-                            'k': tm_k, 'sid': sid, 'ctx': pak_name, 's': strings[sid]['s'], 'zh': final_zh,
-                            'stage': 'ai_review', 'note': res['note'],
-                            'run': run_tag, 'sess': session_id, 'model': model_name, 'ts': now_iso,
-                        })
-                        local_changes.append({
-                            'wid': wid, 'sid': sid, 'ctx': pak_name, 'note': res['note'],
-                            'source': strings[sid]['s'], 'old_zh': old_zh, 'new_zh': final_zh,
-                        })
-                    else:
-                        done_records.append({'k': tm_k, 'h': text_sha16(old_zh), 'ok': True, 'staged_proposal': True, 'run': run_tag, 'ts': now_iso})
-                        local_proposals.append({
-                            'wid': wid, 'sid': sid, 'ctx': pak_name, 'note': res['note'],
-                            'source': strings[sid]['s'], 'old_zh': old_zh, 'proposed_zh': final_zh,
-                            'run': run_tag, 'model': model_name, 'ts': now_iso,
-                        })
+                is_forced, af_info = _lookup_audit_force_info(plan, pak_name, sid)
+                r_terms = res.get('row_terms') if isinstance(res.get('row_terms'), dict) else plan['match_terms_for'](src_s, reg_n, pak_name)
+                decision = evaluate_and_commit_review_edit(
+                    wid=wid, sid=sid, pak_name=pak_name, tm_k=tm_k,
+                    src=src_s, old_zh=old_zh, res=res, stage='ai_review',
+                    run_tag=run_tag, session_id=session_id, model_name=model_name, now_iso=now_iso,
+                    row_terms=r_terms, is_mandatory=is_forced, af_info=af_info,
+                    stage_proposals=stage_proposals, audit_ver=cur_audit_ver,
+                )
+                if decision['tm_update']:
+                    tm_updates.append(decision['tm_update'])
+                if decision['done_record']:
+                    done_records.append(decision['done_record'])
+                if decision['change']:
+                    local_changes.append(decision['change'])
+                if decision['proposal']:
+                    local_proposals.append(decision['proposal'])
+                if decision['unresolved']:
+                    local_unresolved.append(decision['unresolved'])
+                if decision['resolved_key']:
+                    local_resolved.add(decision['resolved_key'])
             if tm_updates:
                 review_writes.append(tm_updates)
             if done_records:
                 append_review_done(done_records)
             with _TM_LOCK:
+                answered_wids.update(ans.keys())
                 reviewed_total += len(ans)
                 changes.extend(local_changes)
                 staged_proposals.extend(local_proposals)
                 unresolved_mandatory.extend(local_unresolved)
+                resolved_state_keys.update(local_resolved)
             return len(ans)
 
         # staged_proposals and unresolved_mandatory are initialized above so they remain in scope when candidates is empty
@@ -4785,29 +5179,42 @@ def run_ai_review(
         finally:
             review_writes.finish()
             flush_jsonl_tm(AI_REVIEW_DONE_PATH)
+            now_fin = datetime.now(timezone.utc).isoformat(timespec='seconds')
+            cur_audit_ver = str(globals().get('AUDIT_RULE_VERSION', 'v9.4-p1'))
+            for wid in candidates:
+                if wid not in answered_wids:
+                    sid, pak_name, _reg, _lbl, tm_k = item_meta[wid]
+                    old_zh = resolved_scoped.get((pak_name, sid)) or plan['resolved'][sid]
+                    unresolved_mandatory.append({
+                        'key': f'{pak_name}::{sid}', 'wid': wid, 'sid': sid, 'ctx': pak_name, 'tm_k': tm_k,
+                        'cur_zh_sha16': text_sha16(old_zh), 'audit_ver': cur_audit_ver, 'stage': 'ai_review',
+                        'status': 'pending_no_response', 'reason': 'pending_no_response',
+                        'source': strings[sid]['s'], 'cur_zh': old_zh, 'proposed_zh': '',
+                        'run': run_tag, 'ts': now_fin,
+                    })
             try:
-                OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
                 if staged_proposals:
-                    with (OUTPUT_DIR / 'ai_review_proposals.jsonl').open('a', encoding='utf-8') as pf:
-                        for p_row in staged_proposals:
-                            pf.write(json.dumps(p_row, ensure_ascii=False) + '\n')
-                    dedup_prop: dict[tuple[str, str, str, str], dict] = {}
-                    for p_row in staged_proposals:
-                        pk = (p_row['ctx'], p_row['source'], p_row['old_zh'], p_row['proposed_zh'])
-                        if pk not in dedup_prop:
-                            dedup_prop[pk] = {**p_row, 'count': 1}
-                        else:
-                            dedup_prop[pk]['count'] += 1
-                    with (OUTPUT_DIR / 'ai_review_proposals.csv').open('w', encoding='utf-8-sig', newline='') as cf:
-                        cw = csv.writer(cf)
-                        cw.writerow(['ctx', 'count', 'source', 'old_zh', 'proposed_zh', 'note'])
-                        for d_row in dedup_prop.values():
-                            cw.writerow([d_row['ctx'], d_row['count'], d_row['source'], d_row['old_zh'], d_row['proposed_zh'], d_row['note']])
-                (OUTPUT_DIR / 'ai_review_unresolved.json').write_text(
-                    json.dumps(unresolved_mandatory, ensure_ascii=False, indent=2) + '\n', encoding='utf-8',
+                    persist_review_proposals(staged_proposals, OUTPUT_DIR)
+                update_mandatory_audit_state(
+                    upserts=unresolved_mandatory,
+                    resolved_keys=resolved_state_keys,
+                    run_tag=run_tag,
+                    audit_ver=cur_audit_ver,
+                    output_dir=OUTPUT_DIR,
                 )
             except OSError:
                 pass
+    else:
+        try:
+            update_mandatory_audit_state(
+                upserts=[],
+                resolved_keys=set(),
+                run_tag=run_tag,
+                audit_ver=str(globals().get('AUDIT_RULE_VERSION', 'v9.4-p1')),
+                output_dir=OUTPUT_DIR,
+            )
+        except OSError:
+            pass
 
     changes_csv = OUTPUT_DIR / 'ai_review_changes.csv'
     if write_csv:
@@ -5019,17 +5426,21 @@ def run_review_arbiter(
     def _arb_val(fkey, res, tok):
         src_saved, old_raw, new_raw, sid, pak_n, reg_n = tok
         src = flagged_map[fkey]['source']
+        _p1_fn = globals().get('check_hard_p1_issues')
+        if _p1_fn is None:
+            from text_ops import check_hard_p1_issues as _p1_fn
+        old_is_broken = bool(hard_rejection_reasons(src, old_raw, mode='general') or _p1_fn(src, old_raw))
         if res['ok']:
-            return {'ok': True, 'verdict': 'ACCEPT_NEW', 'zh': new_raw, 'note': res.get('note', '')}
+            return {'ok': True, 'verdict': 'ACCEPT_NEW', 'zh': new_raw, 'note': res.get('note', ''), 'cur_broken': old_is_broken}
         fixed = unmask_protected(res['zh'], src_saved)
         if not fixed:
             _request_state.reject = 'marker_restore'
             return None
         fixed = restore_line_endings(src, normalize_zh_punctuation(src, fixed))
         if fixed.strip() == old_raw.strip() or re.sub(r'\s+', '', fixed) == re.sub(r'\s+', '', old_raw):
-            return {'ok': False, 'verdict': 'KEEP_OLD', 'zh': old_raw, 'note': res.get('note') or '仲裁打回旧稿'}
+            return {'ok': False, 'verdict': 'KEEP_OLD', 'zh': old_raw, 'note': res.get('note') or '仲裁打回旧稿', 'cur_broken': old_is_broken}
         if fixed.strip() == new_raw.strip() or re.sub(r'\s+', '', fixed) == re.sub(r'\s+', '', new_raw):
-            return {'ok': True, 'verdict': 'ACCEPT_NEW', 'zh': new_raw, 'note': res.get('note', '')}
+            return {'ok': True, 'verdict': 'ACCEPT_NEW', 'zh': new_raw, 'note': res.get('note', ''), 'cur_broken': old_is_broken}
         row_terms = plan['match_terms_for'](src, reg_n, pak_n) if callable(plan.get('match_terms_for')) else {}
         fixed_hard = hard_rejection_reasons(src, fixed, mode='general')
         issues = set(audit_translation(src, fixed, hard_reasons=fixed_hard))
@@ -5041,12 +5452,23 @@ def run_review_arbiter(
         guards = issues & {'number_mismatch', 'unsolicited_paren_gloss', 'token_mismatch', 'tag_dropped'}
         for reg_tag in review_regression_reasons(src, old_raw, fixed, row_terms):
             guards.add(reg_tag)
+        for p1_tag in _p1_fn(src, fixed):
+            guards.add(p1_tag)
+        order_swap_tags = {g for g in guards if g.startswith('polarity_order_swapped:') or g == 'number_order_regressed'}
+        other_guards = guards - order_swap_tags
+        if order_swap_tags and not other_guards and not fixed_hard and not _blocked_pair(src, fixed):
+            return {
+                'ok': False, 'verdict': 'REWRITE', 'zh': fixed,
+                'note': res.get('note') or '仲裁改写存在动作/数字顺序争议，暂存提案待人工确认',
+                'conflict': True, 'conflict_tags': sorted(order_swap_tags),
+                'cur_broken': old_is_broken, 'row_terms': row_terms,
+            }
         if guards or _blocked_pair(src, fixed) or fixed_hard:
             _request_state.reject = '|'.join(sorted(guards or issues or fixed_hard)) or 'blocked_pair'
-            if is_acceptable_translation(src, old_raw, mode='general'):
-                return {'ok': False, 'verdict': 'KEEP_OLD', 'zh': old_raw, 'note': f'仲裁改写未过校验({_request_state.reject})，安全回退旧稿'}
+            if not old_is_broken and is_acceptable_translation(src, old_raw, mode='general'):
+                return {'ok': False, 'verdict': 'KEEP_OLD', 'zh': old_raw, 'note': f'仲裁改写未过校验({_request_state.reject})，安全回退旧稿', 'cur_broken': False}
             return None
-        return {'ok': False, 'verdict': 'REWRITE', 'zh': fixed, 'note': res.get('note') or '仲裁中思考改写'}
+        return {'ok': False, 'verdict': 'REWRITE', 'zh': fixed, 'note': res.get('note') or '仲裁中思考改写', 'cur_broken': old_is_broken, 'row_terms': row_terms}
 
     _arb_dossier_sys: dict[str, str] = {}
     _arb_dossiers: dict[str, dict] = {}
@@ -5084,10 +5506,16 @@ def run_review_arbiter(
     arb_state = {'use_json_schema': init_schema}
     arb_writes = _StageWrites(AI_TM_PATH)
     arbiter_done_path = globals().get('AI_ARBITER_DONE_PATH') or (LIB_DIR / 'ai_review_arbiter_done.jsonl')
+    cur_audit_ver = str(globals().get('AUDIT_RULE_VERSION', 'v9.4-p1'))
+    arb_stage_proposals = bool(globals().get('REVIEW_STAGE_PROPOSALS', True))
     verdicts_by_key: dict[tuple[str, str, str], dict] = {}
     reverted_keys: set[tuple[str, str]] = set()
     audit_records: list[dict] = []
-    counts = {'ACCEPT_NEW': 0, 'KEEP_OLD': 0, 'REWRITE': 0}
+    staged_proposals: list[dict] = []
+    arb_unresolved_upserts: list[dict] = []
+    arb_resolved_keys: set[str] = set()
+    answered_fkeys: set[str] = set()
+    counts = {'ACCEPT_NEW': 0, 'KEEP_OLD': 0, 'REWRITE': 0, 'STAGED': 0}
 
     def _arb_worker(batch):
         with _TM_LOCK:
@@ -5120,33 +5548,91 @@ def run_review_arbiter(
         done_records = []
         arb_done_records = []
         local_audit = []
+        local_proposals = []
+        local_unresolved = []
+        local_resolved = set()
         for fk, res in ans.items():
             f_item = flagged_map[fk]
             sid, pak_name, _reg, _lbl, tm_k = _resolve_meta(f_item)
+            is_forced, af_info = _lookup_audit_force_info(plan, pak_name, sid)
+            rf = _audit_reason_hash(af_info) if is_forced else ''
             verdict = res['verdict']
             final_zh = res['zh']
-            arb_done_records.append({
-                'k': tm_k, 'h': text_sha16(final_zh), 'ok': verdict == 'ACCEPT_NEW', 'run': run_tag, 'ts': now_iso,
-            })
-            if verdict in ('KEEP_OLD', 'REWRITE'):
+            eff_verdict = verdict
+            if verdict == 'ACCEPT_NEW':
+                arb_rec = {'k': tm_k, 'h': text_sha16(final_zh), 'ok': True, 'run': run_tag, 'ts': now_iso, 'av': cur_audit_ver}
+                if rf:
+                    arb_rec['rf'] = rf
+                arb_done_records.append(arb_rec)
+                local_resolved.add(f'{pak_name}::{sid}')
+            elif verdict == 'KEEP_OLD':
                 tm_updates.append({
                     'k': tm_k, 'sid': sid, 'ctx': pak_name, 's': f_item['source'], 'zh': final_zh,
-                    'stage': 'ai_review_arbiter', 'note': f'[{verdict}] {res["note"]}',
+                    'stage': 'ai_review_arbiter', 'note': f'[KEEP_OLD] {res["note"]}',
                     'run': run_tag, 'sess': session_id, 'model': model_name, 'ts': now_iso,
                 })
-                done_records.append({
-                    'k': tm_k, 'h': text_sha16(final_zh), 'ok': verdict == 'KEEP_OLD', 'run': run_tag, 'ts': now_iso,
-                })
+                d_rec = {'k': tm_k, 'h': text_sha16(final_zh), 'ok': True, 'run': run_tag, 'ts': now_iso, 'av': cur_audit_ver}
+                if rf:
+                    d_rec['rf'] = rf
+                done_records.append(d_rec)
+                arb_done_records.append({**d_rec, 'ok': False})
+                if not res.get('cur_broken'):
+                    local_resolved.add(f'{pak_name}::{sid}')
+            elif verdict == 'REWRITE':
+                gate = evaluate_and_commit_review_edit(
+                    wid=f'{pak_name}::{sid}' if pak_name else sid,
+                    sid=sid,
+                    pak_name=pak_name,
+                    tm_k=tm_k,
+                    src=f_item['source'],
+                    old_zh=f_item['old_zh'],
+                    res=res,
+                    stage='ai_review_arbiter',
+                    run_tag=run_tag,
+                    session_id=session_id,
+                    model_name=model_name,
+                    now_iso=now_iso,
+                    row_terms=res.get('row_terms'),
+                    is_mandatory=is_forced,
+                    af_info=af_info,
+                    stage_proposals=arb_stage_proposals,
+                    audit_ver=cur_audit_ver,
+                )
+                if gate['tm_update']:
+                    tm_updates.append(gate['tm_update'])
+                    if gate['done_record']:
+                        done_records.append(gate['done_record'])
+                    arb_done_records.append({
+                        'k': tm_k, 'h': text_sha16(final_zh), 'ok': False, 'run': run_tag, 'ts': now_iso, 'av': cur_audit_ver,
+                    })
+                else:
+                    eff_verdict = 'STAGED'
+                    # Revert risky tier edit back to old_zh instead of leaving unverified rewrite in AI_TM
+                    if not res.get('cur_broken') and is_acceptable_translation(f_item['source'], f_item['old_zh'], mode='general'):
+                        tm_updates.append({
+                            'k': tm_k, 'sid': sid, 'ctx': pak_name, 's': f_item['source'], 'zh': f_item['old_zh'],
+                            'stage': 'ai_review_arbiter', 'note': f'[STAGED_REVERT_OLD] {res["note"]}',
+                            'run': run_tag, 'sess': session_id, 'model': model_name, 'ts': now_iso,
+                        })
+                    if gate['done_record']:
+                        done_records.append(gate['done_record'])
+                if gate['proposal']:
+                    local_proposals.append(gate['proposal'])
+                if gate['unresolved']:
+                    local_unresolved.append(gate['unresolved'])
+                if gate['resolved_key']:
+                    local_resolved.add(gate['resolved_key'])
             local_audit.append({
                 'sid': sid, 'ctx': pak_name, 'flags': '|'.join(f_item.get('flags', [])),
-                'verdict': verdict, 'source': f_item['source'],
+                'verdict': eff_verdict, 'source': f_item['source'],
                 'old_zh': f_item['old_zh'], 'tier_new_zh': f_item['new_zh'],
-                'final_zh': final_zh, 'note': res['note'],
+                'final_zh': final_zh if eff_verdict != 'STAGED' else f_item['old_zh'], 'note': res['note'],
             })
             with _TM_LOCK:
-                counts[verdict] = counts.get(verdict, 0) + 1
-                verdicts_by_key[(f_item['sid'], f_item.get('ctx', ''), f_item['new_zh'])] = res
-                if verdict == 'KEEP_OLD':
+                answered_fkeys.add(fk)
+                counts[eff_verdict] = counts.get(eff_verdict, 0) + 1
+                verdicts_by_key[(f_item['sid'], f_item.get('ctx', ''), f_item['new_zh'])] = {**res, 'verdict': eff_verdict}
+                if eff_verdict in ('KEEP_OLD', 'STAGED'):
                     reverted_keys.add((f_item['sid'], f_item.get('ctx', '')))
         if tm_updates:
             arb_writes.append(tm_updates)
@@ -5156,6 +5642,9 @@ def run_review_arbiter(
             append_review_done(arb_done_records, path=arbiter_done_path)
         with _TM_LOCK:
             audit_records.extend(local_audit)
+            staged_proposals.extend(local_proposals)
+            arb_unresolved_upserts.extend(local_unresolved)
+            arb_resolved_keys.update(local_resolved)
         return len(ans)
 
     by_pak_keys: dict[str, list[str]] = defaultdict(list)
@@ -5179,6 +5668,32 @@ def run_review_arbiter(
         arb_writes.finish()
         flush_jsonl_tm(AI_REVIEW_DONE_PATH)
         flush_jsonl_tm(arbiter_done_path)
+        if staged_proposals:
+            persist_review_proposals(staged_proposals)
+        missing_fkeys = [fk for fk in flagged_keys if fk not in answered_fkeys]
+        if missing_fkeys:
+            now_miss = datetime.now(timezone.utc).isoformat(timespec='seconds')
+            for fk in missing_fkeys:
+                f_item = flagged_map[fk]
+                sid, pak_name, _reg, _lbl, tm_k = _resolve_meta(f_item)
+                is_forced, _ = _lookup_audit_force_info(plan, pak_name, sid)
+                if is_forced:
+                    arb_unresolved_upserts.append({
+                        'key': f'{pak_name}::{sid}', 'wid': f'{pak_name}::{sid}' if pak_name else sid,
+                        'sid': sid, 'ctx': pak_name, 'tm_k': tm_k,
+                        'cur_zh_sha16': text_sha16(f_item['old_zh']), 'audit_ver': cur_audit_ver,
+                        'stage': 'ai_review_arbiter', 'status': 'pending_no_response',
+                        'reason': 'arbiter_no_response', 'source': f_item['source'],
+                        'cur_zh': f_item['old_zh'], 'proposed_zh': f_item['new_zh'],
+                        'run': run_tag, 'ts': now_miss,
+                    })
+        if arb_unresolved_upserts or arb_resolved_keys:
+            update_mandatory_audit_state(
+                upserts=arb_unresolved_upserts,
+                resolved_keys=arb_resolved_keys,
+                run_tag=run_tag,
+                audit_ver=cur_audit_ver,
+            )
 
     updated_changes: list[dict] = []
     for ch in changes:
@@ -5187,7 +5702,7 @@ def run_review_arbiter(
             updated_changes.append(ch)
         elif ver['verdict'] == 'REWRITE':
             updated_changes.append({**ch, 'new_zh': ver['zh'], 'note': f'[仲裁改写] {ver["note"]}'})
-        # KEEP_OLD: reverted to old_zh -> dropped from net changes
+        # KEEP_OLD / STAGED: reverted to old_zh -> dropped from net changes
 
     _write_review_changes_csv(
         arbiter_csv, audit_records,
@@ -5195,7 +5710,7 @@ def run_review_arbiter(
     )
     print(
         f'[二审风险仲裁完成] 筛查 {len(flagged):,} 条 | '
-        f'放行 {counts["ACCEPT_NEW"]:,} | 打回旧稿 {counts["KEEP_OLD"]:,} | 改写 {counts["REWRITE"]:,} | '
+        f'放行 {counts["ACCEPT_NEW"]:,} | 打回旧稿 {counts["KEEP_OLD"]:,} | 改写 {counts["REWRITE"]:,} | 暂存提案 {counts["STAGED"]:,} | '
         f'明细: {arbiter_csv}'
     )
     return {
@@ -5203,6 +5718,7 @@ def run_review_arbiter(
         'accepted': counts['ACCEPT_NEW'],
         'reverted': counts['KEEP_OLD'],
         'rewritten': counts['REWRITE'],
+        'staged': counts['STAGED'],
         'reverted_keys': reverted_keys,
         'changes': updated_changes,
         'records': audit_records,
@@ -5224,7 +5740,8 @@ def select_long_prose_polish_candidates(
 ) -> list[str]:
     """Select resolved long-form prose items for Tier 2 medium-thinking anti-translationese polish."""
     p_done_path = done_path or globals().get('AI_POLISH_DONE_PATH') or (LIB_DIR / 'ai_polish_done.jsonl')
-    done_set = load_review_done(p_done_path, review_run) if skip_done else set()
+    done_meta = load_review_done_meta(p_done_path, review_run) if skip_done else {}
+    cur_audit_ver = str(globals().get('AUDIT_RULE_VERSION', 'v9.4-p1'))
 
     item_meta = plan.get('item_meta', {})
     resolved_scoped = plan.get('resolved_scoped', {})
@@ -5253,8 +5770,17 @@ def select_long_prose_polish_candidates(
         req_w = min_words if rec_role in ('lore', 'dialogue') or general_min_words is None else general_min_words
         if len(src) < req_c or len(re.findall(r'[A-Za-z]{2,}', src)) < req_w:
             continue
-        if skip_done and ((tm_k, text_sha16(cur)) in done_set or (not _route_mode() and wid == sid and (sid, text_sha16(cur)) in done_set)):
-            continue
+        if skip_done:
+            cur_h = text_sha16(cur)
+            done_rec = done_meta.get((tm_k, cur_h))
+            if done_rec is None and not _route_mode() and wid == sid:
+                done_rec = done_meta.get((sid, cur_h))
+            if done_rec is not None:
+                is_audit_forced, af_info = _lookup_audit_force_info(plan, pak_name, sid)
+                if not is_audit_forced:
+                    continue
+                if done_rec.get('av') == cur_audit_ver and done_rec.get('rf', '') == _audit_reason_hash(af_info):
+                    continue
         candidates.append(wid)
     return candidates
 
@@ -5327,7 +5853,13 @@ def run_long_prose_polish(
     )
 
     changes: list[dict] = []
+    staged_proposals: list[dict] = []
+    pol_unresolved_upserts: list[dict] = []
+    pol_resolved_keys: set[str] = set()
+    answered_wids: set[str] = set()
     polished_total = 0
+    cur_audit_ver = str(globals().get('AUDIT_RULE_VERSION', 'v9.4-p1'))
+    pol_stage_proposals = bool(globals().get('REVIEW_STAGE_PROPOSALS', True))
 
     if candidates:
         polish_writes = _StageWrites(AI_TM_PATH)
@@ -5349,18 +5881,21 @@ def run_long_prose_polish(
 
         def _pol_val(wid, res, tok):
             src_saved, cur_raw = tok
-            sid = item_meta[wid][0]
+            sid, pak_n, reg_n, *_ = item_meta[wid]
             src = strings[sid]['s']
+            _p1_fn = globals().get('check_hard_p1_issues')
+            if _p1_fn is None:
+                from text_ops import check_hard_p1_issues as _p1_fn
+            cur_is_broken = bool(hard_rejection_reasons(src, cur_raw, mode='general') or _p1_fn(src, cur_raw))
             if res['ok']:
-                return {'ok': True, 'zh': cur_raw, 'note': ''}
+                return {'ok': True, 'zh': cur_raw, 'note': '', 'cur_broken': cur_is_broken}
             fixed = unmask_protected(res['zh'], src_saved)
             if not fixed:
                 _request_state.reject = 'marker_restore'
                 return None
             fixed = restore_line_endings(src, normalize_zh_punctuation(src, fixed))
             if fixed.strip() == cur_raw.strip() or re.sub(r'\s+', '', fixed) == re.sub(r'\s+', '', cur_raw):
-                return {'ok': True, 'zh': cur_raw, 'note': ''}
-            _, pak_n, reg_n, *_ = item_meta[wid]
+                return {'ok': True, 'zh': cur_raw, 'note': '', 'cur_broken': cur_is_broken}
             row_terms = plan['match_terms_for'](src, reg_n, pak_n)
             fixed_hard = hard_rejection_reasons(src, fixed, mode='general')
             issues = set(audit_translation(src, fixed, hard_reasons=fixed_hard))
@@ -5376,21 +5911,27 @@ def run_long_prose_polish(
             guards = issues & {'number_mismatch', 'unsolicited_paren_gloss', 'token_mismatch', 'tag_dropped'}
             for reg_tag in review_regression_reasons(src, cur_raw, fixed, row_terms):
                 guards.add(reg_tag)
-            _p1_fn = globals().get('check_hard_p1_issues')
-            if _p1_fn is None:
-                from text_ops import check_hard_p1_issues as _p1_fn
             for p1_tag in _p1_fn(src, fixed):
                 guards.add(p1_tag)
             for name, canonical in plan.get('tiered_dicts', {}).get('L3', {}).get(pak_n, {}).items():
                 if len(name) >= 5 and name in src and canonical in cur_raw and canonical not in fixed:
                     guards.add('confirmed_term_changed')
                     break
+            order_swap_tags = {g for g in guards if g.startswith('polarity_order_swapped:') or g == 'number_order_regressed'}
+            other_guards = guards - order_swap_tags
+            if order_swap_tags and not other_guards and not fixed_hard and not _blocked_pair(src, fixed):
+                return {
+                    'ok': False, 'zh': fixed,
+                    'note': res['note'] or '长段润色存在动作/数字顺序争议，暂存提案待人工确认',
+                    'conflict': True, 'conflict_tags': sorted(order_swap_tags),
+                    'cur_broken': cur_is_broken, 'row_terms': row_terms,
+                }
             if guards or _blocked_pair(src, fixed) or fixed_hard:
                 _request_state.reject = '|'.join(sorted(guards or issues or fixed_hard)) or 'blocked_pair'
-                if guards and is_acceptable_translation(src, cur_raw, mode='general'):
-                    return {'ok': True, 'zh': cur_raw, 'note': ''}
+                if guards and not cur_is_broken and is_acceptable_translation(src, cur_raw, mode='general'):
+                    return {'ok': True, 'zh': cur_raw, 'note': '', 'cur_broken': False}
                 return None
-            return {'ok': False, 'zh': fixed, 'note': res['note'] or '长段去翻译腔润色'}
+            return {'ok': False, 'zh': fixed, 'note': res['note'] or '长段去翻译腔润色', 'cur_broken': cur_is_broken, 'row_terms': row_terms}
 
         _pol_dossier_sys: dict[str, str] = {}
         _pol_dossiers: dict[str, dict] = {}
@@ -5458,28 +5999,58 @@ def run_long_prose_polish(
             tm_updates = []
             done_records = []
             local_changes = []
+            local_proposals = []
+            local_unresolved = []
+            local_resolved = set()
             for wid, res in ans.items():
                 sid, pak_name, _reg, _lbl, tm_k = item_meta[wid]
-                final_zh = res['zh']
-                done_records.append({'k': tm_k, 'h': text_sha16(final_zh), 'ok': res['ok'], 'run': run_tag, 'ts': now_iso})
-                if not res['ok']:
-                    old_zh = resolved_scoped.get((pak_name, sid)) or plan['resolved'][sid]
-                    tm_updates.append({
-                        'k': tm_k, 'sid': sid, 'ctx': pak_name, 's': strings[sid]['s'], 'zh': final_zh,
-                        'stage': 'long_prose_polish', 'note': res['note'],
-                        'run': run_tag, 'sess': session_id, 'model': model_name, 'ts': now_iso,
-                    })
+                old_zh = resolved_scoped.get((pak_name, sid)) or plan['resolved'][sid]
+                is_forced, af_info = _lookup_audit_force_info(plan, pak_name, sid)
+                gate = evaluate_and_commit_review_edit(
+                    wid=wid,
+                    sid=sid,
+                    pak_name=pak_name,
+                    tm_k=tm_k,
+                    src=strings[sid]['s'],
+                    old_zh=old_zh,
+                    res=res,
+                    stage='long_prose_polish',
+                    run_tag=run_tag,
+                    session_id=session_id,
+                    model_name=model_name,
+                    now_iso=now_iso,
+                    row_terms=res.get('row_terms'),
+                    is_mandatory=is_forced,
+                    af_info=af_info,
+                    stage_proposals=pol_stage_proposals,
+                    audit_ver=cur_audit_ver,
+                )
+                if gate['done_record']:
+                    done_records.append(gate['done_record'])
+                if gate['tm_update']:
+                    tm_updates.append(gate['tm_update'])
+                if gate['change']:
                     local_changes.append({
-                        'sid': sid, 'ctx': pak_name, 'note': res['note'],
-                        'source': strings[sid]['s'], 'old_zh': old_zh, 'new_zh': final_zh,
+                        'sid': sid, 'ctx': pak_name, 'note': gate['change']['note'],
+                        'source': gate['change']['source'], 'old_zh': old_zh, 'new_zh': gate['change']['new_zh'],
                     })
+                if gate['proposal']:
+                    local_proposals.append(gate['proposal'])
+                if gate['unresolved'] and (is_forced or res.get('cur_broken') or res.get('conflict')):
+                    local_unresolved.append(gate['unresolved'])
+                if gate['resolved_key'] and is_forced:
+                    local_resolved.add(gate['resolved_key'])
             if tm_updates:
                 polish_writes.append(tm_updates)
             if done_records:
                 append_review_done(done_records, path=polish_done_path)
             with _TM_LOCK:
                 polished_total += len(ans)
+                answered_wids.update(ans.keys())
                 changes.extend(local_changes)
+                staged_proposals.extend(local_proposals)
+                pol_unresolved_upserts.extend(local_unresolved)
+                pol_resolved_keys.update(local_resolved)
             return len(ans)
 
         def _pol_sort_key(wid: str):
@@ -5514,6 +6085,30 @@ def run_long_prose_polish(
         finally:
             polish_writes.finish()
             flush_jsonl_tm(polish_done_path)
+            if staged_proposals:
+                persist_review_proposals(staged_proposals)
+            missing_wids = [w for w in candidates if w not in answered_wids]
+            if missing_wids:
+                now_miss = datetime.now(timezone.utc).isoformat(timespec='seconds')
+                for w in missing_wids:
+                    sid, pak_name, _reg, _lbl, tm_k = item_meta[w]
+                    is_forced, _ = _lookup_audit_force_info(plan, pak_name, sid)
+                    if is_forced:
+                        old_zh = resolved_scoped.get((pak_name, sid)) or plan['resolved'][sid]
+                        pol_unresolved_upserts.append({
+                            'key': f'{pak_name}::{sid}', 'wid': w, 'sid': sid, 'ctx': pak_name, 'tm_k': tm_k,
+                            'cur_zh_sha16': text_sha16(old_zh), 'audit_ver': cur_audit_ver,
+                            'stage': 'long_prose_polish', 'status': 'pending_no_response',
+                            'reason': 'polish_no_response', 'source': strings[sid]['s'],
+                            'cur_zh': old_zh, 'proposed_zh': '', 'run': run_tag, 'ts': now_miss,
+                        })
+            if pol_unresolved_upserts or pol_resolved_keys:
+                update_mandatory_audit_state(
+                    upserts=pol_unresolved_upserts,
+                    resolved_keys=pol_resolved_keys,
+                    run_tag=run_tag,
+                    audit_ver=cur_audit_ver,
+                )
 
     changes_csv = OUTPUT_DIR / 'ai_polish_changes.csv'
     buf = io.StringIO(newline='')
@@ -5522,10 +6117,18 @@ def run_long_prose_polish(
     w.writerows(changes)
     changes_csv.parent.mkdir(parents=True, exist_ok=True)
     changes_csv.write_bytes(buf.getvalue().encode('utf-8-sig'))
-    print(f'[长段润色完成] 共润色 {polished_total:,} 条 | 优化 {len(changes):,} 条 | 变更明细: {changes_csv}')
+    print(f'[长段润色完成] 共润色 {polished_total:,} 条 | 直接落盘 {len(changes):,} 条 | 暂存提案 {len(staged_proposals):,} 条 | 变更明细: {changes_csv}')
     if polished_total < len(candidates):
         print(f'未通过润色结构校验 {len(candidates) - polished_total} 条，保留原译，可单独续润。')
-    return {'polished': polished_total, 'pending': len(candidates) - polished_total, 'fixed': len(changes), 'changes': changes, 'changes_csv': changes_csv}
+    return {
+        'polished': polished_total,
+        'pending': len(candidates) - polished_total,
+        'fixed': len(changes),
+        'staged': len(staged_proposals),
+        'unresolved': len(pol_unresolved_upserts),
+        'changes': changes,
+        'changes_csv': changes_csv,
+    }
 
 
 _SERVER_PID_FILE = LOCAL_CACHE / 'llama_server.pid'
@@ -5723,6 +6326,11 @@ def _detect_host_ram_mib() -> int:
 
 
 def _ensure_hf_gguf(repo: str, filenames: list[str], *, revision: str | None = None, required_bytes: int = 20_000_000_000, model_cache: Path) -> str:
+    repo_slug = re.sub(r'[^A-Za-z0-9._-]+', '__', repo).strip('_') or 'model'
+    drive_models_dir = (WORK_ROOT / 'models' / repo_slug) if globals().get('WORK_ROOT') else None
+    local_mirror_dir = Path(model_cache) / 'drive_mirror' / repo_slug
+    use_drive_cache = bool(globals().get('CACHE_MODEL_ON_DRIVE', True)) and drive_models_dir is not None
+
     cached = [try_to_load_from_cache(repo, name, revision=revision, cache_dir=model_cache) for name in filenames]
     cached_bytes = sum(Path(p).stat().st_size for p in cached if isinstance(p, str))
     if not all(isinstance(p, str) for p in cached):
@@ -5730,7 +6338,7 @@ def _ensure_hf_gguf(repo: str, filenames: list[str], *, revision: str | None = N
         if shutil.disk_usage(LOCAL_CACHE).free < need:
             raise RuntimeError(f'Colab 虚拟机磁盘空间不足 (下载 {repo} 需要约 {need / 1e9:.1f} GB 可用空间)。')
     hf_tok: str | bool = os.environ.get('HF_TOKEN') or os.environ.get('HUGGING_FACE_HUB_TOKEN') or False
-    if not hf_tok and IN_COLAB:
+    if not hf_tok and globals().get('IN_COLAB', False):
         try:
             from google.colab import userdata as _colab_ud
             _sec = _colab_ud.get('HF_TOKEN')
@@ -5740,11 +6348,30 @@ def _ensure_hf_gguf(repo: str, filenames: list[str], *, revision: str | None = N
             pass
     weights: list[str] = []
     for name in filenames:
-        backoffs = (12, 25, 45)
+        # 1) Fast path: reuse Drive weight mirror (zero HF requests, immune to 429)
+        drive_file = (drive_models_dir / Path(name).name) if drive_models_dir is not None else None
+        local_mirror_file = local_mirror_dir / Path(name).name
+        if local_mirror_file.is_file() and local_mirror_file.stat().st_size > 0:
+            weights.append(str(local_mirror_file))
+            continue
+        if drive_file is not None and drive_file.is_file() and drive_file.stat().st_size > 0:
+            try:
+                local_mirror_dir.mkdir(parents=True, exist_ok=True)
+                tmp_loc = local_mirror_file.with_suffix(local_mirror_file.suffix + '.tmp')
+                print(f'[权重复用] 命中 Drive 缓存 {drive_file.name}，正在高速拷贝至本地 SSD...', flush=True)
+                shutil.copy2(drive_file, tmp_loc)
+                os.replace(tmp_loc, local_mirror_file)
+                weights.append(str(local_mirror_file))
+                continue
+            except OSError:
+                pass
+        # 2) Fallback: download from HuggingFace with exponential 429/XET backoff
+        backoffs = (15, 35, 75, 120)
         last_exc: Exception | None = None
+        dl_path: str | None = None
         for attempt in range(len(backoffs) + 1):
             try:
-                weights.append(hf_hub_download(repo, name, revision=revision, cache_dir=model_cache, token=hf_tok))
+                dl_path = hf_hub_download(repo, name, revision=revision, cache_dir=model_cache, token=hf_tok)
                 last_exc = None
                 break
             except Exception as exc:
@@ -5765,8 +6392,21 @@ def _ensure_hf_gguf(repo: str, filenames: list[str], *, revision: str | None = N
                     flush=True,
                 )
                 time.sleep(wait_s)
-        if last_exc is not None:
-            raise last_exc
+        if last_exc is not None or not dl_path:
+            raise last_exc or RuntimeError(f'下载权重失败: {repo}/{name}')
+        weights.append(dl_path)
+        # 3) Mirror newly downloaded weight to Drive when space allows (skip silently if tight)
+        if use_drive_cache and drive_file is not None and not drive_file.is_file():
+            try:
+                src_sz = Path(dl_path).stat().st_size
+                drive_models_dir.mkdir(parents=True, exist_ok=True)
+                if shutil.disk_usage(drive_models_dir).free >= src_sz + 2_000_000_000:
+                    tmp_drv = drive_file.with_suffix(drive_file.suffix + '.tmp')
+                    print(f'[权重归档] 正在将 {drive_file.name} 镜像至 Drive 供断连秒级复用...', flush=True)
+                    shutil.copy2(dl_path, tmp_drv)
+                    os.replace(tmp_drv, drive_file)
+            except OSError:
+                pass
     return weights[0]
 
 
@@ -6037,7 +6677,7 @@ def start_llama_server(
 
 def run_secondary_review(data, progress):
     global chosen, active_slots
-    polish_enabled = bool(globals().get('LONG_PROSE_POLISH_ENABLED', True))
+    polish_enabled = bool(globals().get('LONG_PROSE_POLISH_ENABLED', False))
     if not AI_REVIEW_ENABLED and not polish_enabled:
         print('已关闭模型二审与长段润色。')
         return

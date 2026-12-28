@@ -200,6 +200,30 @@ def is_valid_translation(source: str, target: str) -> bool:
 
 _UK_DOT_PREFIX_RE = re.compile(r'\d[A-Z]\d{2}\s*-\s*')
 _UK_DOT_BODY_RE = re.compile(r"[A-Z][\w' &().-]+ to [A-Z][\w' &().-]+\.")
+_PLACE_IMPERATIVE_LEAD_RE = re.compile(
+    r'^(?:stop|proceed|wait|go|pull|head|arrive|depart|enter|exit|reverse|couple|uncouple|switch|change|load|unload|board)\b',
+    re.I,
+)
+
+
+def _is_valid_place_atom(text: str, *, max_len: int = 60) -> bool:
+    """Guard service/track endpoint extraction against prose fragments, unbalanced brackets, or imperative commands."""
+    s = (text or '').strip()
+    if not (2 <= len(s) <= max_len):
+        return False
+    if not any(c.isalpha() for c in s):
+        return False
+    if TOKEN.search(s) or _SENTENCE_WORD_RE.search(s):
+        return False
+    if _PLACE_IMPERATIVE_LEAD_RE.match(s):
+        return False
+    if any(ch in s for ch in (';', '?', '!')):
+        return False
+    if s.endswith((',', ':')) or (s.endswith('.') and not _ABBREV_END_RE.search(s)):
+        return False
+    if s.count('(') != s.count(')') or s.count('[') != s.count(']'):
+        return False
+    return True
 
 
 def decompose_service(source: str):
@@ -261,13 +285,7 @@ def decompose_service(source: str):
     if len(parts) != 2:
         return None
     orig, dest = parts[0].strip(), parts[1].strip()
-    if not (2 <= len(orig) <= 60 and 2 <= len(dest) <= 60):
-        return None
-    if not any(c.isalpha() for c in orig) or not any(c.isalpha() for c in dest):
-        return None
-    if TOKEN.search(orig) or TOKEN.search(dest):
-        return None
-    if _SENTENCE_WORD_RE.search(orig) or _SENTENCE_WORD_RE.search(dest):
+    if not _is_valid_place_atom(orig, max_len=60) or not _is_valid_place_atom(dest, max_len=60):
         return None
 
     return {
@@ -923,6 +941,29 @@ def find_unsolicited_paren_glosses(source: str, target: str) -> list[str]:
     return out
 
 
+_P1_STOPPED_SHORT_EN_RE = re.compile(r'\bstopped\s+short\s+of\b', re.I)
+_P1_STOPPED_SHORT_ZH_BAD_RE = re.compile(r'(?<![不未没非])(?<!没有)(?<!并非)(?<!尚未)已在连挂范围内|(?<![不未没非])(?<!没有)(?<!并非)(?<!尚未)在连挂距离内|范围内停车|过近|太近')
+_P1_CB_OPEN_EN_RE = re.compile(
+    r'\bcircuit\s+breaker\b[^\n]{0,30}\b(?:open(?:ed|s|ing)?|is\s+open)\b'
+    r'|\bopen(?:ed|s|ing)?\b[^\n]{0,20}\bcircuit\s+breaker\b',
+    re.I,
+)
+_P1_CB_OPEN_ZH_BAD_RE = re.compile(r'^(?!.*断开).*(?:(?:断路器|断电器)[^\n]{0,6}(?:打开|开启)|(?:打开|开启)[^\n]{0,6}(?:主电路)?(?:断路器|断电器))')
+_P1_CB_CLOSE_EN_RE = re.compile(
+    r'\bcircuit\s+breaker\b[^\n]{0,40}\bclos(?:e|ed|ing)\b|\bclos(?:e|ed|ing)\b[^\n]{0,30}\bcircuit\s+breaker\b',
+    re.I,
+)
+_P1_CB_CLOSE_ZH_BAD_RE = re.compile(r'^(?!.*合上).*(?:关掉|关闭)[^\n]{0,8}(?:主电路)?(?:断路器|断电器)')
+_P1_RIGHT_ONLY_EN_RE = re.compile(
+    r'^(?!.*\bleft\b).*\b(?:right\s+side|passenger\s+doors?\s+right|right\s+arrow\s+key|right\s+(?:passenger\s+)?doors?)\b',
+    re.I,
+)
+_P1_LEFT_ONLY_EN_RE = re.compile(
+    r'^(?!.*\bright\b).*\b(?:left\s+side|passenger\s+doors?\s+left|left\s+arrow\s+key|left\s+(?:passenger\s+)?doors?)\b',
+    re.I,
+)
+_P1_TAUTOLOGY_ZH_RE = re.compile(r'超控控制')
+
 _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'\bunstick\b', re.I), re.compile(r'解锁|开锁|上锁'), 'unstick it 指排除卡滞/恢复活动，非“解锁”；按上下文译为“解除卡滞”'),
     (re.compile(r'\b(?:Isle\s+of\s+Grain|Grain\s+Oil|Grain\b[^\n]*\bTerminal)\b', re.I), re.compile(r'谷物'), 'Grain Oil Terminal 为格雷恩油库/格雷恩石油码头，Grain 是地名非“谷物”'),
@@ -941,10 +982,10 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'Česká\s+Třebová', re.I), re.compile(r'捷克布杰约维采'), 'Česká Třebová 为“捷克特热博瓦”，非“捷克布杰约维采”'),
     (re.compile(r'\bleft\s+side\b', re.I), re.compile(r'^(?!.*左).*右'), '原文为左侧（left side），译文误作“右”'),
     (re.compile(r'\bright\s+side\b', re.I), re.compile(r'^(?!.*右).*左'), '原文为右侧（right side），译文误作“左”'),
-    (re.compile(r'^(?!.*\bleft\b).*\b(?:passenger\s+doors?\s+right|right\s+arrow\s+key|right\s+(?:passenger\s+)?doors?)\b', re.I), re.compile(r'^(?!.*右).*左'), '原文为右侧/右方向（right），译文误作“左”'),
-    (re.compile(r'^(?!.*\bright\b).*\b(?:passenger\s+doors?\s+left|left\s+arrow\s+key|left\s+(?:passenger\s+)?doors?)\b', re.I), re.compile(r'^(?!.*左).*右'), '原文为左侧/左方向（left），译文误作“右”'),
-    (re.compile(r'\bcircuit\s+breaker\b[^\n]{0,30}\b(?:open(?:ed|s|ing)?|is\s+open)\b|\bopen(?:ed|s|ing)?\b[^\n]{0,20}\bcircuit\s+breaker\b', re.I), re.compile(r'^(?!.*断开).*(?:(?:断路器|断电器)[^\n]{0,6}(?:打开|开启)|(?:打开|开启)[^\n]{0,6}(?:主电路)?(?:断路器|断电器))'), '断路器 open 应译作“断开”，严禁直译为“打开/开启”'),
-    (re.compile(r'\bcircuit\s+breaker\b[^\n]{0,40}\bclos(?:e|ed|ing)\b|\bclos(?:e|ed|ing)\b[^\n]{0,30}\bcircuit\s+breaker\b', re.I), re.compile(r'^(?!.*合上).*(?:关掉|关闭)[^\n]{0,8}(?:主电路)?(?:断路器|断电器)'), '断路器 close 应译作“合上/闭合”，严禁反译为“关掉/关闭”'),
+    (_P1_RIGHT_ONLY_EN_RE, re.compile(r'^(?!.*右).*左'), '原文为右侧/右方向（right），译文误作“左”'),
+    (_P1_LEFT_ONLY_EN_RE, re.compile(r'^(?!.*左).*右'), '原文为左侧/左方向（left），译文误作“右”'),
+    (_P1_CB_OPEN_EN_RE, _P1_CB_OPEN_ZH_BAD_RE, '断路器 open 应译作“断开”，严禁直译为“打开/开启”'),
+    (_P1_CB_CLOSE_EN_RE, _P1_CB_CLOSE_ZH_BAD_RE, '断路器 close 应译作“合上/闭合”，严禁反译为“关掉/关闭”'),
     (re.compile(r'^Class\s+\d+', re.I), re.compile(r'^车型\s*\d+'), '英国铁路 Class XX 应保留“Class XX”编号，禁止译为“车型 XX”或“XX 型”'),
     (re.compile(r'\bCabin\s+Lights\s+(?:On|Off)\b', re.I), re.compile(r'车厢灯'), 'Cabin Lights 应译为“驾驶室照明”以保持与官方一致'),
     (re.compile(r'\bCross[\s-]+City\b', re.I), re.compile(r'交叉城市'), 'Cross City 为“伯明翰跨城线/跨城线”，禁止直译为“交叉城市”'),
@@ -963,7 +1004,7 @@ _DOMAIN_BAD_RULES: list[tuple[re.Pattern, re.Pattern, str]] = [
     (re.compile(r'\bMedway\s+Valley\b', re.I), re.compile(r'梅德韦谷'), 'Medway Valley 请统一译作“梅德韦河谷”（如“梅德韦河谷线”），勿漏掉“河”字'),
     (re.compile(r'\bTrafford\s+Park\b', re.I), re.compile(r'特拉福德帕克'), 'Trafford Park 应译作“特拉福德公园”，勿音译为“特拉福德帕克”'),
     (re.compile(r'\bwagon\s+train\b', re.I), re.compile(r'货车列车'), 'wagon train 应译为“货运列车”，勿直译为“货车列车”'),
-    (re.compile(r'\bstopped\s+short\s+of\b', re.I), re.compile(r'(?<![不未没非])(?<!没有)(?<!并非)(?<!尚未)已在连挂范围内|(?<![不未没非])(?<!没有)(?<!并非)(?<!尚未)在连挂距离内|范围内停车|过近|太近'), 'stopped short of 指未到达/提前停车，严禁反译为“已在连挂范围内/范围内停车/过近/太近”'),
+    (_P1_STOPPED_SHORT_EN_RE, _P1_STOPPED_SHORT_ZH_BAD_RE, 'stopped short of 指未到达/提前停车，严禁反译为“已在连挂范围内/范围内停车/过近/太近”'),
     (re.compile(r'\bDunblane\b', re.I), re.compile(r'阿洛厄'), 'Dunblane 应译为“邓布兰”，勿误译为“阿洛厄”'),
     (re.compile(r'\bCardiff\s+Central\b', re.I), re.compile(r'坎顿车库'), 'Cardiff Central 应译为“卡迪夫中央站”，勿误译为“坎顿车库”'),
     (re.compile(r'\bTilbury\b', re.I), re.compile(r'蒂尔堡'), '英国泰晤士河口 Tilbury 应译作“蒂尔伯里”，勿混淆为荷兰“蒂尔堡”（Tilburg）'),
@@ -1177,6 +1218,8 @@ def assess_station_confidence(
         reasons.append('leftover_latin')
     if wiki_checked and not verified_by_wiki:
         reasons.append('wiki_unverified')
+    elif not wiki_checked and not verified_by_wiki:
+        reasons.append('unverified_offline')
 
     hard_flags = {'too_short_zh', 'length_mismatch', 'leftover_latin'}
     if any(r in hard_flags for r in reasons) or ('wiki_unverified' in reasons and 'facility_not_station' in reasons):
@@ -1586,13 +1629,13 @@ def decompose_location_track(source: str) -> dict | None:
     m_portal = _PORTAL_RE.match(s)
     if m_portal:
         place = m_portal.group(2).strip()
-        if 2 <= len(place) <= 65 and any(c.isalpha() for c in place) and not _SENTENCE_WORD_RE.search(place) and not place.endswith(('.', '!', '?')):
+        if _is_valid_place_atom(place, max_len=65):
             return {'kind': 'portal', 'dir': m_portal.group(1).lower(), 'places': [place]}
 
     m_pair = _TRACK_PAIR_RE.match(s)
     if m_pair:
         p1, n1, p2, n2 = m_pair.group(1).strip(), m_pair.group(2), m_pair.group(3).strip(), m_pair.group(4)
-        if all(2 <= len(p) <= 65 and any(c.isalpha() for c in p) and not _SENTENCE_WORD_RE.search(p) and not p.endswith(('.', '!', '?')) for p in (p1, p2)):
+        if all(_is_valid_place_atom(p, max_len=65) for p in (p1, p2)):
             return {'kind': 'track_pair', 'places': [p1, p2], 'n1': n1, 'n2': n2}
 
     m_bare = _TRACK_BARE_RE.match(s)
@@ -1604,7 +1647,7 @@ def decompose_location_track(source: str) -> dict | None:
     m_trk = _TRACK_PLACE_RE.match(s)
     if m_trk:
         place, unit, num = m_trk.group(1).strip(), re.sub(r'[\s#]+', '', m_trk.group(2).lower()), m_trk.group(3)
-        if 2 <= len(place) <= 65 and any(c.isalpha() for c in place) and not _SENTENCE_WORD_RE.search(place) and not place.endswith(('.', '!', '?')):
+        if _is_valid_place_atom(place, max_len=65):
             return {'kind': 'track_place', 'places': [place], 'unit': unit, 'num': num}
     return None
 
@@ -2730,28 +2773,7 @@ def _compile_longest_match_sub(pairs: tuple[tuple[str, str], ...]) -> tuple[re.P
 _LEGACY_ZH_GLOBAL_RE, _LEGACY_ZH_GLOBAL_MAP = _compile_longest_match_sub(_LEGACY_ZH_GLOBAL_SUBS)
 _LEGACY_ZH_BR204_RE, _LEGACY_ZH_BR204_MAP = _compile_longest_match_sub(_LEGACY_ZH_BR204_SUBS)
 
-_P1_STOPPED_SHORT_EN_RE = re.compile(r'\bstopped\s+short\s+of\b', re.I)
-_P1_STOPPED_SHORT_ZH_BAD_RE = re.compile(r'(?<![不未没非])(?<!没有)(?<!并非)(?<!尚未)已在连挂范围内|(?<![不未没非])(?<!没有)(?<!并非)(?<!尚未)在连挂距离内|范围内停车|过近|太近')
-_P1_CB_OPEN_EN_RE = re.compile(
-    r'\bcircuit\s+breaker\b[^\n]{0,30}\b(?:open(?:ed|s|ing)?|is\s+open)\b'
-    r'|\bopen(?:ed|s|ing)?\b[^\n]{0,20}\bcircuit\s+breaker\b',
-    re.I,
-)
-_P1_CB_OPEN_ZH_BAD_RE = re.compile(r'^(?!.*断开).*(?:(?:断路器|断电器)[^\n]{0,6}(?:打开|开启)|(?:打开|开启)[^\n]{0,6}(?:主电路)?(?:断路器|断电器))')
-_P1_CB_CLOSE_EN_RE = re.compile(
-    r'\bcircuit\s+breaker\b[^\n]{0,40}\bclos(?:e|ed|ing)\b|\bclos(?:e|ed|ing)\b[^\n]{0,30}\bcircuit\s+breaker\b',
-    re.I,
-)
-_P1_CB_CLOSE_ZH_BAD_RE = re.compile(r'^(?!.*合上).*(?:关掉|关闭)[^\n]{0,8}(?:主电路)?(?:断路器|断电器)')
-_P1_RIGHT_ONLY_EN_RE = re.compile(
-    r'^(?!.*\bleft\b).*\b(?:right\s+side|passenger\s+doors?\s+right|right\s+arrow\s+key|right\s+(?:passenger\s+)?doors?)\b',
-    re.I,
-)
-_P1_LEFT_ONLY_EN_RE = re.compile(
-    r'^(?!.*\bright\b).*\b(?:left\s+side|passenger\s+doors?\s+left|left\s+arrow\s+key|left\s+(?:passenger\s+)?doors?)\b',
-    re.I,
-)
-_P1_TAUTOLOGY_ZH_RE = re.compile(r'超控控制')
+# Shared P1/Domain regex constants are defined above _DOMAIN_MISTRANSLATIONS so both rulesets stay strictly unified.
 _P1_HEADCODE_NUM_RE = re.compile(r'(?<![A-Za-z0-9])(\d{3}[A-Z]?-\d{1,2})(?![A-Za-z0-9])')
 _CTRL_PROMPT_EN_RE = re.compile(
     r'\b(?i:press|push|hold|release|set|turn|flip|toggle)\s+(?:(?i:the)\s+)?([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,}){1,2})\b[^\n]{0,24}\b(?i:button|switch|lever|key|valve)\b',

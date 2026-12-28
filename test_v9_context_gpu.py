@@ -1365,6 +1365,7 @@ class V9ContextAndGpuTests(unittest.TestCase):
 
             ns['llm_review_batch'] = _fake_review_batch
             ns['AI_POLISH_DONE_PATH'] = done_path
+            ns['REVIEW_STAGE_PROPOSALS'] = False  # Legacy direct-write mode; default staging gate is tested in test_production_workflow_gates.py
             res = ns['run_long_prose_polish'](
                 strings, {}, {}, {}, {},
                 endpoint_url='http://127.0.0.1:0',
@@ -1684,6 +1685,7 @@ class V9ContextAndGpuTests(unittest.TestCase):
                 return out
 
             ns['llm_review_batch'] = fake_llm_review_batch
+            ns['REVIEW_STAGE_PROPOSALS'] = False  # Legacy direct-write mode; default staging gate is tested in test_production_workflow_gates.py
             res = ns['run_review_arbiter'](
                 plan, strings, changes,
                 endpoint_url='http://127.0.0.1:0', model_name='gemma4-31b',
