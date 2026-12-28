@@ -35,10 +35,12 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec='seconds')
 
 
-def _safe_run_dir_name(run_tag: str) -> str:
+def _safe_run_dir_name(run_tag: str, input_sha: str = '') -> str:
     raw = str(run_tag or 'default').strip() or 'default'
     slug = re.sub(r'[^A-Za-z0-9._-]+', '_', raw).strip('._-') or 'run'
     digest = hashlib.sha256(raw.encode('utf-8')).hexdigest()[:8]
+    if input_sha:
+        return f'{slug[:40]}-{digest}-{str(input_sha)[:8]}'
     return f'{slug[:48]}-{digest}'
 
 
@@ -95,8 +97,8 @@ class RunStorage:
         self.releases_dir = self.work_root / 'releases'
         self.dossiers_dir = self.lib_dir / 'dossiers'
 
-        # Strictly per-run isolated output directory
-        self.run_output_dir = self.output_dir / 'runs' / _safe_run_dir_name(self.run_tag)
+        # Strictly per-run & per-input isolated output directory
+        self.run_output_dir = self.output_dir / 'runs' / _safe_run_dir_name(self.run_tag, self.input_sha)
 
         self.lib_dir.mkdir(parents=True, exist_ok=True)
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -400,7 +402,7 @@ class RunStorage:
             by_key: dict[tuple[str, str, str], dict[str, Any]] = {
                 (str(r.get('stage', '')), str(r.get('ctx', '')), str(r.get('sid', ''))): r
                 for r in existing
-                if r.get('run') == self.run_tag
+                if r.get('run') == self.run_tag and self._matches_input_sha(r)
             }
             for row in rows:
                 tagged = {
@@ -460,7 +462,12 @@ class RunStorage:
             _atomic_write_json(self.unresolved_legacy_path, list(items.values()))
             return payload
 
-    def verify_mandatory_audit_gate(self, *, require_file: bool = False) -> None:
+    def verify_mandatory_audit_gate(
+        self,
+        *,
+        require_file: bool = False,
+        expected_mandatory: dict[str, dict[str, str]] | None = None,
+    ) -> None:
         if not self.mandatory_audit_path.is_file():
             if self.unresolved_legacy_path.is_file():
                 loaded = json.loads(self.unresolved_legacy_path.read_text(encoding='utf-8'))
@@ -487,6 +494,21 @@ class RunStorage:
             raise RuntimeError(
                 f'存在 {max(len(items), cnt)} 条必审项尚未闭环（详见 {self.mandatory_audit_path}），拒绝出包！'
             )
+        if require_file and expected_mandatory:
+            done = self.load_review_done()
+            missing: list[str] = []
+            for ledger_key, info in sorted(expected_mandatory.items()):
+                rec = done.get(info['tm_key'])
+                if (
+                    rec is None
+                    or rec.get('status') not in ('OK', 'direct', 'staged')
+                    or rec.get('zh_hash') != info['zh_hash']
+                ):
+                    missing.append(ledger_key)
+            if missing:
+                raise RuntimeError(
+                    f'必审覆盖不完整：{len(missing)} 条必审项缺少当前译文版本的有效二审结论（示例: {missing[:3]}），拒绝出包！'
+                )
 
     # --- Per-run CSV reports ---
     def write_stage1_stations_review(self, rows: list[dict[str, Any]]) -> None:

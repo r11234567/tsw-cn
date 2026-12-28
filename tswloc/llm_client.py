@@ -207,14 +207,10 @@ def run_parallel_batches(
     if not batches:
         return []
     workers = max(1, int(max_workers or 1))
-    if workers == 1 or len(batches) == 1:
+    if watchdog is None and (workers == 1 or len(batches) == 1):
         results: list[Any] = []
         for batch in batches:
-            if watchdog is not None:
-                watchdog.check()
             res = worker_fn(batch)
-            if watchdog is not None:
-                watchdog.heartbeat()
             results.append(res)
         return results
 
@@ -509,18 +505,34 @@ class LlamaServerManager:
             self.stop()
 
 
-def is_fatal_backend_error(exc: BaseException) -> bool:
-    """Return True for OOM / dead server / watchdog errors that must bubble up to stage recovery."""
-    if isinstance(exc, TimeoutError) and '看门狗熔断' in str(exc):
+def is_budget_stop_error(exc: BaseException) -> bool:
+    """Return True for commercial API BudgetStop signals (must abort immediately with zero retries)."""
+    return type(exc).__name__ == 'BudgetStop'
+
+
+def is_backend_service_error(exc: BaseException) -> bool:
+    """Return True for OOM / timeout / HTTP 5xx/429 / dead server / watchdog errors that must bubble to recovery."""
+    if isinstance(exc, TimeoutError):
         return True
-    if isinstance(exc, (requests.ConnectionError, ConnectionError, BrokenPipeError)):
+    if isinstance(exc, (requests.ConnectionError, requests.Timeout, ConnectionError, BrokenPipeError)):
         return True
+    if isinstance(exc, requests.HTTPError):
+        resp = getattr(exc, 'response', None)
+        code = getattr(resp, 'status_code', None)
+        if code in (429, 500, 502, 503, 504):
+            return True
     low = str(exc).lower()
     return any(k in low for k in (
         'out of memory', 'cuda error', 'ggml_backend_cuda', 'cudamalloc',
         'failed to allocate', 'connection refused', 'remotedisconnected',
-        'broken pipe', 'server exited',
+        'broken pipe', 'server exited', 'readtimeout', 'connecttimeout',
+        'temporarily unavailable', '502', '503', '504', '看门狗熔断',
     ))
+
+
+def is_fatal_backend_error(exc: BaseException) -> bool:
+    """Alias/superset for callers checking errors that must bypass batch-level swallowing."""
+    return is_budget_stop_error(exc) or is_backend_service_error(exc)
 
 
 def decide_recovery_action(
@@ -582,7 +594,7 @@ def translate_with_bisect(
     try:
         outputs = client.translate_batch(system_prompt, payload_rows)
     except Exception as exc:
-        if is_fatal_backend_error(exc):
+        if is_budget_stop_error(exc) or is_backend_service_error(exc):
             raise
         if len(rows) == 1:
             if _depth < max_depth:

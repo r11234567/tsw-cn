@@ -35,10 +35,14 @@ def run_stage1_stations(
     batch_rows: int = 20,
     max_workers: int = 1,
     watchdog: StallWatchdog | None = None,
+    reuse_all_runs: bool = False,
 ) -> tuple[dict[str, str], list[dict[str, Any]]]:
     """Translate unique station atoms (with optional concurrency & watchdog), audit confidence, persist CSV."""
-    existing = storage.load_station_tm()
-    station_zh: dict[str, str] = {k: str(v['zh']) for k, v in existing.items() if v.get('zh')}
+    station_zh: dict[str, str] = {k: str(v) for k, v in (plan.get('station_tm') or {}).items() if v}
+    existing = storage.load_station_tm(reuse_all_runs=reuse_all_runs)
+    for k, v in existing.items():
+        if v.get('zh'):
+            station_zh[k] = str(v['zh'])
     queue: list[str] = [sk for sk in plan.get('station_queue', ()) if sk not in station_zh]
     station_texts: dict[str, str] = plan.get('station_texts') or {}
     station_regions: dict[str, str] = plan.get('station_regions') or {}
@@ -146,15 +150,17 @@ def run_stage2_translate(
     client: OpenAICompatClient,
     station_zh: dict[str, str] | None = None,
     dossiers: dict[str, dict[str, Any]] | None = None,
+    dossier_enabled: bool = False,
     batch_rows: int = 40,
     max_batch_chars: int = 3800,
     rolling_window: int = 6,
     max_workers: int = 1,
     watchdog: StallWatchdog | None = None,
 ) -> dict[str, Any]:
-    """Context-first per-module translation with concurrent batch execution, watchdog & rolling context reset."""
+    """Context-first per-module translation with wave-based rolling context, isolated work IDs & watchdog."""
     st_map = station_zh or {}
     dossiers_map = dict(dossiers or {})
+    use_dossiers = bool(dossier_enabled or dossiers_map)
     resolved = dict(plan.get('resolved_layers') or {})
     resolved_scoped: dict[tuple[str, str], str] = dict(plan.get('resolved_scoped') or {})
     item_meta: dict[str, dict[str, Any]] = plan.get('item_meta') or {}
@@ -167,12 +173,12 @@ def run_stage2_translate(
     last_pak = ''
 
     for gkey in sorted(module_groups.keys()):
-        sids = [s for s in module_groups[gkey] if s not in resolved]
-        if not sids:
+        wids = [w for w in module_groups[gkey] if w not in resolved]
+        if not wids:
             continue
 
-        cur_pak = item_meta[sids[0]]['pak']
-        if cur_pak != last_pak:
+        cur_pak = item_meta[wids[0]]['pak']
+        if use_dossiers and cur_pak != last_pak:
             last_pak = cur_pak
             if cur_pak not in dossiers_map:
                 disk_dossier = load_dossier(storage.dossiers_dir, cur_pak)
@@ -183,8 +189,10 @@ def run_stage2_translate(
         pending_llm: list[str] = []
         assembled_to_save: list[dict[str, Any]] = []
 
-        for sid in sids:
-            meta = item_meta[sid]
+        for wid in wids:
+            meta = item_meta[wid]
+            raw_sid = meta.get('sid', wid)
+            target_paks = meta.get('paks') or [meta['pak']]
             src = meta['source']
             svc = meta.get('service_parts')
             loc = meta.get('track_parts')
@@ -196,9 +204,10 @@ def run_stage2_translate(
                     if zh_raw:
                         zh = rules.normalize_post(zh_raw, meta['pak'])
                         if not rules.check_p1(src, zh, stage='translate_hard'):
-                            resolved[sid] = ('station_assembled', zh)
-                            resolved_scoped[(meta['pak'], sid)] = zh
-                            assembled_to_save.append({'k': meta['tm_key'], 'sid': sid, 's': src, 'zh': zh, 'layer': 'station_assembled', 'pak': meta['pak']})
+                            resolved[wid] = ('station_assembled', zh)
+                            for pk in target_paks:
+                                resolved_scoped[(pk, raw_sid)] = zh
+                            assembled_to_save.append({'k': meta['tm_key'], 'sid': raw_sid, 'wid': wid, 's': src, 'zh': zh, 'layer': 'station_assembled', 'pak': meta['pak']})
                             assembled_count += 1
                             continue
             elif loc:
@@ -209,12 +218,13 @@ def run_stage2_translate(
                     if zh_raw:
                         zh = rules.normalize_post(zh_raw, meta['pak'])
                         if not rules.check_p1(src, zh, stage='translate_hard'):
-                            resolved[sid] = ('track_assembled', zh)
-                            resolved_scoped[(meta['pak'], sid)] = zh
-                            assembled_to_save.append({'k': meta['tm_key'], 'sid': sid, 's': src, 'zh': zh, 'layer': 'track_assembled', 'pak': meta['pak']})
+                            resolved[wid] = ('track_assembled', zh)
+                            for pk in target_paks:
+                                resolved_scoped[(pk, raw_sid)] = zh
+                            assembled_to_save.append({'k': meta['tm_key'], 'sid': raw_sid, 'wid': wid, 's': src, 'zh': zh, 'layer': 'track_assembled', 'pak': meta['pak']})
                             assembled_count += 1
                             continue
-            pending_llm.append(sid)
+            pending_llm.append(wid)
 
         if assembled_to_save:
             storage.append_ai_tm(assembled_to_save)
@@ -222,53 +232,53 @@ def run_stage2_translate(
             continue
 
         by_role: dict[str, list[str]] = {}
-        for sid in pending_llm:
-            by_role.setdefault(item_meta[sid]['role'], []).append(sid)
+        for wid in pending_llm:
+            by_role.setdefault(item_meta[wid]['role'], []).append(wid)
 
-        dossier_block = format_dossier_block(dossiers_map.get(cur_pak))
-        for role, role_sids in by_role.items():
+        dossier_block = format_dossier_block(dossiers_map.get(cur_pak)) if use_dossiers else ''
+        for role, role_wids in by_role.items():
             sys_prompt = kb.render_role_system_prompt(role, dossier_block=dossier_block)
 
             batches: list[list[str]] = []
             cur: list[str] = []
             cur_chars = 0
-            for sid in role_sids:
-                s_len = len(item_meta[sid]['source'])
+            for wid in role_wids:
+                s_len = len(item_meta[wid]['source'])
                 if cur and (len(cur) >= batch_rows or cur_chars + s_len > max_batch_chars):
                     batches.append(cur)
                     cur = []
                     cur_chars = 0
-                cur.append(sid)
+                cur.append(wid)
                 cur_chars += s_len
             if cur:
                 batches.append(cur)
 
-            def _run_batch(batch_sids: list[str]):
+            def _run_batch(batch_wids: list[str]):
                 token_maps: dict[str, list[tuple[str, str]]] = {}
                 rows: list[dict[str, Any]] = []
                 recent_snapshot = list(recent_ctx) if rolling_window > 0 else []
-                for sid in batch_sids:
-                    meta = item_meta[sid]
+                for wid in batch_wids:
+                    meta = item_meta[wid]
                     src = meta['source']
                     masked, saved = mask_protected(src)
-                    token_maps[sid] = saved
-                    row_obj: dict[str, Any] = {'id': sid, 'src': masked, 'pak': meta['pak'], 'ctx': meta['ctx_label']}
+                    token_maps[wid] = saved
+                    row_obj: dict[str, Any] = {'id': wid, 'src': masked, 'pak': meta['pak'], 'ctx': meta['ctx_label']}
                     if callable(match_terms_for):
                         terms = match_terms_for(src, meta['region'], meta['pak'])
                         if terms:
                             row_obj['terms'] = terms
-                    if recent_snapshot and sid == batch_sids[0]:
+                    if recent_snapshot and wid == batch_wids[0]:
                         row_obj['recent_module_translations'] = recent_snapshot
                     rows.append(row_obj)
 
                 def _validate(row: dict[str, Any], raw_zh: str) -> list[str]:
-                    sid = str(row['id'])
-                    src = item_meta[sid]['source']
-                    zh = unmask_protected(raw_zh, token_maps.get(sid, []))
+                    wid = str(row['id'])
+                    src = item_meta[wid]['source']
+                    zh = unmask_protected(raw_zh, token_maps.get(wid, []))
                     if zh is None:
                         return ['marker_restore']
                     zh = restore_line_endings(src, normalize_zh_punctuation(src, zh))
-                    zh = rules.normalize_post(zh, item_meta[sid]['pak'])
+                    zh = rules.normalize_post(zh, item_meta[wid]['pak'])
                     if not zh or not zh.strip():
                         return ['empty']
                     if not HAN.search(zh) and len(src.strip()) >= 6:
@@ -280,36 +290,44 @@ def run_stage2_translate(
                 accepted, failed = translate_with_bisect(client, sys_prompt, rows, validator=_validate)
                 return token_maps, accepted, failed
 
-            batch_results = run_parallel_batches(batches, _run_batch, max_workers=max_workers, watchdog=watchdog)
-            to_save: list[dict[str, Any]] = []
-            for token_maps, accepted, failed in batch_results:
-                for sid, raw_zh in accepted.items():
-                    meta = item_meta[sid]
-                    src = meta['source']
-                    zh = unmask_protected(raw_zh, token_maps.get(sid, []))
-                    if zh is None:
-                        continue
-                    zh = restore_line_endings(src, normalize_zh_punctuation(src, zh))
-                    zh = rules.normalize_post(zh, meta['pak'])
-                    resolved[sid] = ('ai_llm', zh)
-                    resolved_scoped[(meta['pak'], sid)] = zh
-                    to_save.append({
-                        'k': meta['tm_key'],
-                        'sid': sid,
-                        's': src,
-                        'zh': zh,
-                        'layer': 'ai_llm',
-                        'pak': meta['pak'],
-                        'role': role,
-                        'mod': meta['module'],
-                    })
-                    recent_ctx.append({'src': src[:120], 'zh': zh[:120]})
-                    translated_count += 1
-                for f in failed:
-                    failed_items.append(f)
-                    storage.append_failure_event('stage2_translate', str(f.get('error') or f.get('defect') or 'failed'), {'id': f.get('id'), 'pak': cur_pak})
-            if to_save:
-                storage.append_ai_tm(to_save)
+            # Wave-based execution: concurrent inside each wave, rolling context updated between waves
+            wave_size = max(1, int(max_workers or 1))
+            for wave_start in range(0, len(batches), wave_size):
+                wave = batches[wave_start:wave_start + wave_size]
+                batch_results = run_parallel_batches(wave, _run_batch, max_workers=wave_size, watchdog=watchdog)
+                to_save: list[dict[str, Any]] = []
+                for token_maps, accepted, failed in batch_results:
+                    for wid, raw_zh in accepted.items():
+                        meta = item_meta[wid]
+                        raw_sid = meta.get('sid', wid)
+                        target_paks = meta.get('paks') or [meta['pak']]
+                        src = meta['source']
+                        zh = unmask_protected(raw_zh, token_maps.get(wid, []))
+                        if zh is None:
+                            continue
+                        zh = restore_line_endings(src, normalize_zh_punctuation(src, zh))
+                        zh = rules.normalize_post(zh, meta['pak'])
+                        resolved[wid] = ('ai_llm', zh)
+                        for pk in target_paks:
+                            resolved_scoped[(pk, raw_sid)] = zh
+                        to_save.append({
+                            'k': meta['tm_key'],
+                            'sid': raw_sid,
+                            'wid': wid,
+                            's': src,
+                            'zh': zh,
+                            'layer': 'ai_llm',
+                            'pak': meta['pak'],
+                            'role': role,
+                            'mod': meta['module'],
+                        })
+                        recent_ctx.append({'src': src[:120], 'zh': zh[:120]})
+                        translated_count += 1
+                    for f in failed:
+                        failed_items.append(f)
+                        storage.append_failure_event('stage2_translate', str(f.get('error') or f.get('defect') or 'failed'), {'id': f.get('id'), 'pak': cur_pak})
+                if to_save:
+                    storage.append_ai_tm(to_save)
 
     plan['resolved_layers'] = resolved
     plan['resolved_scoped'] = resolved_scoped

@@ -256,6 +256,7 @@ CFG = WorkflowConfig(
     arbiter_batch_rows=AI_REVIEW_ARBITER_BATCH_ROWS,
     polish_batch_rows=LONG_PROSE_BATCH_ROWS,
     max_workers=GPU_PROFILE['slots'],
+    review_max_workers=GPU_PROFILE['review_slots'],
     dossier_enabled=DOSSIER_ENABLED,
 )
 WF = TranslationWorkflow(CFG)

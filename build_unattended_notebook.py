@@ -108,6 +108,7 @@ CFG = WorkflowConfig(
     max_recoveries=UNATTENDED_MAX_RECOVERIES,
     stubborn_fallback_max=UNATTENDED_STUBBORN_FALLBACK_MAX,
     max_workers=_FORCED_SLOTS,
+    review_max_workers=GPU_PROFILE['review_slots'],
     release_prefix=UNATTENDED_RELEASE_PREFIX,
 )
 WF = TranslationWorkflow(CFG)
@@ -135,7 +136,7 @@ print(f'无人值守初始化完成 | GPU={GPU_NAME} | kb_sha256={WF.kb.sha256[:
 UNATTENDED_CELL2 = dedent('''
 import os
 
-def _ensure_stage_model(model_kind: str, slots_override: int | None = None):
+def _ensure_stage_model(model_kind: str, slots_override: int | None = None, force_restart: bool = False):
     if model_kind == 'review':
         if not AI_REVIEW_ENABLED:
             return WF.main_client
@@ -149,11 +150,17 @@ def _ensure_stage_model(model_kind: str, slots_override: int | None = None):
         effort, budget = 'off', 0
         quant = L4_QUANT if 'qwen3.8' in target_model else None
 
-    if SERVER_MGR.active_model == target_model and SERVER_MGR.active_slots == target_slots and SERVER_MGR.proc is not None and SERVER_MGR.proc.poll() is None:
+    if (
+        not force_restart
+        and SERVER_MGR.active_model == target_model
+        and SERVER_MGR.active_slots == target_slots
+        and SERVER_MGR.proc is not None
+        and SERVER_MGR.proc.poll() is None
+    ):
         return WF.review_client if model_kind == 'review' else WF.main_client
     SERVER_MGR.stop()
     time.sleep(2)
-    return SERVER_MGR.start(
+    cli = SERVER_MGR.start(
         target_model,
         quant=quant,
         slots=target_slots,
@@ -161,6 +168,11 @@ def _ensure_stage_model(model_kind: str, slots_override: int | None = None):
         reasoning_effort=effort,
         reasoning_budget=budget,
     )
+    if model_kind == 'review':
+        WF.active_review_max_workers = int(SERVER_MGR.active_slots or target_slots)
+    else:
+        WF.active_max_workers = int(SERVER_MGR.active_slots or target_slots)
+    return cli
 
 def _on_recover(stage_name: str, action: str, reason: str):
     print(f'[自动恢复] stage={stage_name} action={action} reason={reason}', flush=True)

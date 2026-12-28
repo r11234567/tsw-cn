@@ -22,7 +22,7 @@ import requests
 from .locres import build_locmeta_bytes, read as read_locres, save as save_locres
 from .rules_engine import RulesEngine
 from .storage import RunStorage, can_prune_stale
-from .text_utils import check_table_term_consistency, is_translatable, normalize_zh_punctuation
+from .text_utils import check_table_term_consistency, is_translatable, normalize_zh_punctuation, text_sha16
 
 REPAK_LINUX_URL = 'https://github.com/trumank/repak/releases/download/v0.2.3/repak_cli-x86_64-unknown-linux-gnu.tar.xz'
 REPAK_LINUX_SHA256 = '933bdb8e26f34e8fd70ea50201efca39df041de58aa83b1cd6eb83da124a2046'
@@ -193,19 +193,36 @@ def pack_and_archive(
     require_audit_file: bool = True,
     extra_log: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Enforce dual gates (completeness + mandatory audit ledger + unified P1 across DLC & Mods), pack & archive."""
-    storage.verify_mandatory_audit_gate(require_file=require_audit_file)
-
-    if prune_library and can_prune_stale(bundle_mode, scope):
-        storage.compact_and_purge_tm(set(strings.keys()), prune_stale=True)
-
+    """Enforce dual gates (completeness + mandatory audit coverage + unified P1 across DLC & Mods), pack & archive."""
     resolved: dict[str, tuple[str, str]] = plan.get('resolved_layers') or {}
     resolved_scoped: dict[tuple[str, str], str] = plan.get('resolved_scoped') or {}
+    isolated_sids: set[str] = set(plan.get('isolated_sids') or ())
     key_edits: dict[tuple[str, str], dict[str, Any]] = plan.get('key_edits') or {}
     excl_dlc = {p.strip().lower() for p in (exclude_dlc_paks or ()) if str(p).strip()}
     excl_mod = {p.strip().lower() for p in (exclude_mod_paks or ()) if str(p).strip()}
     effective_filter = canary_paks if canary_paks else pilot_paks
     allow_set = {p.strip().lower() for p in (effective_filter or ()) if str(p).strip()}
+
+    expected_mandatory: dict[str, dict[str, str]] = {}
+    for lkey, info in (plan.get('required_mandatory') or {}).items():
+        pk = str(info.get('pak') or '')
+        if _matches_set(pk, '', excl_dlc) or _matches_set(pk, '', excl_mod):
+            continue
+        if allow_set and not _matches_set(pk, '', allow_set):
+            continue
+        zh_cur = resolved_scoped.get((pk, info['sid']))
+        if zh_cur is None and info['wid'] in resolved:
+            zh_cur = resolved[info['wid']][1]
+        zh_hash = text_sha16(str(zh_cur).strip()) if zh_cur is not None else '__UNTRANSLATED__'
+        expected_mandatory[lkey] = {'tm_key': str(info['tm_key']), 'zh_hash': zh_hash}
+
+    storage.verify_mandatory_audit_gate(
+        require_file=(require_audit_file and not allow_partial),
+        expected_mandatory=(expected_mandatory if not allow_partial else None),
+    )
+
+    if prune_library and can_prune_stale(bundle_mode, scope):
+        storage.compact_and_purge_tm(set(strings.keys()), prune_stale=True)
 
     p1_blockers: list[dict[str, Any]] = []
     review_rows: list[dict[str, Any]] = []
@@ -246,7 +263,7 @@ def pack_and_archive(
             _record_qa(pak_name, slot, key, src, zh)
             return key, h, src, zh
         cand = resolved_scoped.get((pak_name, sid))
-        if cand is None and sid in resolved:
+        if cand is None and sid not in isolated_sids and sid in resolved:
             cand = resolved[sid][1]
         if cand is not None:
             zh = rules.normalize_post(normalize_zh_punctuation(src, str(cand)), pak_name)

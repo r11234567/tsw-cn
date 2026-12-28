@@ -780,6 +780,8 @@ def main(argv=None):
             print(f'[官中审计重翻] 加载精准重翻键 {len(audit_retranslate_exact):,} 个（含错因 {len(audit_retranslate_info):,} 个），整包重翻目标 {len(set(overhaul_targets))} 个', flush=True)
 
         # Dynamically promote any official DLC whose audit retranslate rate >= overhaul_retranslate_rate_threshold
+        threshold_metrics: dict[str, dict[str, Any]] = {}
+        threshold_all_exceeded: list[str] = []
         if audit_driven_mode and audit_retranslate_exact and overhaul_rate_threshold > 0:
             pak_trans_total: Counter[str] = Counter()
             pak_bad_total: Counter[str] = Counter()
@@ -797,15 +799,19 @@ def main(argv=None):
                         pak_bad_total[pk_name] += 1
             for pk_name, total_k in sorted(pak_trans_total.items()):
                 bad_k = pak_bad_total.get(pk_name, 0)
-                if total_k > 0 and (bad_k / total_k) >= overhaul_rate_threshold:
-                    if pk_name not in resolved_overhaul_paks:
+                if total_k > 0:
+                    rate = bad_k / total_k
+                    threshold_metrics[pk_name] = {'bad': bad_k, 'total': total_k, 'rate': round(rate, 4)}
+                    if rate >= overhaul_rate_threshold:
+                        threshold_all_exceeded.append(pk_name)
                         overhaul_sources['threshold'].append(pk_name)
-                    overhaul_targets.append(pk_name.lower())
-                    resolved_overhaul_paks.add(pk_name)
-            if overhaul_sources['threshold']:
+                        overhaul_targets.append(pk_name.lower())
+                        resolved_overhaul_paks.add(pk_name)
+            newly_promoted = sorted(set(threshold_all_exceeded) - set(overhaul_sources['force_list']))
+            if newly_promoted:
                 print(
                     f'[DLC分级阈值] 依据 retranslate_rate >= {overhaul_rate_threshold:.1%} '
-                    f'自动晋升整包重翻: {overhaul_sources["threshold"]}',
+                    f'自动晋升整包重翻: {newly_promoted}',
                     flush=True,
                 )
 
@@ -813,7 +819,11 @@ def main(argv=None):
             if not overhaul_targets:
                 return False
             pn, ps = pak_name.lower(), pak_stem.lower()
-            return any(t == pn or t == ps or t in pn or t in ps for t in overhaul_targets)
+            for t in overhaul_targets:
+                t_norm = t.removeprefix('ts2prototype-windowsnoeditor-')
+                if pn == t_norm or ps == t or ps == f'ts2prototype-windowsnoeditor-{t_norm}':
+                    return True
+            return False
 
         no_zh_paks: set[str] = set()
         pak_to_slots: dict[str, list[str]] = defaultdict(list)
@@ -1431,6 +1441,23 @@ def main(argv=None):
         kb_sha256 = digest.hexdigest()
 
     routes = json.loads((DICTIONARIES_DIR / 'routes.json').read_text(encoding='utf8'))
+    actual_output_overhaul_paks = sorted({str(tbl.get('pak') or '') for tbl in dlc_tables_out.values() if tbl.get('overhaul')})
+    scanned_dlc_paks_low = {
+        p.stem.removeprefix('TS2Prototype-WindowsNoEditor-').lower()
+        for p in (dlc_paks if include_dlc else ())
+    }
+    candidate_exclusions: dict[str, str] = {}
+    for pk in sorted(resolved_overhaul_paks - set(actual_output_overhaul_paks)):
+        pk_low = pk.removeprefix('TS2Prototype-WindowsNoEditor-').lower()
+        if pk_low in policy_hold_low:
+            candidate_exclusions[pk] = 'held'
+        elif pk_low not in scanned_dlc_paks_low:
+            candidate_exclusions[pk] = 'not_found_in_dlc_dir'
+        else:
+            candidate_exclusions[pk] = 'no_overhaul_table_emitted'
+    if not include_dlc:
+        threshold_metrics = {}
+        threshold_all_exceeded = []
     meta = {
         'routes': routes,
         'vehicle_aliases': vehicle_aliases,
@@ -1451,10 +1478,14 @@ def main(argv=None):
             'overhaul_sources': {k: sorted(set(v)) for k, v in overhaul_sources.items()},
             'overhaul_comparison': {
                 'force_list': sorted(set(overhaul_sources['force_list'])),
-                'threshold_promoted': sorted(set(overhaul_sources['threshold'])),
+                'threshold_all_exceeded': sorted(set(threshold_all_exceeded)),
+                'threshold_promoted': sorted(set(threshold_all_exceeded) - set(overhaul_sources['force_list'])),
+                'threshold_metrics': threshold_metrics,
                 'audit_json': sorted(set(overhaul_sources['audit_json'])),
                 'cli': sorted(set(overhaul_sources['cli'])),
                 'final_union': sorted(resolved_overhaul_paks),
+                'actual_output_paks': actual_output_overhaul_paks,
+                'candidate_exclusions': candidate_exclusions,
                 'pak_reasons': {
                     pk: sorted(
                         src_name
@@ -1465,7 +1496,7 @@ def main(argv=None):
                 },
                 'diff_vs_force_list': {
                     'added_beyond_force_list': sorted(resolved_overhaul_paks - set(overhaul_sources['force_list'])),
-                    'in_force_list_not_promoted_by_threshold': sorted(set(overhaul_sources['force_list']) - set(overhaul_sources['threshold'])),
+                    'in_force_list_not_promoted_by_threshold': sorted(set(overhaul_sources['force_list']) - set(threshold_all_exceeded)),
                 },
             },
             'hold_paks': policy_hold_paks,

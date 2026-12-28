@@ -83,8 +83,17 @@ def build_dossier(
         raw_plan = llm_call(plan_sys, plan_user)
         try:
             planned = safe_json_loads(raw_plan)
+            if not isinstance(planned, dict):
+                planned = {}
         except ValueError:
-            planned = {'summary': raw_plan[:400], 'terms': {}}
+            planned = {}
+
+        if any(k in planned for k in ('route_queries', 'rolling_stock_queries', 'term_queries')):
+            dossier['queries'] = {
+                'route_queries': list(planned.get('route_queries') or ()),
+                'rolling_stock_queries': list(planned.get('rolling_stock_queries') or ()),
+                'term_queries': list(planned.get('term_queries') or ()),
+            }
 
         verify_sys = kb.render_prompt('dossier_verify')
         verify_user = json.dumps(
@@ -92,18 +101,42 @@ def build_dossier(
             ensure_ascii=False,
         )
         raw_verify = llm_call(verify_sys, verify_user)
+        verified: Any = None
         try:
-            verified = safe_json_loads(raw_verify)
+            parsed_v = safe_json_loads(raw_verify)
+            if isinstance(parsed_v, dict):
+                verified = parsed_v
         except ValueError:
-            verified = {}
+            verified = None
 
         if isinstance(verified, dict):
-            dossier['verified'] = bool(verified.get('verified', True))
-            dossier['summary'] = str(verified.get('summary') or planned.get('summary') or '').strip()
-            terms = verified.get('terms') or planned.get('terms') or {}
-            if isinstance(terms, dict):
-                dossier['terms'] = {str(k): str(v) for k, v in terms.items() if k and v}
-            dossier['notes'] = str(verified.get('notes') or '').strip()
+            summary = str(verified.get('route_brief') or verified.get('summary') or '').strip()
+            merged_terms: dict[str, str] = {}
+            raw_terms = verified.get('terms')
+            if isinstance(raw_terms, dict):
+                for k, v in raw_terms.items():
+                    if k and v:
+                        merged_terms[str(k)] = str(v).strip()
+            raw_notes_map = verified.get('verified_notes')
+            if isinstance(raw_notes_map, dict):
+                for k, v in raw_notes_map.items():
+                    if not k:
+                        continue
+                    if isinstance(v, dict):
+                        if v.get('usable', True) and v.get('summary'):
+                            merged_terms[str(k)] = str(v['summary']).strip()
+                    elif isinstance(v, str) and v.strip():
+                        merged_terms[str(k)] = v.strip()
+            notes = str(verified.get('notes') or '').strip()
+            has_content = bool(summary or merged_terms or notes)
+            explicit_flag = verified.get('verified')
+            dossier['verified'] = bool(explicit_flag if explicit_flag is not None else has_content) and has_content
+            dossier['summary'] = summary
+            dossier['terms'] = merged_terms
+            dossier['notes'] = notes
+        else:
+            # Invalid or non-dict verify response MUST NOT be marked verified
+            dossier['verified'] = False
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(dossier, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')

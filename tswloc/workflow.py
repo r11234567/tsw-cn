@@ -14,7 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import traceback
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -22,7 +22,7 @@ from zipfile import ZipFile
 
 from .dossier import build_dossier
 from .kb_loader import KnowledgeBase, load_kb
-from .llm_client import OpenAICompatClient, StallWatchdog, capture_gpu_snapshot, decide_recovery_action
+from .llm_client import OpenAICompatClient, StallWatchdog, capture_gpu_snapshot, decide_recovery_action, is_budget_stop_error
 from .packer import pack_and_archive
 from .planner import build_work_plan
 from .reviewer import run_review_and_arbiter
@@ -71,6 +71,7 @@ class WorkflowConfig:
     polish_batch_rows: int = 4
     rolling_window: int = 6
     max_workers: int = 1
+    review_max_workers: int | None = None
     stall_timeout_sec: float = 900.0
     dossier_enabled: bool = False
     require_audit_file: bool = True
@@ -114,6 +115,8 @@ class TranslationWorkflow:
         self.low_conf_stations: set[str] = set()
         self.station_zh: dict[str, str] = {}
         self.confirmed_stubborn = False
+        self.active_max_workers = int(cfg.max_workers or 1)
+        self.active_review_max_workers = int(cfg.review_max_workers or cfg.max_workers or 1)
 
         # Compute deterministic input ZIP digest for strict run/input isolation
         self.input_sha = hashlib.sha256(Path(cfg.input_zip).read_bytes()).hexdigest()[:16]
@@ -123,15 +126,24 @@ class TranslationWorkflow:
 
         with ZipFile(cfg.input_zip) as zf:
             names = set(zf.namelist())
+            has_zip_kb = any(n.replace('\\', '/').startswith('kb/') for n in names)
             self.meta = json.loads(zf.read('meta.json'))
             if self.meta.get('schema') not in (2, None):
                 raise ValueError(f'不兼容的输入 ZIP schema 版本: {self.meta.get("schema")} (需要 2)')
             kb_meta = self.meta.get('kb') or {}
-            self.input_compatibility = 'v10_native' if (self.meta.get('schema') == 2 and bool(kb_meta)) else 'legacy_compat'
-            if cfg.kb_dir is None and kb_meta.get('sha256') and kb_meta['sha256'] != self.kb.sha256:
-                raise RuntimeError(
-                    f'输入包内嵌 kb/ 快照校验不匹配: meta={kb_meta["sha256"][:12]} actual={self.kb.sha256[:12]}'
-                )
+            if cfg.kb_dir is not None:
+                self.input_compatibility = 'external_kb_override'
+            elif has_zip_kb:
+                if self.meta.get('schema') == 2 and kb_meta.get('sha256'):
+                    if kb_meta['sha256'] != self.kb.sha256:
+                        raise RuntimeError(
+                            f'输入包内嵌 kb/ 快照校验不匹配: meta={kb_meta["sha256"][:12]} actual={self.kb.sha256[:12]}'
+                        )
+                    self.input_compatibility = 'v10_native'
+                else:
+                    self.input_compatibility = 'legacy_compat_unverified_kb'
+            else:
+                self.input_compatibility = 'legacy_compat'
             self.strings = json.loads(zf.read('strings.json'))
             self.dlc_tables = json.loads(zf.read('dlc_tables.json'))
             self.mod_tables = json.loads(zf.read('mod_tables.json'))
@@ -145,9 +157,21 @@ class TranslationWorkflow:
                 if n.startswith('binary_patches/') and not n.endswith('/')
             }
 
-        # Resolve effective configuration with explicit 4-level provenance
+        # Resolve effective configuration: ONLY the 3 whitelisted policy fields inherit from zip_policy/kb_policy
         zip_sel = self.meta.get('dlc_selection') or {}
         kb_sel = self.kb.load_dlc_selection()
+        cfg_defaults = {f.name: f.default for f in fields(WorkflowConfig)}
+
+        def _non_policy_setting(name: str, cur_val: Any, zip_key: str | None = None) -> dict[str, Any]:
+            default_val = cfg_defaults.get(name)
+            entry: dict[str, Any] = {
+                'value': cur_val,
+                'source': 'default' if cur_val == default_val else 'user',
+            }
+            if zip_key is not None and zip_key in zip_sel:
+                entry['zip_ignored'] = True
+            return entry
+
         self.effective_config: dict[str, dict[str, Any]] = {
             'input_compatibility': {'value': self.input_compatibility, 'source': 'zip_meta'},
             'reuse_drive_tm': _resolve_setting(
@@ -159,13 +183,14 @@ class TranslationWorkflow:
             'separate_overhaul_pak': _resolve_setting(
                 cfg.separate_overhaul_pak, zip_sel.get('output_overhaul_to_separate_pak'), kb_sel.get('output_overhaul_to_separate_pak'), True,
             ),
-            'max_workers': _resolve_setting(cfg.max_workers, None, None, 1),
-            'stall_timeout_sec': _resolve_setting(cfg.stall_timeout_sec, None, None, 900.0),
-            'dossier_enabled': _resolve_setting(cfg.dossier_enabled, None, None, False),
-            'review_enabled': _resolve_setting(cfg.review_enabled, None, None, True),
-            'arbiter_enabled': _resolve_setting(cfg.arbiter_enabled, None, None, True),
-            'polish_enabled': _resolve_setting(cfg.polish_enabled, None, None, False),
-            'stage_proposals': _resolve_setting(cfg.stage_proposals, None, None, True),
+            'max_workers': _non_policy_setting('max_workers', cfg.max_workers, 'max_workers'),
+            'review_max_workers': _non_policy_setting('review_max_workers', cfg.review_max_workers, 'review_max_workers'),
+            'stall_timeout_sec': _non_policy_setting('stall_timeout_sec', cfg.stall_timeout_sec, 'stall_timeout_sec'),
+            'dossier_enabled': _non_policy_setting('dossier_enabled', cfg.dossier_enabled, 'dossier_enabled'),
+            'review_enabled': _non_policy_setting('review_enabled', cfg.review_enabled, 'review_enabled'),
+            'arbiter_enabled': _non_policy_setting('arbiter_enabled', cfg.arbiter_enabled, 'arbiter_enabled'),
+            'polish_enabled': _non_policy_setting('polish_enabled', cfg.polish_enabled, 'polish_enabled'),
+            'stage_proposals': _non_policy_setting('stage_proposals', cfg.stage_proposals, 'stage_proposals'),
         }
 
         self.reuse_drive_tm = bool(self.effective_config['reuse_drive_tm']['value'])
@@ -192,7 +217,7 @@ class TranslationWorkflow:
         self.log.append(f'[{ts} UTC] {msg}')
 
     def _remaining_ids(self, plan: dict[str, Any]) -> set[str]:
-        return {sid for sid in plan['selected_sids'] if sid not in plan['resolved_layers']}
+        return {wid for wid in plan['item_meta'] if wid not in plan['resolved_layers']}
 
     def _make_watchdog(self) -> StallWatchdog:
         return StallWatchdog(timeout_sec=float(self.cfg.stall_timeout_sec))
@@ -226,7 +251,8 @@ class TranslationWorkflow:
     def plan_summary(self, work_plan: dict[str, Any] | None = None) -> dict[str, Any]:
         p = work_plan or self.plan()
         return {
-            'unique': len(p['selected_sids']),
+            'unique': len(p['item_meta']),
+            'unique_sids': len(p['selected_sids']),
             'stations': len(p['station_queue']),
             'individual': len(p['individual_queue']),
             'source_bytes': p['source_bytes'],
@@ -264,7 +290,7 @@ class TranslationWorkflow:
             raise RuntimeError('preview 需要提供 main_client')
         return run_preview(
             self.plan(), kb=self.kb, rules=self.rules, client=cli,
-            max_rows=max_rows, max_workers=self.cfg.max_workers, watchdog=self._make_watchdog(),
+            max_rows=max_rows, max_workers=self.active_max_workers, watchdog=self._make_watchdog(),
         )
 
     def run_translate(self, *, client: OpenAICompatClient | None = None) -> dict[str, Any]:
@@ -283,16 +309,17 @@ class TranslationWorkflow:
                 break
             self.station_zh, st_audit = run_stage1_stations(
                 plan, kb=self.kb, rules=self.rules, storage=self.storage, client=cli,
-                max_workers=self.cfg.max_workers, watchdog=wd,
+                max_workers=self.active_max_workers, watchdog=wd, reuse_all_runs=self.reuse_drive_tm,
             )
             self.low_conf_stations = {r['source'] for r in st_audit if r.get('confidence') == 'low'}
             run_stage2_translate(
                 plan, kb=self.kb, rules=self.rules, storage=self.storage, client=cli,
                 station_zh=self.station_zh, dossiers=self.dossiers,
+                dossier_enabled=self.cfg.dossier_enabled,
                 batch_rows=self.cfg.batch_rows,
                 max_batch_chars=self.cfg.max_batch_chars,
                 rolling_window=self.cfg.rolling_window,
-                max_workers=self.cfg.max_workers,
+                max_workers=self.active_max_workers,
                 watchdog=wd,
             )
             plan = self.plan()
@@ -325,11 +352,13 @@ class TranslationWorkflow:
     ) -> dict[str, Any]:
         plan = work_plan or self.plan()
         if not self.cfg.review_enabled:
-            self.storage.merge_mandatory_audit_state(upserts=[], resolved_keys=[])
+            if not plan.get('required_mandatory'):
+                self.storage.merge_mandatory_audit_state(upserts=[], resolved_keys=[])
             return {'reviewed': 0, 'ok': 0, 'direct_commits': 0, 'staged_proposals': 0, 'unresolved': 0}
         cli = client or self.review_client or self.main_client
         if cli is None:
             raise RuntimeError('run_review 需要提供 review_client 或 main_client')
+        rev_workers = int(self.active_review_max_workers or self.active_max_workers or 1)
         stats = run_review_and_arbiter(
             plan, kb=self.kb, rules=self.rules, storage=self.storage,
             client=cli,
@@ -345,7 +374,7 @@ class TranslationWorkflow:
             arbiter_batch_rows=self.cfg.arbiter_batch_rows,
             polish_batch_rows=self.cfg.polish_batch_rows,
             low_conf_stations=self.low_conf_stations,
-            max_workers=self.cfg.max_workers,
+            max_workers=rev_workers,
             watchdog=self._make_watchdog(),
         )
         self._log(f'review: {stats}')
@@ -425,6 +454,9 @@ class TranslationWorkflow:
             except KeyboardInterrupt:
                 raise
             except Exception as exc:
+                if is_budget_stop_error(exc):
+                    self._log(f'budget_stop in {stage_name}: {exc}')
+                    raise
                 tb = traceback.format_exc()
                 self._log(f'error in {stage_name} (model={model_kind}) attempt {attempt + 1}: {type(exc).__name__}: {exc}')
                 if attempt >= self.cfg.max_recoveries:
@@ -434,20 +466,32 @@ class TranslationWorkflow:
                 self._log(f'recovery stage={stage_name} model={model_kind} action={action} reason={reason}')
                 if action == 'ABORT':
                     raise
+                def _invoke_ensure(kind: str, cap: int | None) -> OpenAICompatClient:
+                    assert on_ensure_stage_model is not None
+                    try:
+                        return on_ensure_stage_model(kind, cap, force_restart=True)
+                    except TypeError:
+                        return on_ensure_stage_model(kind, cap)
+
                 if action == 'REPAIR_JSONL':
                     self.storage.repair_corrupt_jsonl_files()
                 elif action == 'LOWER_SLOTS':
-                    cur = int(slots_state.get(model_kind) or self.cfg.max_workers or 1)
-                    slots_state[model_kind] = max(1, cur // 2)
+                    cur = int(slots_state.get(model_kind) or (self.active_review_max_workers if model_kind == 'review' else self.active_max_workers) or 1)
+                    new_slots = max(1, cur // 2)
+                    slots_state[model_kind] = new_slots
+                    if model_kind == 'review':
+                        self.active_review_max_workers = new_slots
+                    else:
+                        self.active_max_workers = new_slots
                     if on_ensure_stage_model is not None:
-                        restarted = on_ensure_stage_model(model_kind, slots_state[model_kind])
+                        restarted = _invoke_ensure(model_kind, new_slots)
                         if model_kind == 'review':
                             self.review_client = restarted
                         else:
                             self.main_client = restarted
                 elif action == 'RETRY_SAME':
                     if on_ensure_stage_model is not None:
-                        restarted = on_ensure_stage_model(model_kind, slots_state.get(model_kind))
+                        restarted = _invoke_ensure(model_kind, slots_state.get(model_kind))
                         if model_kind == 'review':
                             self.review_client = restarted
                         else:
@@ -460,19 +504,27 @@ class TranslationWorkflow:
         *,
         review_only: bool = False,
         on_switch_to_review: Callable[[], OpenAICompatClient] | None = None,
-        on_ensure_stage_model: Callable[[str, int | None], OpenAICompatClient] | None = None,
+        on_ensure_stage_model: Callable[..., OpenAICompatClient] | None = None,
         on_recover: Callable[..., None] | None = None,
         on_finalize: Callable[[BaseException | None], None] | None = None,
     ) -> dict[str, Any]:
         hard_err: BaseException | None = None
         slots_state: dict[str, int | None] = {
-            'translate': self.cfg.max_workers,
-            'review': self.cfg.max_workers,
+            'translate': int(self.active_max_workers or 1),
+            'review': int(self.active_review_max_workers or self.active_max_workers or 1),
         }
 
-        def _ensure(kind: str, cap: int | None) -> OpenAICompatClient:
+        def _ensure(kind: str, cap: int | None, *, force_restart: bool = False) -> OpenAICompatClient:
+            if cap is not None:
+                if kind == 'review':
+                    self.active_review_max_workers = int(cap)
+                else:
+                    self.active_max_workers = int(cap)
             if on_ensure_stage_model is not None:
-                cli = on_ensure_stage_model(kind, cap)
+                try:
+                    cli = on_ensure_stage_model(kind, cap, force_restart=force_restart)
+                except TypeError:
+                    cli = on_ensure_stage_model(kind, cap)
             elif kind == 'review' and on_switch_to_review is not None:
                 cli = on_switch_to_review()
             elif kind == 'review':
@@ -502,7 +554,13 @@ class TranslationWorkflow:
                 self._log(f'review_only=True remaining={len(self._remaining_ids(plan))}')
             else:
                 _ensure('translate', slots_state['translate'])
-                self.prepare_dossiers()
+                if self.cfg.dossier_enabled:
+                    self._run_with_recovery(
+                        'dossier', 'translate', self.prepare_dossiers,
+                        slots_state=slots_state,
+                        on_ensure_stage_model=_ensure if (on_ensure_stage_model or on_switch_to_review) else None,
+                        on_recover=_notify_recover,
+                    )
                 tr = self._run_with_recovery(
                     'translate', 'translate', lambda: self.run_translate(client=self.main_client),
                     slots_state=slots_state,

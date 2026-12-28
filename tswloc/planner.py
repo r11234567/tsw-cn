@@ -190,6 +190,8 @@ def build_work_plan(
     item_meta: dict[str, dict[str, Any]] = {}
     module_groups: dict[str, list[str]] = defaultdict(list)
     dict_cache: dict[tuple[str, str], dict[str, str]] = {}
+    isolated_sids: set[str] = set()
+    required_mandatory: dict[str, dict[str, str]] = {}
 
     def match_terms_for(source: str, region: str, pak_name: str) -> dict[str, str]:
         dkey = (region, pak_name)
@@ -209,136 +211,166 @@ def build_work_plan(
     for sid in sorted(selected_sids):
         rec = strings[sid]
         src = str(rec.get('s') or '')
-        paks = sorted(sid_paks.get(sid) or rec.get('paks') or ())
-        pak_name = paks[0] if paks else 'unknown'
+        paks = sorted(sid_paks.get(sid) or rec.get('paks') or ()) or ['unknown']
         ns = str(rec.get('ns') or '')
         slot_tag = str(rec.get('slot') or '')
-        region, ctx_domain, ctx_label = infer_pak_region_context(paks, ns, routes_countries)
         role = str(rec.get('role') or infer_text_role(src, slot_tag, ns))
         mod_name = str(rec.get('mod') or slot_tag or 'default')
         seq = rec.get('seq', 0)
-        is_forced = force_all or any((pk, sid) in force_set or pk.lower() in force_paks_low for pk in paks)
-        isolate_tm = role == 'cab_ui' or needs_context_isolated_tm(src) or (is_polysemous_ctx_term(src) and len(src.split()) <= 2)
-        tm_key = f'{pak_name}::{sid}' if isolate_tm else sid
+        isolate_pak = role == 'cab_ui' or needs_context_isolated_tm(src) or (is_polysemous_ctx_term(src) and len(src.split()) <= 2)
 
-        item_meta[sid] = {
-            'sid': sid,
-            'tm_key': tm_key,
-            'isolate_tm': isolate_tm,
-            'pak': pak_name,
-            'paks': paks,
-            'region': region,
-            'ctx_domain': ctx_domain,
-            'ctx_label': ctx_label,
-            'role': role,
-            'module': mod_name,
-            'seq': seq,
-            'is_audit_force': is_forced,
-            'source': src,
-        }
+        work_specs: list[tuple[str, str, list[str], str]] = []
+        if isolate_pak:
+            isolated_sids.add(sid)
+            if len(paks) == 1:
+                work_specs.append((sid, f'{paks[0]}::{sid}', paks, 'pak'))
+            else:
+                for pk in paks:
+                    work_specs.append((f'{pk}::{sid}', f'{pk}::{sid}', [pk], 'pak'))
+        else:
+            reg_groups: dict[str, list[str]] = defaultdict(list)
+            for pk in paks:
+                r_pk = infer_pak_region_context([pk], ns, routes_countries)[0]
+                reg_groups[r_pk].append(pk)
+            if len(reg_groups) == 1:
+                work_specs.append((sid, sid, paks, 'global'))
+            else:
+                isolated_sids.add(sid)
+                for reg_k in sorted(reg_groups.keys()):
+                    reg_paks = sorted(reg_groups[reg_k])
+                    work_specs.append((f'reg:{reg_k}::{sid}', f'reg:{reg_k}::{sid}', reg_paks, 'region'))
 
-        if not is_translatable(src, is_mod=('mod' in (rec.get('scopes') or ()))):
-            resolved_layers[sid] = ('literal', src)
-            layer_counts['literal'] += 1
-            continue
+        is_mod_item = 'mod' in (rec.get('scopes') or ())
+        for wid, tm_key, target_paks, scope_kind in work_specs:
+            pak_name = target_paks[0]
+            region, ctx_domain, ctx_label = infer_pak_region_context(target_paks, ns, routes_countries)
+            mandatory_keys = sorted(
+                f'{pk}::{sid}'
+                for pk in target_paks
+                if force_all or (pk, sid) in force_set or pk.lower() in force_paks_low
+            )
+            is_forced = bool(mandatory_keys)
+            isolate_tm = scope_kind != 'global'
 
-        # 1. Manual overrides (CSV / CLI term_overrides) always win
-        if src in extra_overrides:
-            zh_val = str(extra_overrides[src])
-            resolved_layers[sid] = ('manual_override', zh_val)
-            resolved_scoped[(pak_name, sid)] = zh_val
-            layer_counts['manual_override'] += 1
-            continue
-        if src in manual_map:
-            zh_val = manual_map[src]
-            resolved_layers[sid] = ('manual_override', zh_val)
-            resolved_scoped[(pak_name, sid)] = zh_val
-            layer_counts['manual_override'] += 1
-            continue
+            item_meta[wid] = {
+                'wid': wid,
+                'sid': sid,
+                'tm_key': tm_key,
+                'isolate_tm': isolate_tm,
+                'isolation_scope': scope_kind,
+                'pak': pak_name,
+                'paks': target_paks,
+                'region': region,
+                'ctx_domain': ctx_domain,
+                'ctx_label': ctx_label,
+                'role': role,
+                'module': mod_name,
+                'seq': seq,
+                'is_audit_force': is_forced,
+                'mandatory_keys': mandatory_keys,
+                'source': src,
+            }
 
-        # 2. Curated overrides
-        cur_hit = _lookup_curated(src, region, pak_name, curated_overrides)
-        if cur_hit and HAN.search(cur_hit):
-            resolved_layers[sid] = ('curated_override', cur_hit)
-            resolved_scoped[(pak_name, sid)] = cur_hit
-            layer_counts['curated_override'] += 1
-            continue
+            def _record_resolved(layer_name: str, zh_val: str) -> None:
+                resolved_layers[wid] = (layer_name, zh_val)
+                for pk in target_paks:
+                    resolved_scoped[(pk, sid)] = zh_val
+                layer_counts[layer_name] += 1
+                if is_forced and layer_name not in ('literal', 'manual_override'):
+                    for mk in mandatory_keys:
+                        required_mandatory[mk] = {
+                            'wid': wid, 'tm_key': tm_key,
+                            'pak': mk.split('::', 1)[0], 'sid': sid, 'source': src,
+                        }
 
-        # 3. Current-run AI TM (scoped key first, global fallback only when not isolated)
-        tm_rec = ai_tm.get(tm_key) or (None if isolate_tm else ai_tm.get(sid))
-        if tm_rec and tm_rec.get('zh'):
-            zh_cached = str(tm_rec['zh'])
-            if rules is None or not rules.check_p1(src, zh_cached, stage='translate_hard'):
-                resolved_layers[sid] = ('ai_tm', zh_cached)
-                resolved_scoped[(pak_name, sid)] = zh_cached
-                layer_counts['ai_tm'] += 1
+            if not is_translatable(src, is_mod=is_mod_item):
+                resolved_layers[wid] = ('literal', src)
+                layer_counts['literal'] += 1
                 continue
 
-        # 4. Exact tiered dictionary lookup
-        dkey = (region, pak_name)
-        if dkey not in dict_cache:
-            dict_cache[dkey] = _lookup_dict_map(region, pak_name, tiered_dicts, rules)
-        dict_hit = dict_cache[dkey].get(src)
-        if dict_hit and HAN.search(dict_hit):
-            resolved_layers[sid] = ('dict_exact', dict_hit)
-            resolved_scoped[(pak_name, sid)] = dict_hit
-            layer_counts['dict_exact'] += 1
-            continue
+            # 1. Manual overrides (CSV / CLI term_overrides) always win
+            if src in extra_overrides:
+                _record_resolved('manual_override', str(extra_overrides[src]))
+                continue
+            if src in manual_map:
+                _record_resolved('manual_override', manual_map[src])
+                continue
 
-        # 5. Glossary exact match (respects use_glossary_exact)
-        if use_glossary_exact and glossary and src in glossary and HAN.search(str(glossary[src])) and not is_forced:
-            g_zh = str(glossary[src])
-            resolved_layers[sid] = ('glossary_exact', g_zh)
-            resolved_scoped[(pak_name, sid)] = g_zh
-            layer_counts['glossary_exact'] += 1
-            continue
+            # 2. Curated overrides
+            cur_hit = _lookup_curated(src, region, pak_name, curated_overrides)
+            if cur_hit and HAN.search(cur_hit):
+                _record_resolved('curated_override', cur_hit)
+                continue
 
-        # 6. Formation rule composition
-        composed_form = try_compose_formation(src, dict_cache[dkey])
-        if composed_form and not is_forced:
-            resolved_layers[sid] = ('formation_composed', composed_form)
-            resolved_scoped[(pak_name, sid)] = composed_form
-            layer_counts['formation_composed'] += 1
-            continue
+            # 3. Current-run AI TM (scoped key first, global fallback ONLY when not isolated)
+            tm_rec = ai_tm.get(tm_key) or (None if isolate_tm else ai_tm.get(sid))
+            if tm_rec and tm_rec.get('zh'):
+                zh_cached = str(tm_rec['zh'])
+                if rules is None or not rules.check_p1(src, zh_cached, stage='translate_hard'):
+                    _record_resolved('ai_tm', zh_cached)
+                    continue
 
-        # 7. Official memory (permanently disabled by default in v10)
-        if off_mem and sid in off_mem and not is_forced:
-            o_zh = str(off_mem[sid])
-            resolved_layers[sid] = ('official_mem', o_zh)
-            resolved_scoped[(pak_name, sid)] = o_zh
-            layer_counts['official_mem'] += 1
-            continue
+            # 4. Exact tiered dictionary lookup
+            dkey = (region, pak_name)
+            if dkey not in dict_cache:
+                dict_cache[dkey] = _lookup_dict_map(region, pak_name, tiered_dicts, rules)
+            dict_hit = dict_cache[dkey].get(src)
+            if dict_hit and HAN.search(dict_hit):
+                _record_resolved('dict_exact', dict_hit)
+                continue
 
-        # 8. Pending LLM queue (Stage 1 station decomposition without numeric template compression)
-        source_bytes += len(src.encode('utf-8'))
-        svc = decompose_service(src)
-        if svc:
-            for atom in (svc['origin'], svc['destination']):
-                sk = text_sha16(f'{region}::{atom}')
-                station_texts[sk] = atom
-                station_regions[sk] = region
-                if sk not in station_tm and sk not in station_queue:
-                    station_queue.append(sk)
-            item_meta[sid]['service_parts'] = svc
-            individual_queue.append(sid)
-            module_groups[f'{pak_name}::{mod_name}'].append(sid)
-            continue
+            # 5. Glossary exact match (respects use_glossary_exact)
+            if use_glossary_exact and glossary and src in glossary and HAN.search(str(glossary[src])) and not is_forced:
+                _record_resolved('glossary_exact', str(glossary[src]))
+                continue
 
-        loc = decompose_location_track(src)
-        if loc:
-            for pl in loc.get('places', ()):
-                sk = text_sha16(f'{region}::{pl}')
-                station_texts[sk] = pl
-                station_regions[sk] = region
-                if sk not in station_tm and sk not in station_queue:
-                    station_queue.append(sk)
-            item_meta[sid]['track_parts'] = loc
-            individual_queue.append(sid)
-            module_groups[f'{pak_name}::{mod_name}'].append(sid)
-            continue
+            # 6. Formation rule composition
+            composed_form = try_compose_formation(src, dict_cache[dkey])
+            if composed_form and not is_forced:
+                _record_resolved('formation_composed', composed_form)
+                continue
 
-        individual_queue.append(sid)
-        module_groups[f'{pak_name}::{mod_name}'].append(sid)
+            # 7. Official memory (permanently disabled by default in v10)
+            if off_mem and sid in off_mem and not is_forced:
+                _record_resolved('official_mem', str(off_mem[sid]))
+                continue
+
+            # 8. Pending LLM queue (Stage 1 station decomposition without numeric template compression)
+            if is_forced:
+                for mk in mandatory_keys:
+                    required_mandatory[mk] = {
+                        'wid': wid, 'tm_key': tm_key,
+                        'pak': mk.split('::', 1)[0], 'sid': sid, 'source': src,
+                    }
+            source_bytes += len(src.encode('utf-8'))
+            svc = decompose_service(src)
+            if svc:
+                for atom in (svc['origin'], svc['destination']):
+                    sk = text_sha16(f'{region}::{atom}')
+                    station_texts[sk] = atom
+                    station_regions[sk] = region
+                    if sk not in station_tm and sk not in station_queue:
+                        station_queue.append(sk)
+                item_meta[wid]['service_parts'] = svc
+                individual_queue.append(wid)
+                module_groups[f'{pak_name}::{mod_name}'].append(wid)
+                continue
+
+            loc = decompose_location_track(src)
+            if loc:
+                for pl in loc.get('places', ()):
+                    sk = text_sha16(f'{region}::{pl}')
+                    station_texts[sk] = pl
+                    station_regions[sk] = region
+                    if sk not in station_tm and sk not in station_queue:
+                        station_queue.append(sk)
+                item_meta[wid]['track_parts'] = loc
+                individual_queue.append(wid)
+                module_groups[f'{pak_name}::{mod_name}'].append(wid)
+                continue
+
+            individual_queue.append(wid)
+            module_groups[f'{pak_name}::{mod_name}'].append(wid)
 
     for gkey in module_groups:
         module_groups[gkey].sort(key=lambda s: (item_meta[s].get('seq') or 0, s))
@@ -347,11 +379,14 @@ def build_work_plan(
 
     return {
         'selected_sids': selected_sids,
+        'isolated_sids': isolated_sids,
+        'required_mandatory': required_mandatory,
         'resolved_layers': resolved_layers,
         'resolved_scoped': resolved_scoped,
         'layer_counts': dict(layer_counts),
         'key_edits': key_edits,
         'manual_map': manual_map,
+        'station_tm': {k: str(v['zh']) for k, v in station_tm.items() if v.get('zh')},
         'station_texts': station_texts,
         'station_regions': station_regions,
         'station_queue': station_queue,

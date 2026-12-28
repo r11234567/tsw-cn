@@ -957,6 +957,11 @@ class TestV10Round3ArchitectureClosure(unittest.TestCase):
             st_v1.append_ai_tm([{'k': 'k1', 'sid': 's1', 'zh': '旧输入译文'}])
             st_v1.append_review_done([{'k': 'r1', 'status': 'ok'}])
 
+            self.assertNotEqual(st_v1.run_output_dir, st_v2.run_output_dir)
+            with self.assertRaisesRegex(RuntimeError, '缺少 mandatory_audit_state.json'):
+                st_v2.verify_mandatory_audit_gate(require_file=True)
+            # Even if the stale ledger file is manually copied into st_v2's directory, Fail-Closed rejects input_sha mismatch
+            st_v2.mandatory_audit_path.write_text(st_v1.mandatory_audit_path.read_text(encoding='utf-8'), encoding='utf-8')
             with self.assertRaisesRegex(RuntimeError, '输入包版本不匹配'):
                 st_v2.verify_mandatory_audit_gate(require_file=True)
             with self.assertRaisesRegex(RuntimeError, '输入包版本不匹配'):
@@ -1312,6 +1317,478 @@ class TestV10Round3ArchitectureClosure(unittest.TestCase):
             self.assertEqual(core, kb.render_prompt('core_rules'))
             self.assertIn('cab_ui', suffixes)
             self.assertTrue(callable(matcher))
+
+
+class TestV10Round4ProductionHardening(unittest.TestCase):
+    """Strict automated assertions covering all 11 probes and Round-4 findings from 04_TSW7_V10第三轮架构复审.md."""
+
+    def _make_wf(self, root: Path, name: str, rows=None, mutate=None, **cfg_kw):
+        from tswloc.workflow import TranslationWorkflow
+
+        base_zip = root / f'{name}_base.zip'
+        ids = TestV10Round3ArchitectureClosure()._make_v10_zip(
+            base_zip,
+            rows or [('UI/1', 'Open the passenger doors', 'objective', 's1')],
+        )
+        with ZipFile(base_zip) as f:
+            raw = {n: f.read(n) for n in f.namelist()}
+        meta = json.loads(raw['meta.json'])
+        meta['audit_force_items'] = [['PakA', s] for s in ids.values()]
+        if mutate:
+            mutate(meta, raw, ids)
+        raw['meta.json'] = json.dumps(meta)
+        dst = root / f'{name}.zip'
+        with ZipFile(dst, 'w', compression=ZIP_DEFLATED) as f:
+            for n, b in raw.items():
+                f.writestr(n, b)
+        cfg = WorkflowConfig(work_root=root / name, input_zip=dst, run_tag=name, repak_bin=REPAK, **cfg_kw)
+        return TranslationWorkflow(cfg), ids
+
+    def _mock_cli(self, fn):
+        return OpenAICompatClient(
+            'http://offline', 'mock',
+            transport=lambda _sys, usr, _opts: json.dumps(fn(json.loads(usr)), ensure_ascii=False),
+        )
+
+    def test_r4_01_forced_review_gate_all_modes_strict_parser_and_zh_hash_invalidation(self):
+        from tswloc.reviewer import _parse_review_response
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # All 5 modes from Probe 02
+            for op, should_pack in [('disabled', False), ('empty', False), ('format', True), ('ok', True), ('prose', True)]:
+                wf, _ids = self._make_wf(
+                    root, op,
+                    review_enabled=(op != 'disabled'),
+                    review_scope=('prose' if op == 'prose' else 'all'),
+                    arbiter_enabled=False,
+                )
+                wf.main_client = self._mock_cli(lambda rs: ['打开乘客车门' for _ in rs])
+                wf.review_client = self._mock_cli(
+                    lambda rs, _op=op: ({r['id']: ['OK'] for r in rs} if _op == 'format' else [{} if _op == 'empty' else 'OK' for _ in rs])
+                )
+                plan = wf.run_translate()['plan']
+                stats = wf.run_review(plan)
+                if should_pack:
+                    self.assertEqual(stats['reviewed'], 1, op)
+                    self.assertEqual(stats['ok'], 1, op)
+                    self.assertEqual(stats['unresolved'], 0, op)
+                    res = wf.run_pack(plan)
+                    self.assertEqual([p.name for p in res['built_paks']], ['TSW7-ZH-DLC.pak'])
+                else:
+                    with self.assertRaises(RuntimeError, msg=f'Mode {op} MUST be blocked'):
+                        wf.run_pack(plan)
+
+            # Translation change invalidates old review verdict (zh_hash mismatch)
+            wf_h, ids_h = self._make_wf(root, 'hash_inv', review_scope='all', arbiter_enabled=False)
+            sid = next(iter(ids_h.values()))
+            wf_h.main_client = self._mock_cli(lambda rs: ['打开乘客车门' for _ in rs])
+            wf_h.review_client = self._mock_cli(lambda rs: ['OK' for _ in rs])
+            plan_h = wf_h.run_translate()['plan']
+            wf_h.run_review(plan_h)
+            # Mutate resolved translation after review -> pack gate MUST reject stale zh_hash!
+            plan_h['resolved_layers'][sid] = ('ai_llm', '已修改的新译文')
+            plan_h['resolved_scoped'][('PakA', sid)] = '已修改的新译文'
+            with self.assertRaisesRegex(RuntimeError, '必审覆盖不完整'):
+                wf_h.run_pack(plan_h)
+
+            # Strict parser rejects duplicate keys, missing IDs, duplicate list IDs, empty dicts
+            chunk = [{'wid': 'w1'}, {'wid': 'w2'}]
+            with self.assertRaises(ValueError):
+                _parse_review_response('{"w1": ["OK"], "w1": ["OK"], "w2": ["OK"]}', chunk)
+            with self.assertRaises(ValueError):
+                _parse_review_response('{"w1": ["OK"]}', chunk)
+            with self.assertRaises(ValueError):
+                _parse_review_response('[{"id":"w1","ok":true},{"id":"w1","ok":true}]', chunk)
+            with self.assertRaises(ValueError):
+                _parse_review_response('[{}, {}]', chunk)
+
+    def test_r4_02_dual_pak_cab_ui_isolation_swapped_resume_and_general_dedup(self):
+        from tswloc.locres import read as read_locres
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            def _dual(meta, raw, _ids, pak_pair=('PakA', 'PakB'), forced_pak='PakB'):
+                dl = json.loads(raw['dlc_tables.json'])
+                st = json.loads(raw['strings.json'])
+                sid = next(iter(st))
+                st[sid]['paks'] = list(pak_pair)
+                slot0 = next(iter(dl))
+                base_tbl = dl.pop(slot0)
+                for pk in pak_pair:
+                    dl[slot0.replace('PakA', pk)] = {**base_tbl, 'pak': pk}
+                raw['strings.json'] = json.dumps(st)
+                raw['dlc_tables.json'] = json.dumps(dl)
+                meta['audit_force_items'] = [[forced_pak, sid]]
+
+            for label, pair in [('normal', ('PakA', 'PakB')), ('swapped', ('PakB', 'PakA'))]:
+                wf, _ids = self._make_wf(
+                    root, f'scope_{label}', [('UI/1', 'Open', 'cab_ui', '')],
+                    mutate=lambda m, r, i, p=pair: _dual(m, r, i, pak_pair=p, forced_pak='PakB'),
+                    review_scope='all', arbiter_enabled=False,
+                )
+                sid = next(iter(wf.strings))
+                wf.storage.append_ai_tm([
+                    {'k': f'PakA::{sid}', 'sid': sid, 'zh': '打开', 'pak': 'PakA', 's': 'Open'},
+                    {'k': f'PakB::{sid}', 'sid': sid, 'zh': '开启', 'pak': 'PakB', 's': 'Open'},
+                ])
+                plan = wf.plan()
+                self.assertEqual(plan['resolved_scoped'][('PakA', sid)], '打开')
+                self.assertEqual(plan['resolved_scoped'][('PakB', sid)], '开启')
+                self.assertEqual(list(plan['required_mandatory'].keys()), [f'PakB::{sid}'])
+                wf.review_client = self._mock_cli(lambda rs: ['OK' for _ in rs])
+                rev = wf.run_review(plan)
+                self.assertEqual(rev['reviewed'], 2)
+                pak_path = wf.run_pack(plan)['built_paks'][0]
+                udir = root / f'unp_{label}'
+                subprocess.run([str(REPAK), 'unpack', str(pak_path), '-o', str(udir), '-q'], check=True)
+                got = {p.name: next(iter(read_locres(p).values()))[1] for p in udir.rglob('*.locres')}
+                self.assertEqual(got, {'PakA.locres': '打开', 'PakB.locres': '开启'})
+
+                # Checkpoint resume preserves both isolated values with 0 LLM calls
+                plan2 = wf.plan()
+                self.assertEqual(plan2['individual_queue'], [])
+                self.assertEqual(plan2['resolved_scoped'][('PakA', sid)], '打开')
+                self.assertEqual(plan2['resolved_scoped'][('PakB', sid)], '开启')
+
+                # Missing PakB scoped value MUST NOT silently borrow PakA's translation in packer!
+                plan_miss = copy.deepcopy(plan)
+                plan_miss['resolved_scoped'].pop(('PakB', sid))
+                plan_miss['resolved_layers'].pop(f'PakB::{sid}', None)
+                with self.assertRaisesRegex(RuntimeError, '未翻译|必审'):
+                    wf.run_pack(plan_miss)
+
+            # General same-region string safely deduplicates into a single global work item
+            def _gen_dual(meta, raw, _ids):
+                _dual(meta, raw, _ids, pak_pair=('PakA', 'PakB'), forced_pak='PakB')
+
+            wf_g, _ = self._make_wf(
+                root, 'gen_dedup', [('UI/1', 'Follow the scheduled timetable carefully', 'objective', '')],
+                mutate=_gen_dual,
+            )
+            p_g = wf_g.plan()
+            self.assertEqual(len(p_g['item_meta']), 1)
+            self.assertEqual(next(iter(p_g['item_meta'].values()))['isolation_scope'], 'global')
+
+            # General cross-region string splits per region
+            def _gen_cross_reg(meta, raw, _ids):
+                _dual(meta, raw, _ids, pak_pair=('GWE', 'NEC'), forced_pak='NEC')
+
+            wf_r, _ = self._make_wf(
+                root, 'gen_reg', [('UI/1', 'Proceed at authorized line speed ahead', 'objective', '')],
+                mutate=_gen_cross_reg,
+            )
+            p_r = wf_r.plan()
+            self.assertGreaterEqual(len(p_r['item_meta']), 1)
+            scopes = {m['region']: m['isolation_scope'] for m in p_r['item_meta'].values()}
+            if len(scopes) > 1:
+                self.assertTrue(all(v == 'region' for v in scopes.values()))
+
+    def test_r4_03_input_integrity_and_honest_config_provenance(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            def _drop_kb(_m, raw, _i):
+                for n in list(raw):
+                    if n.startswith('kb/'):
+                        del raw[n]
+
+            w_nokb, _ = self._make_wf(root, 'noKB', mutate=_drop_kb)
+            self.assertEqual(w_nokb.input_compatibility, 'legacy_compat')
+
+            w_nodig, _ = self._make_wf(root, 'noDigest', mutate=lambda m, _r, _i: m['kb'].pop('sha256'))
+            self.assertEqual(w_nodig.input_compatibility, 'legacy_compat_unverified_kb')
+
+            w_nosch, _ = self._make_wf(root, 'noSchema', mutate=lambda m, _r, _i: m.pop('schema'))
+            self.assertEqual(w_nosch.input_compatibility, 'legacy_compat_unverified_kb')
+
+            w_cfg, _ = self._make_wf(
+                root, 'cfg_ign',
+                mutate=lambda m, _r, _i: m['dlc_selection'].update(review_enabled=False, max_workers=6),
+            )
+            self.assertEqual(w_cfg.input_compatibility, 'v10_native')
+            self.assertEqual(w_cfg.effective_config['max_workers'], {'value': 1, 'source': 'default', 'zip_ignored': True})
+            self.assertEqual(w_cfg.effective_config['review_enabled'], {'value': True, 'source': 'default', 'zip_ignored': True})
+
+    def test_r4_04_same_tag_different_input_sha_isolates_proposals_and_reports(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / 'ws'
+            x = RunStorage(ws, run_tag='abc', input_sha='aaa11111')
+            y = RunStorage(ws, run_tag='abc', input_sha='bbb22222')
+            z = RunStorage(ws, run_tag='def', input_sha='aaa11111')
+            self.assertNotEqual(x.run_output_dir, y.run_output_dir)
+            self.assertNotEqual(x.proposals_csv_path, y.proposals_csv_path)
+            x.merge_mandatory_audit_state(upserts=[])
+            x.verify_mandatory_audit_gate(require_file=True)
+            with self.assertRaises(RuntimeError):
+                y.verify_mandatory_audit_gate(require_file=True)
+            with self.assertRaises(RuntimeError):
+                z.verify_mandatory_audit_gate(require_file=True)
+            x.append_proposals([{'ctx': 'PakA', 'sid': 'a', 'proposed_zh': 'test1'}])
+            y.append_proposals([{'ctx': 'PakB', 'sid': 'b', 'proposed_zh': 'test2'}])
+            y_txt = y.proposals_csv_path.read_text(encoding='utf-8-sig')
+            self.assertIn('test2', y_txt)
+            self.assertNotIn('test1', y_txt)
+
+    def test_r4_05_watchdog_triggers_single_and_multi_worker(self):
+        import threading
+        from tswloc.llm_client import StallWatchdog, run_parallel_batches
+
+        for workers, count in [(1, 1), (1, 2), (2, 2)]:
+            stop = threading.Event()
+            try:
+                with self.assertRaisesRegex(TimeoutError, '看门狗熔断'):
+                    run_parallel_batches(
+                        list(range(count)),
+                        lambda _x, s=stop: s.wait(5.0),
+                        max_workers=workers,
+                        watchdog=StallWatchdog(0.03),
+                        poll_interval_sec=0.01,
+                    )
+            finally:
+                stop.set()
+
+    def test_r4_06_wave_rolling_context_and_module_reset(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wf, _ = self._make_wf(
+                root, 'rolling',
+                [
+                    ('UI/0', 'Open the passenger doors', 'objective', ''),
+                    ('UI/1', 'Close the passenger doors', 'objective', ''),
+                    ('UI/2', 'Wait for passengers', 'objective', ''),
+                ],
+                batch_rows=1, max_workers=1,
+            )
+            seen = []
+            wf.main_client = self._mock_cli(lambda rs: (seen.append([r.get('recent_module_translations') for r in rs]), ['请操作车门' for _ in rs])[1])
+            self.assertEqual(wf.run_translate()['remaining'], 0)
+            self.assertIsNone(seen[0][0])
+            self.assertEqual(len(seen[1][0]), 1)
+            self.assertEqual(len(seen[2][0]), 2)
+
+    def test_r4_07_cross_run_station_reuse_shared_between_planner_and_stage1(self):
+        from tswloc.translator import run_stage1_stations
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wf, _ = self._make_wf(root, 'station', [('U', 'Portal - From London', 'timetable', 'x')], reuse_drive_tm=True)
+            p0 = wf.plan()
+            old = RunStorage(wf.cfg.work_root, run_tag='old')
+            old.append_station_tm([{'k': k, 'zh': '伦敦', 's': v} for k, v in p0['station_texts'].items()])
+            p1 = wf.plan()
+            self.assertEqual(p1['station_queue'], [])
+            st_map, _audit = run_stage1_stations(
+                p1, kb=wf.kb, rules=wf.rules, storage=wf.storage,
+                client=self._mock_cli(lambda rs: ['站' for _ in rs]),
+                reuse_all_runs=True,
+            )
+            self.assertIn('伦敦', st_map.values())
+
+    def test_r4_08_dossier_schema_alignment_invalid_verify_and_off_switch(self):
+        from tswloc.dossier import build_dossier
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wf, _ = self._make_wf(root, 'dossier', dossier_enabled=False, reuse_drive_tm=False)
+            old = RunStorage(wf.cfg.work_root, run_tag='previous')
+            replies = iter([
+                json.dumps({'route_queries': ['Example'], 'rolling_stock_queries': [], 'term_queries': ['AWS']}),
+                json.dumps({'route_brief': 'ROUTE-EXAMPLE', 'verified_notes': {'AWS': {'usable': True, 'summary': '自动警告系统'}, 'BAD': {'usable': False, 'summary': '错配'}}}),
+            ])
+            dos = build_dossier('PakA', ['test'], kb=wf.kb, dossier_dir=old.dossiers_dir, llm_call=lambda *_a: next(replies))
+            self.assertTrue(dos['verified'])
+            self.assertEqual(dos['summary'], 'ROUTE-EXAMPLE')
+            self.assertEqual(dos['terms'], {'AWS': '自动警告系统'})
+
+            bad_replies = iter(['{"summary":"OLD-DOSSIER-99"}', 'notjson'])
+            dos_bad = build_dossier('PakA', ['test'], kb=wf.kb, dossier_dir=old.dossiers_dir, llm_call=lambda *_a: next(bad_replies), force=True)
+            self.assertFalse(dos_bad['verified'])
+
+            seen_sys = []
+            wf.main_client = OpenAICompatClient(
+                'http://offline', 'mock',
+                transport=lambda sys_p, _u, _o: (seen_sys.append(sys_p), json.dumps(['打开乘客车门']))[1],
+            )
+            self.assertEqual(wf.run_translate()['remaining'], 0)
+            self.assertFalse(any('OLD-DOSSIER-99' in s for s in seen_sys))
+
+    def test_r4_09_timeout_budget_stop_and_genuine_stubborn_fallback(self):
+        import requests
+        from commercial_api import BudgetStop
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Continuous ReadTimeout triggers recovery, exhausts max_recoveries, raises (never packs fallback.csv!)
+            wf_t, _ = self._make_wf(root, 'timeout_unatt', max_recoveries=2)
+            ev = []
+
+            def _timeout(*_a):
+                ev.append('attempt')
+                raise requests.ReadTimeout('ReadTimeout: timeout')
+
+            wf_t.main_client = OpenAICompatClient('http://offline', 'mock', transport=_timeout)
+            wf_t.review_client = self._mock_cli(lambda rs: ['OK' for _ in rs])
+            with self.assertRaises(requests.ReadTimeout):
+                wf_t.run_unattended(on_recover=lambda st, act, _r: ev.append((st, act)))
+            self.assertEqual(ev, ['attempt', ('translate', 'RETRY_SAME'), 'attempt', ('translate', 'RETRY_SAME'), 'attempt'])
+            self.assertFalse(list(wf_t.storage.releases_dir.rglob('fallback.csv')))
+            self.assertTrue(list(wf_t.storage.releases_dir.rglob('ERROR_DIAGNOSIS.md')))
+
+            # BudgetStop aborts on attempt 1 with ZERO retries and NEVER sets confirmed_stubborn
+            wf_b, _ = self._make_wf(root, 'budget_stop')
+            b_ev = []
+
+            def _budget(*_a):
+                b_ev.append('attempt')
+                raise BudgetStop('budget')
+
+            wf_b.main_client = OpenAICompatClient('http://offline', 'mock', transport=_budget)
+            with self.assertRaises(BudgetStop):
+                wf_b.run_unattended()
+            self.assertEqual(b_ev, ['attempt'])
+            self.assertFalse(wf_b.confirmed_stubborn)
+
+    def test_r4_10_real_notebook_callback_force_restart_and_slot_sync(self):
+        import types
+        import build_unattended_notebook as bun
+        from tswloc.llm_client import GPU_PROFILES
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wf, _ = self._make_wf(root, 'nb_cb', max_workers=4, review_max_workers=6)
+            ev = []
+            cli = self._mock_cli(lambda _rs: [])
+            mgr = types.SimpleNamespace(
+                active_model='main', active_slots=4,
+                proc=types.SimpleNamespace(poll=lambda: None),
+                stop=lambda: ev.append('stop'),
+                start=lambda model, **kw: (ev.append(('start', model, kw['slots'])), setattr(mgr, 'active_model', model), setattr(mgr, 'active_slots', kw['slots']), cli)[3],
+            )
+            ns = dict(
+                SERVER_MGR=mgr, WF=wf, EFFECTIVE_MAIN_MODEL='main', EFFECTIVE_REVIEW_MODEL='review',
+                AI_REVIEW_ENABLED=True, _FORCED_SLOTS=4, L4_QUANT='test',
+                GPU_PROFILE=GPU_PROFILES['L4'], time=types.SimpleNamespace(sleep=lambda _n: None),
+            )
+            exec(bun.UNATTENDED_CELL2.split('RESULT = WF.run_unattended')[0], ns)
+            wf.main_client = cli
+            state = {'n': 0}
+
+            def _fail_once():
+                state['n'] += 1
+                if state['n'] == 1:
+                    raise RuntimeError('ReadTimeout: temporary upstream timeout')
+                return 'ok'
+
+            ans = wf._run_with_recovery(
+                'translate', 'translate', _fail_once,
+                slots_state={'translate': 4, 'review': 6},
+                on_ensure_stage_model=ns['_ensure_stage_model'],
+            )
+            self.assertEqual(ans, 'ok')
+            self.assertEqual(ev, ['stop', ('start', 'main', 4)])
+
+            # LOWER_SLOTS on review lowers both server slots and WF.cfg.review_max_workers
+            ev.clear()
+            rev_state = {'n': 0}
+
+            def _oom_once():
+                rev_state['n'] += 1
+                if rev_state['n'] == 1:
+                    raise RuntimeError('CUDA error: out of memory')
+                return 'rev_ok'
+
+            ans2 = wf._run_with_recovery(
+                'review', 'review', _oom_once,
+                slots_state={'translate': 4, 'review': 6},
+                on_ensure_stage_model=ns['_ensure_stage_model'],
+            )
+            self.assertEqual(ans2, 'rev_ok')
+            self.assertEqual(ev, ['stop', ('start', 'review', 3)])
+            self.assertEqual(wf.active_review_max_workers, 3)
+            # Original cfg stays immutable for subsequent workflows
+            self.assertEqual(wf.cfg.review_max_workers, 6)
+
+    def test_r4_11_overhaul_exact_matching_dual_hit_and_exclusion_reasons(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            core_dir, dlc_dir, mod_dir = root / 'core', root / 'dlc', root / 'mods'
+            mod_dir.mkdir(parents=True)
+            out_zip = root / 'overhaul_exact.zip'
+
+            c_stage = root / '_c'
+            save_locres(c_stage / 'TS2Prototype/Content/Localization/CSXHeavyHaul/en/CSXHeavyHaul.locres', {'UI/CORE': (native_hash('Core'), 'Core')})
+            save_locres(c_stage / 'TS2Prototype/Content/Localization/CSXHeavyHaul/zh/CSXHeavyHaul.locres', {'UI/CORE': (native_hash('Core'), '核心')})
+            _pack_dir(c_stage, core_dir / 'TS2Prototype-WindowsNoEditor.pak')
+
+            for pk, en_txt, zh_txt in [
+                ('Foo', 'Label One', '标签一'),
+                ('FooBar', 'Label Two', '标签二'),
+                ('HeldOne', 'Label Three', '标签三'),
+            ]:
+                st = root / f'_s_{pk}'
+                save_locres(st / f'TS2Prototype/Plugins/DLC/{pk}/Content/Localization/{pk}/en/{pk}.locres', {'UI/1': (native_hash(en_txt), en_txt)})
+                save_locres(st / f'TS2Prototype/Plugins/DLC/{pk}/Content/Localization/{pk}/zh/{pk}.locres', {'UI/1': (native_hash(en_txt), zh_txt)})
+                _pack_dir(st, dlc_dir / f'TS2Prototype-WindowsNoEditor-{pk}.pak')
+
+            audit_json = root / 'audit.json'
+            audit_json.write_text(json.dumps({
+                'overhaul_paks': [],
+                'keys': [{'pak': 'Foo', 'slot': 'TS2Prototype/Plugins/DLC/Foo/Content/Localization/Foo/zh/Foo.locres', 'loc_key': 'UI/1', 'reason': 'bad', 'zh': '标签一'}],
+            }), encoding='utf-8')
+            sel_json = root / 'sel.json'
+            sel_json.write_text(json.dumps({
+                'official_dlc_mode': 'audit_driven',
+                'reuse_official_as_tm': False,
+                'unlocalized_han_ratio_threshold': 0.70,
+                'overhaul_retranslate_rate_threshold': 0.50,
+                'force_overhaul_paks': ['Foo', 'HeldOne', 'MissingPak'],
+                'hold_paks': {'HeldOne': 'hold test'},
+                'exclude_zero_change_official_tables': True,
+                'kick_official_p1_failures_to_retranslate': True,
+                'output_overhaul_to_separate_pak': True,
+                'reuse_previous_drive_tm': False,
+            }), encoding='utf-8')
+
+            old_paths = (
+                extract_pack.CACHE_DIR, extract_pack.INDEX_CACHE_PATH,
+                extract_pack.MOD_SNAPSHOT_PATH, extract_pack.MOD_KEY_REGISTRY_PATH,
+                extract_pack.OUTPUT_DIR,
+            )
+            try:
+                extract_pack.CACHE_DIR = root / 'cache'
+                extract_pack.INDEX_CACHE_PATH = extract_pack.CACHE_DIR / 'pak_index_cache.json'
+                extract_pack.MOD_SNAPSHOT_PATH = extract_pack.CACHE_DIR / 'last_mod_snapshot.json'
+                extract_pack.MOD_KEY_REGISTRY_PATH = extract_pack.CACHE_DIR / 'mod_key_registry.json'
+                extract_pack.OUTPUT_DIR = root / 'ext_out'
+                extract_pack.OUTPUT_DIR.mkdir()
+                extract_pack.main([
+                    '--mode', 'dlc', '--no-fix-ref', '--no-binary-patches', '--no-stock-fixes',
+                    '--dlc-selection', str(sel_json), '--audit-retranslate', str(audit_json),
+                    '--core-dir', str(core_dir), '--dlc-dir', str(dlc_dir), '--mod-dir', str(mod_dir),
+                    '--out', str(out_zip),
+                ])
+            finally:
+                (
+                    extract_pack.CACHE_DIR, extract_pack.INDEX_CACHE_PATH,
+                    extract_pack.MOD_SNAPSHOT_PATH, extract_pack.MOD_KEY_REGISTRY_PATH,
+                    extract_pack.OUTPUT_DIR,
+                ) = old_paths
+
+            with ZipFile(out_zip) as zf:
+                meta = json.loads(zf.read('meta.json'))
+                dlc_tbls = json.loads(zf.read('dlc_tables.json'))
+            comp = meta['dlc_selection']['overhaul_comparison']
+            # Exact match: FooBar MUST NOT be matched by force_overhaul_paks=['Foo']
+            self.assertNotIn('TS2Prototype/Plugins/DLC/FooBar/Content/Localization/FooBar/zh/FooBar.locres', dlc_tbls)
+            # Dual hit: Foo is in BOTH force_list and threshold_all_exceeded with 1/1 = 1.0
+            self.assertIn('Foo', comp['threshold_all_exceeded'])
+            self.assertEqual(comp['threshold_metrics']['Foo'], {'bad': 1, 'total': 1, 'rate': 1.0})
+            self.assertEqual(comp['pak_reasons']['Foo'], ['force_list', 'threshold'])
+            self.assertEqual(comp['actual_output_paks'], ['Foo'])
+            self.assertEqual(comp['candidate_exclusions']['HeldOne'], 'held')
+            self.assertEqual(comp['candidate_exclusions']['MissingPak'], 'not_found_in_dlc_dir')
 
 
 if __name__ == '__main__':

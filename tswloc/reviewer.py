@@ -9,7 +9,7 @@ import re
 from typing import Any
 
 from .kb_loader import KnowledgeBase
-from .llm_client import OpenAICompatClient, StallWatchdog, is_fatal_backend_error, run_parallel_batches
+from .llm_client import OpenAICompatClient, StallWatchdog, is_backend_service_error, is_budget_stop_error, run_parallel_batches
 from .rules_engine import RulesEngine
 from .storage import RunStorage
 from .text_utils import (
@@ -18,6 +18,118 @@ from .text_utils import (
     safe_json_loads,
     text_sha16,
 )
+
+
+def _strip_json_fences(raw: str) -> str:
+    txt = (raw or '').strip()
+    if txt.startswith('```'):
+        txt = re.sub(r'^```(?:json)?\s*', '', txt, flags=re.I)
+        txt = re.sub(r'\s*```$', '', txt)
+    return txt.strip()
+
+
+def _loads_no_dup_keys(raw: str) -> Any:
+    cleaned = _strip_json_fences(raw)
+
+    def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f'duplicate_json_key:{k}')
+            obj[k] = v
+        return obj
+
+    try:
+        return json.loads(cleaned, object_pairs_hook=_no_dup_pairs)
+    except json.JSONDecodeError:
+        # Fallback extraction of outermost JSON object/array with duplicate-key check
+        start_obj, end_obj = cleaned.find('{'), cleaned.rfind('}')
+        start_arr, end_arr = cleaned.find('['), cleaned.rfind(']')
+        cands = []
+        if start_obj != -1 and end_obj > start_obj:
+            cands.append((start_obj, cleaned[start_obj:end_obj + 1]))
+        if start_arr != -1 and end_arr > start_arr:
+            cands.append((start_arr, cleaned[start_arr:end_arr + 1]))
+        cands.sort(key=lambda x: x[0])
+        for _pos, frag in cands:
+            try:
+                return json.loads(frag, object_pairs_hook=_no_dup_pairs)
+            except json.JSONDecodeError:
+                continue
+        raise ValueError('review_invalid_json')
+
+
+def _parse_single_review_item(item: Any) -> tuple[str, str, str]:
+    """Strictly parse one review verdict; NEVER treat `{}` or missing fields as OK."""
+    if item == 'OK':
+        return ('OK', '', '')
+    if isinstance(item, list):
+        if not item:
+            raise ValueError('empty_review_item_list')
+        first = item[0]
+        if first == 'OK':
+            note = str(item[1]) if len(item) >= 2 and item[1] is not None else ''
+            return ('OK', '', note)
+        if isinstance(first, str) and first.strip():
+            note = str(item[1]) if len(item) >= 2 and item[1] is not None else ''
+            return ('EDIT', first.strip(), note)
+        raise ValueError('invalid_review_item_list')
+    if isinstance(item, dict):
+        if item.get('ok') is True or str(item.get('status', '')).upper() == 'OK':
+            return ('OK', '', str(item.get('note', '') or ''))
+        zh = item.get('zh')
+        if isinstance(zh, str) and zh.strip():
+            return ('EDIT', zh.strip(), str(item.get('note', '') or ''))
+        raise ValueError('empty_or_invalid_review_item')
+    if isinstance(item, str) and item.strip():
+        return ('EDIT', item.strip(), '')
+    raise ValueError('invalid_review_item')
+
+
+def _parse_review_response(raw: str, chunk: list[dict[str, Any]]) -> dict[str, tuple[str, str, str]]:
+    """Parse critic_fast `{id: ["OK"]}` or critic `[{"id":...}]` / `{"rows":[...]}` strictly aligned to chunk IDs."""
+    parsed = _loads_no_dup_keys(raw)
+    expected_ids = [str(c['wid']) for c in chunk]
+    expected_set = set(expected_ids)
+    out: dict[str, tuple[str, str, str]] = {}
+
+    if isinstance(parsed, dict) and 'rows' in parsed and isinstance(parsed['rows'], list) and len(parsed) == 1:
+        items = parsed['rows']
+    elif isinstance(parsed, dict):
+        if set(parsed.keys()) != expected_set:
+            raise ValueError(f'review_response_id_mismatch:got={sorted(parsed.keys())[:4]}')
+        for wid in expected_ids:
+            out[wid] = _parse_single_review_item(parsed[wid])
+        return out
+    elif isinstance(parsed, list):
+        items = parsed
+    else:
+        raise ValueError('review_response_invalid_type')
+
+    if len(items) != len(chunk):
+        raise ValueError('review_response_length_mismatch')
+
+    has_ids = all(isinstance(it, dict) and 'id' in it for it in items)
+    if has_ids:
+        seen_ids: set[str] = set()
+        for it in items:
+            rid = str(it['id'])
+            if rid in seen_ids:
+                raise ValueError(f'review_response_duplicate_id:{rid}')
+            if rid not in expected_set:
+                raise ValueError(f'review_response_unknown_id:{rid}')
+            seen_ids.add(rid)
+            out[rid] = _parse_single_review_item(it)
+        if seen_ids != expected_set:
+            raise ValueError('review_response_missing_id')
+        return out
+
+    if any(isinstance(it, dict) and 'id' in it for it in items):
+        raise ValueError('review_response_partial_ids')
+
+    for c, it in zip(chunk, items):
+        out[str(c['wid'])] = _parse_single_review_item(it)
+    return out
 
 
 def select_review_candidates(
@@ -36,15 +148,26 @@ def select_review_candidates(
     match_terms_for = plan.get('match_terms_for')
     candidates: list[dict[str, Any]] = []
 
-    for sid, meta in sorted(item_meta.items()):
-        layer_pair = resolved.get(sid)
+    for wid, meta in sorted(item_meta.items()):
+        layer_pair = resolved.get(wid)
         if not layer_pair:
             continue
         layer, zh = layer_pair
         if layer in ('literal', 'manual_override'):
             continue
+        raw_sid = meta.get('sid', wid)
+        tm_key = str(meta.get('tm_key') or wid)
+        target_paks = list(meta.get('paks') or [meta['pak']])
         is_forced = bool(meta.get('is_audit_force'))
-        if sid in done and not is_forced:
+        mandatory_keys = list(meta.get('mandatory_keys') or ([f"{pk}::{raw_sid}" for pk in target_paks] if is_forced else []))
+        cur_zh_hash = text_sha16(str(zh).strip())
+        done_rec = done.get(tm_key)
+        if (
+            skip_done
+            and done_rec is not None
+            and done_rec.get('status') in ('OK', 'direct', 'staged')
+            and done_rec.get('zh_hash') == cur_zh_hash
+        ):
             continue
         src = meta['source']
         terms = match_terms_for(src, meta.get('region', ''), meta['pak']) if callable(match_terms_for) else {}
@@ -59,11 +182,17 @@ def select_review_candidates(
                 low_confidence_station=(src in low_st),
             )
             reasons = [h.rule_id for h in hits]
+        if is_forced and 'audit_force' not in reasons:
+            reasons.append('audit_force')
         if reasons:
             candidates.append({
-                'sid': sid,
-                'tm_key': meta.get('tm_key', sid),
+                'wid': wid,
+                'sid': raw_sid,
+                'tm_key': tm_key,
                 'pak': meta['pak'],
+                'paks': target_paks,
+                'mandatory_keys': mandatory_keys,
+                'zh_hash': cur_zh_hash,
                 'region': meta.get('region', ''),
                 'role': meta.get('role', 'general'),
                 'source': src,
@@ -136,44 +265,37 @@ def run_review_stage(
         chunks = [tier_items[i:i + max(1, batch_rows)] for i in range(0, len(tier_items), max(1, batch_rows))]
 
         def _work(chunk: list[dict[str, Any]]):
-            req_payload = [{'id': c['sid'], 'src': c['source'], 'zh': c['zh'], 'reasons': c['reasons'], 'terms': c.get('terms') or {}} for c in chunk]
+            req_payload = [{'id': c['wid'], 'src': c['source'], 'zh': c['zh'], 'reasons': c['reasons'], 'terms': c.get('terms') or {}} for c in chunk]
             try:
                 raw = client.complete(sys_prompt, json.dumps(req_payload, ensure_ascii=False), temperature=0.2)
-                parsed = safe_json_loads(raw)
-                if isinstance(parsed, dict) and isinstance(parsed.get('rows'), list):
-                    parsed = parsed['rows']
-                if not isinstance(parsed, list) or len(parsed) != len(chunk):
-                    raise ValueError('review_response_length_mismatch')
-                return chunk, parsed, None
+                parsed_map = _parse_review_response(raw, chunk)
+                return chunk, parsed_map, None
             except Exception as exc:
-                if is_fatal_backend_error(exc):
+                if is_budget_stop_error(exc) or is_backend_service_error(exc):
                     raise
                 return chunk, None, exc
 
-        for chunk, parsed, exc in run_parallel_batches(chunks, _work, max_workers=max_workers, watchdog=watchdog):
+        for chunk, parsed_map, exc in run_parallel_batches(chunks, _work, max_workers=max_workers, watchdog=watchdog):
             if exc is not None:
                 for c in chunk:
                     if c['is_mandatory']:
-                        upserts.append({'key': f"{c['pak']}::{c['sid']}", 'ctx': c['pak'], 'sid': c['sid'], 'status': 'review_error', 'error': str(exc)})
-                    storage.append_failure_event('review_batch', str(exc), {'sid': c['sid'], 'tier': tier_name})
+                        for mk in c['mandatory_keys']:
+                            upserts.append({'key': mk, 'ctx': mk.split('::', 1)[0], 'sid': c['sid'], 'wid': c['wid'], 'status': 'review_error', 'error': str(exc)})
+                    storage.append_failure_event('review_batch', str(exc), {'wid': c['wid'], 'sid': c['sid'], 'tier': tier_name})
                 continue
 
-            for c, item in zip(chunk, parsed):
-                ledger_key = f"{c['pak']}::{c['sid']}"
-                if item == 'OK' or (isinstance(item, dict) and (item.get('status') == 'OK' or item.get('ok') is True)):
+            for c in chunk:
+                wid = c['wid']
+                raw_sid = c['sid']
+                tm_key = c['tm_key']
+                target_paks = c['paks']
+                mandatory_keys = c['mandatory_keys']
+                kind, new_zh, note = parsed_map[wid]
+                if kind == 'OK' or (not new_zh or new_zh.strip() == c['zh'].strip()):
                     ok_count += 1
-                    done_rows.append({'k': c['sid'], 'pak': c['pak'], 'tier': tier_name, 'status': 'OK'})
+                    done_rows.append({'k': tm_key, 'wid': wid, 'sid': raw_sid, 'pak': c['pak'], 'tier': tier_name, 'status': 'OK', 'zh_hash': c['zh_hash']})
                     if c['is_mandatory']:
-                        resolved_keys.add(ledger_key)
-                    continue
-
-                new_zh = item.get('zh', '') if isinstance(item, dict) else str(item)
-                note = str(item.get('note', '')) if isinstance(item, dict) else ''
-                if not new_zh or new_zh.strip() == c['zh'].strip():
-                    ok_count += 1
-                    done_rows.append({'k': c['sid'], 'pak': c['pak'], 'tier': tier_name, 'status': 'OK'})
-                    if c['is_mandatory']:
-                        resolved_keys.add(ledger_key)
+                        resolved_keys.update(mandatory_keys)
                     continue
 
                 decision, reason = rules.evaluate_writeback(
@@ -186,26 +308,36 @@ def run_review_stage(
                     zh_final = rules.normalize_post(new_zh.strip(), c['pak'])
                     p1_bad = rules.check_p1(c['source'], zh_final, stage='pack_gate')
                     if p1_bad:
-                        upserts.append({'key': ledger_key, 'ctx': c['pak'], 'sid': c['sid'], 'status': 'p1_blocked', 'issues': [h.rule_id for h in p1_bad]})
+                        for mk in mandatory_keys:
+                            upserts.append({'key': mk, 'ctx': mk.split('::', 1)[0], 'sid': raw_sid, 'wid': wid, 'status': 'p1_blocked', 'issues': [h.rule_id for h in p1_bad]})
                         continue
-                    resolved[c['sid']] = ('ai_review_direct', zh_final)
-                    resolved_scoped[(c['pak'], c['sid'])] = zh_final
-                    tm_updates.append({'k': c['tm_key'], 'sid': c['sid'], 's': c['source'], 'zh': zh_final, 'layer': 'ai_review_direct', 'pak': c['pak']})
-                    change_rows.append({'sid': c['sid'], 'ctx': c['pak'], 'tier': tier_name, 'status': 'direct', 'source': c['source'], 'old_zh': c['zh'], 'new_zh': zh_final, 'note': note})
-                    done_rows.append({'k': c['sid'], 'pak': c['pak'], 'tier': tier_name, 'status': 'direct', 'reason': reason})
+                    resolved[wid] = ('ai_review_direct', zh_final)
+                    for pk in target_paks:
+                        resolved_scoped[(pk, raw_sid)] = zh_final
+                    tm_updates.append({'k': tm_key, 'sid': raw_sid, 'wid': wid, 's': c['source'], 'zh': zh_final, 'layer': 'ai_review_direct', 'pak': c['pak']})
+                    change_rows.append({
+                        'wid': wid, 'tm_key': tm_key, 'sid': raw_sid, 'ctx': c['pak'], 'paks': target_paks,
+                        'mandatory_keys': mandatory_keys, 'tier': tier_name, 'status': 'direct',
+                        'source': c['source'], 'old_zh': c['zh'], 'new_zh': zh_final, 'note': note,
+                    })
+                    done_rows.append({'k': tm_key, 'wid': wid, 'sid': raw_sid, 'pak': c['pak'], 'tier': tier_name, 'status': 'direct', 'reason': reason, 'zh_hash': text_sha16(zh_final.strip())})
                     direct_commits += 1
                     if c['is_mandatory']:
-                        resolved_keys.add(ledger_key)
+                        resolved_keys.update(mandatory_keys)
                 else:
                     proposal_rows.append({
-                        'stage': f'critic_{tier_name}', 'ctx': c['pak'], 'sid': c['sid'],
+                        'stage': f'critic_{tier_name}', 'ctx': c['pak'], 'sid': raw_sid, 'wid': wid,
                         'reason': reason, 'source': c['source'], 'old_zh': c['zh'], 'proposed_zh': new_zh.strip(), 'note': note,
                     })
-                    change_rows.append({'sid': c['sid'], 'ctx': c['pak'], 'tier': tier_name, 'status': 'staged', 'source': c['source'], 'old_zh': c['zh'], 'new_zh': new_zh.strip(), 'note': note})
-                    done_rows.append({'k': c['sid'], 'pak': c['pak'], 'tier': tier_name, 'status': 'staged', 'reason': reason})
+                    change_rows.append({
+                        'wid': wid, 'tm_key': tm_key, 'sid': raw_sid, 'ctx': c['pak'], 'paks': target_paks,
+                        'mandatory_keys': mandatory_keys, 'tier': tier_name, 'status': 'staged',
+                        'source': c['source'], 'old_zh': c['zh'], 'new_zh': new_zh.strip(), 'note': note,
+                    })
+                    done_rows.append({'k': tm_key, 'wid': wid, 'sid': raw_sid, 'pak': c['pak'], 'tier': tier_name, 'status': 'staged', 'reason': reason, 'zh_hash': c['zh_hash']})
                     staged_proposals += 1
                     if c['is_mandatory']:
-                        resolved_keys.add(ledger_key)
+                        resolved_keys.update(mandatory_keys)
 
     if tm_updates:
         storage.append_ai_tm(tm_updates)
@@ -260,8 +392,9 @@ def run_arbiter_stage(
     proposal_rows: list[dict[str, Any]] = []
     tm_updates: list[dict[str, Any]] = []
     done_rows: list[dict[str, Any]] = []
+    review_done_sync: list[dict[str, Any]] = []
 
-    todo = [f for f in flagged if f"{f['sid']}::{text_sha16(str(f.get('new_zh') or ''))}" not in arb_done]
+    todo = [f for f in flagged if f"{f.get('wid') or f['sid']}::{text_sha16(str(f.get('new_zh') or ''))}" not in arb_done]
     chunks = [todo[i:i + max(1, batch_rows)] for i in range(0, len(todo), max(1, batch_rows))]
 
     def _work(chunk: list[dict[str, Any]]):
@@ -278,7 +411,7 @@ def run_arbiter_stage(
                 raise ValueError('arbiter_response_length_mismatch')
             return chunk, parsed, None
         except Exception as exc:
-            if is_fatal_backend_error(exc):
+            if is_budget_stop_error(exc) or is_backend_service_error(exc):
                 raise
             return chunk, None, exc
 
@@ -307,33 +440,40 @@ def run_arbiter_stage(
                     verdict = 'REWRITE'
 
             final_zh = old_zh
+            wid = str(f.get('wid') or sid)
+            meta = item_meta.get(wid) or {}
+            target_paks = list(meta.get('paks') or f.get('paks') or [ctx])
+            tm_key = str(meta.get('tm_key') or f.get('tm_key') or wid)
             if verdict == 'KEEP_OLD':
                 counts['KEEP_OLD'] += 1
+                review_done_sync.append({'k': tm_key, 'wid': wid, 'sid': sid, 'pak': ctx, 'tier': 'arbiter', 'status': 'OK', 'zh_hash': text_sha16(final_zh.strip())})
             else:
                 target_zh = new_zh if verdict == 'ACCEPT_NEW' else cand_zh
                 dec, reason = rules.evaluate_writeback(f['source'], old_zh, target_zh, pak_name=ctx, stage_semantic=stage_proposals)
                 if dec == 'allow_direct' and not rules.check_p1(f['source'], target_zh, stage='pack_gate'):
                     final_zh = rules.normalize_post(target_zh.strip(), ctx)
-                    resolved[sid] = ('ai_review_arbiter', final_zh)
-                    resolved_scoped[(ctx, sid)] = final_zh
-                    tm_key = item_meta.get(sid, {}).get('tm_key', sid)
-                    tm_updates.append({'k': tm_key, 'sid': sid, 's': f['source'], 'zh': final_zh, 'layer': 'ai_review_arbiter', 'pak': ctx})
+                    resolved[wid] = ('ai_review_arbiter', final_zh)
+                    for pk in target_paks:
+                        resolved_scoped[(pk, sid)] = final_zh
+                    tm_updates.append({'k': tm_key, 'sid': sid, 'wid': wid, 's': f['source'], 'zh': final_zh, 'layer': 'ai_review_arbiter', 'pak': ctx})
+                    review_done_sync.append({'k': tm_key, 'wid': wid, 'sid': sid, 'pak': ctx, 'tier': 'arbiter', 'status': 'direct', 'zh_hash': text_sha16(final_zh.strip())})
                     counts['ACCEPT_NEW' if verdict == 'ACCEPT_NEW' else 'REWRITE'] += 1
                 else:
                     verdict = 'STAGED'
                     final_zh = old_zh
                     counts['STAGED'] += 1
                     proposal_rows.append({
-                        'stage': 'arbiter', 'ctx': ctx, 'sid': sid,
+                        'stage': 'arbiter', 'ctx': ctx, 'sid': sid, 'wid': wid,
                         'reason': reason, 'source': f['source'], 'old_zh': old_zh, 'proposed_zh': target_zh.strip(), 'note': note,
                     })
+                    review_done_sync.append({'k': tm_key, 'wid': wid, 'sid': sid, 'pak': ctx, 'tier': 'arbiter', 'status': 'staged', 'zh_hash': text_sha16(final_zh.strip())})
 
             records.append({
                 'sid': sid, 'ctx': ctx, 'flags': '|'.join(f.get('flags') or ()),
                 'verdict': verdict, 'source': f['source'], 'old_zh': old_zh,
                 'tier_new_zh': new_zh, 'final_zh': final_zh, 'note': note,
             })
-            done_rows.append({'k': f'{sid}::{text_sha16(new_zh)}', 'sid': sid, 'verdict': verdict})
+            done_rows.append({'k': f'{wid}::{text_sha16(new_zh)}', 'sid': sid, 'wid': wid, 'verdict': verdict})
 
     if tm_updates:
         storage.append_ai_tm(tm_updates)
@@ -341,6 +481,8 @@ def run_arbiter_stage(
         storage.append_proposals(proposal_rows)
     if done_rows:
         storage.append_arbiter_done(done_rows)
+    if review_done_sync:
+        storage.append_review_done(review_done_sync)
     storage.write_arbiter_csv(records)
     plan['resolved_layers'] = resolved
     plan['resolved_scoped'] = resolved_scoped
@@ -385,7 +527,11 @@ def select_long_prose_polish_candidates(
         req_c = min_chars if role in ('lore', 'dialogue') else general_min_chars
         req_w = min_words if role in ('lore', 'dialogue') else general_min_words
         if len(src) >= req_c and len(re.findall(r'[A-Za-z]{2,}', src)) >= req_w:
-            out.append({'sid': sid, 'tm_key': meta.get('tm_key', sid), 'pak': meta['pak'], 'role': role, 'source': src, 'zh': zh})
+            out.append({
+                'wid': sid, 'sid': meta.get('sid', sid), 'tm_key': meta.get('tm_key', sid),
+                'pak': meta['pak'], 'paks': list(meta.get('paks') or [meta['pak']]),
+                'role': role, 'source': src, 'zh': zh,
+            })
     return out
 
 
@@ -420,6 +566,7 @@ def run_polish_stage(
     proposal_rows: list[dict[str, Any]] = []
     tm_updates: list[dict[str, Any]] = []
     done_rows: list[dict[str, Any]] = []
+    review_done_sync: list[dict[str, Any]] = []
     direct = 0
     staged = 0
 
@@ -436,7 +583,7 @@ def run_polish_stage(
                 raise ValueError('polish_response_length_mismatch')
             return chunk, parsed, None
         except Exception as exc:
-            if is_fatal_backend_error(exc):
+            if is_budget_stop_error(exc) or is_backend_service_error(exc):
                 raise
             return chunk, None, exc
 
@@ -455,19 +602,23 @@ def run_polish_stage(
             dec, reason = rules.evaluate_writeback(c['source'], c['zh'], new_zh, pak_name=c['pak'], stage_semantic=stage_proposals)
             if dec == 'allow_direct' and not rules.check_p1(c['source'], new_zh, stage='pack_gate'):
                 zh_final = rules.normalize_post(new_zh.strip(), c['pak'])
-                resolved[c['sid']] = ('long_prose_polish', zh_final)
-                resolved_scoped[(c['pak'], c['sid'])] = zh_final
-                tm_updates.append({'k': c['tm_key'], 'sid': c['sid'], 's': c['source'], 'zh': zh_final, 'layer': 'long_prose_polish', 'pak': c['pak']})
-                records.append({'sid': c['sid'], 'ctx': c['pak'], 'status': 'direct', 'source': c['source'], 'old_zh': c['zh'], 'new_zh': zh_final, 'note': note})
-                done_rows.append({'k': c['sid'], 'status': 'direct'})
+                wid = c['wid']
+                raw_sid = c['sid']
+                resolved[wid] = ('long_prose_polish', zh_final)
+                for pk in c['paks']:
+                    resolved_scoped[(pk, raw_sid)] = zh_final
+                tm_updates.append({'k': c['tm_key'], 'sid': raw_sid, 'wid': wid, 's': c['source'], 'zh': zh_final, 'layer': 'long_prose_polish', 'pak': c['pak']})
+                review_done_sync.append({'k': c['tm_key'], 'wid': wid, 'sid': raw_sid, 'pak': c['pak'], 'tier': 'polish', 'status': 'direct', 'zh_hash': text_sha16(zh_final.strip())})
+                records.append({'sid': raw_sid, 'ctx': c['pak'], 'status': 'direct', 'source': c['source'], 'old_zh': c['zh'], 'new_zh': zh_final, 'note': note})
+                done_rows.append({'k': wid, 'status': 'direct'})
                 direct += 1
             else:
                 proposal_rows.append({
-                    'stage': 'polish', 'ctx': c['pak'], 'sid': c['sid'],
+                    'stage': 'polish', 'ctx': c['pak'], 'sid': c['sid'], 'wid': c['wid'],
                     'reason': reason, 'source': c['source'], 'old_zh': c['zh'], 'proposed_zh': new_zh.strip(), 'note': note,
                 })
                 records.append({'sid': c['sid'], 'ctx': c['pak'], 'status': 'staged', 'source': c['source'], 'old_zh': c['zh'], 'new_zh': new_zh.strip(), 'note': note})
-                done_rows.append({'k': c['sid'], 'status': 'staged'})
+                done_rows.append({'k': c['wid'], 'status': 'staged'})
                 staged += 1
 
     if tm_updates:
@@ -478,6 +629,8 @@ def run_polish_stage(
         storage.write_polish_changes_csv(records)
     if done_rows:
         storage.append_polish_done(done_rows)
+    if review_done_sync:
+        storage.append_review_done(review_done_sync)
     plan['resolved_layers'] = resolved
     plan['resolved_scoped'] = resolved_scoped
     return {'polished': len(records), 'direct': direct, 'staged': staged}
