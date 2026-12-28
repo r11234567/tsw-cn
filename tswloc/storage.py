@@ -7,9 +7,9 @@ Directory layout:
   - `manual_overrides.csv` (explicit user overrides)
   - `ai_tm.jsonl`, `station_tm.jsonl`, `template_tm.jsonl` (records tagged with `run` + `input_sha`)
   - `ai_review_done.jsonl`, `ai_arbiter_done.jsonl`, `ai_polish_done.jsonl` (filtered by `run` + `audit_ver` + `input_sha`)
-  - `dossiers/`
   - `mod_state.json` (delta Mod state; respects `allow_cross_run`)
 - Per-run isolated (`work_root/outputs/runs/<safe_run_tag>/`):
+  - `dossiers/`, `pending_arbiter.json`, `diagnostics/`
   - `mandatory_audit_state.json`, `ai_review_unresolved.json`
   - `ai_review_proposals.jsonl`, `ai_review_proposals.csv`
   - `ai_review_changes.csv`, `ai_review_arbiter.csv`, `ai_polish_changes.csv`
@@ -95,11 +95,15 @@ class RunStorage:
         self.lib_dir = self.work_root / 'library'
         self.output_dir = self.work_root / 'outputs'
         self.releases_dir = self.work_root / 'releases'
-        self.dossiers_dir = self.lib_dir / 'dossiers'
 
         # Strictly per-run & per-input isolated output directory
         self.run_output_dir = self.output_dir / 'runs' / _safe_run_dir_name(self.run_tag, self.input_sha)
 
+        # The display directory uses only the first eight characters of the
+        # input digest. Do not let two such prefixes share route context.
+        dossier_key = hashlib.sha256(self.input_sha.encode('utf-8')).hexdigest()[:16]
+        self.dossiers_dir = self.run_output_dir / 'dossiers' / dossier_key
+        self.pending_arbiter_path = self.run_output_dir / 'pending_arbiter.json'
         self.lib_dir.mkdir(parents=True, exist_ok=True)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.run_output_dir.mkdir(parents=True, exist_ok=True)
@@ -284,6 +288,28 @@ class RunStorage:
         ]
         self._append_jsonl(self.review_done_path, tagged)
 
+    def pending_arbitrations(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            if not self.pending_arbiter_path.exists():
+                return {}
+            state = json.loads(self.pending_arbiter_path.read_text(encoding='utf-8'))
+            if not isinstance(state, dict) or not isinstance(state.get('items'), dict):
+                raise RuntimeError('仲裁待办损坏，拒绝覆盖或出包')
+            self._validate_ledger_identity(state, self.pending_arbiter_path.name)
+            return state['items']
+
+    def update_arbitrations(self, *, pending=(), completed=()) -> None:
+        with self._lock:
+            items = self.pending_arbitrations()
+            for key in completed:
+                items.pop(key, None)
+            for row in pending:
+                items[row['tm_key']] = row
+            _atomic_write_json(self.pending_arbiter_path, {
+                'run': self.run_tag, 'input_sha': self.input_sha,
+                'audit_ver': self.audit_rule_version, 'items': items,
+            })
+
     def load_arbiter_done(self) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
         for rec in self._filter_done(self._read_jsonl_safe(self.arbiter_done_path)):
@@ -355,16 +381,18 @@ class RunStorage:
                 if not path.is_file():
                     continue
                 recs = self._read_jsonl_safe(path, quarantine_corrupt=True)
-                latest: dict[tuple[str, str], dict[str, Any]] = {}
+                latest: dict[tuple[str, str, str], dict[str, Any]] = {}
                 removed = 0
                 for rec in recs:
                     k = str(rec.get('k') or '')
                     run = str(rec.get('run') or '')
                     base_sid = str(rec.get('sid') or (k.split('::', 1)[1] if '::' in k else k))
-                    if name == 'ai_tm' and prune_stale and base_sid not in valid_sids and k not in valid_sids:
+                    sha = str(rec.get('input_sha') or '')
+                    if (name == 'ai_tm' and prune_stale and run == self.run_tag and sha == self.input_sha
+                            and base_sid not in valid_sids and k not in valid_sids):
                         removed += 1
                         continue
-                    key = (k, run)
+                    key = (k, run, sha)
                     if key in latest:
                         removed += 1
                     latest[key] = rec

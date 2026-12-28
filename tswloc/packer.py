@@ -188,6 +188,7 @@ def pack_and_archive(
     separate_overhaul_pak: bool = True,
     prune_library: bool = False,
     allow_partial: bool = False,
+    diagnostic_only: bool = False,
     strict_p1_gate: bool = True,
     release_prefix: str = 'v10-run',
     require_audit_file: bool = True,
@@ -206,23 +207,25 @@ def pack_and_archive(
     expected_mandatory: dict[str, dict[str, str]] = {}
     for lkey, info in (plan.get('required_mandatory') or {}).items():
         pk = str(info.get('pak') or '')
-        if _matches_set(pk, '', excl_dlc) or _matches_set(pk, '', excl_mod):
-            continue
-        if allow_set and not _matches_set(pk, '', allow_set):
-            continue
         zh_cur = resolved_scoped.get((pk, info['sid']))
         if zh_cur is None and info['wid'] in resolved:
             zh_cur = resolved[info['wid']][1]
         zh_hash = text_sha16(str(zh_cur).strip()) if zh_cur is not None else '__UNTRANSLATED__'
         expected_mandatory[lkey] = {'tm_key': str(info['tm_key']), 'zh_hash': zh_hash}
 
-    storage.verify_mandatory_audit_gate(
-        require_file=(require_audit_file and not allow_partial),
-        expected_mandatory=(expected_mandatory if not allow_partial else None),
-    )
-
-    if prune_library and can_prune_stale(bundle_mode, scope):
-        storage.compact_and_purge_tm(set(strings.keys()), prune_stale=True)
+    # The plan already applied scope and slot filters. Partial fallback can
+    # cover ordinary text only. Diagnostics never enter the release tree.
+    if not diagnostic_only:
+        pending = storage.pending_arbitrations()
+        waiting = [wid for wid, meta in plan['item_meta'].items() if meta['tm_key'] in pending]
+        if waiting:
+            raise RuntimeError(f'Pending arbitration blocks release: {waiting[:3]}')
+        storage.verify_mandatory_audit_gate(
+            require_file=require_audit_file or bool(expected_mandatory),
+            expected_mandatory=expected_mandatory,
+        )
+        if prune_library and can_prune_stale(bundle_mode, scope):
+            storage.compact_and_purge_tm(set(strings.keys()), prune_stale=True)
 
     p1_blockers: list[dict[str, Any]] = []
     review_rows: list[dict[str, Any]] = []
@@ -231,6 +234,8 @@ def pack_and_archive(
     table_qa_rows: dict[tuple[str, str], list[tuple[str, str, str]]] = defaultdict(list)
 
     def _record_p1(pak_name: str, slot: str, key: str, src: str, zh: str) -> None:
+        if src and is_translatable(src) and not zh.strip():
+            raise RuntimeError(f'Empty translation: {pak_name}/{slot}/{key}')
         hits = rules.check_p1_tags(src, zh, stage='pack_gate')
         if hits:
             for tag in hits:
@@ -256,17 +261,19 @@ def pack_and_archive(
             _record_p1(pak_name, slot, key, fixed_src, zh)
             return key, h, fixed_src, zh
         src = str(strings[sid]['s'])
+        expected = expected_mandatory.get(f'{pak_name}::{sid}')
         # Per-key label decision lock
         ke = key_edits.get((slot, key))
         if ke and isinstance(ke.get('edit'), list) and len(ke['edit']) >= 4 and int(ke['edit'][0]) == h and ke['edit'][1] == src:
-            zh = str(ke['edit'][2])
-            _record_qa(pak_name, slot, key, src, zh)
-            return key, h, src, zh
-        cand = resolved_scoped.get((pak_name, sid))
-        if cand is None and sid not in isolated_sids and sid in resolved:
-            cand = resolved[sid][1]
-        if cand is not None:
-            zh = rules.normalize_post(normalize_zh_punctuation(src, str(cand)), pak_name)
+            zh = str(ke['edit'][2] or '')
+        else:
+            cand = resolved_scoped.get((pak_name, sid))
+            if cand is None and sid not in isolated_sids and sid in resolved:
+                cand = resolved[sid][1]
+            zh = None if cand is None else rules.normalize_post(normalize_zh_punctuation(src, str(cand)), pak_name)
+        if expected and not diagnostic_only and (zh is None or text_sha16(zh.strip()) != expected['zh_hash']):
+            raise RuntimeError(f'Final translation differs from reviewed text: {pak_name}/{slot}/{key}')
+        if zh is not None:
             _record_qa(pak_name, slot, key, src, zh)
             return key, h, src, zh
         missing_rows.append({'scope': kind, 'pak': pak_name, 'slot': slot, 'key': key, 'hash': h, 'source': src, 'zh': ''})
@@ -354,12 +361,18 @@ def pack_and_archive(
         mod_en_entries: dict[str, tuple[int, str]] = {}
         for _mname, mstate in sorted(state_mods.items()):
             for slot, rows in (mstate.get('native_tables') or {}).items():
-                mod_resources.setdefault(slot, {}).update({r[0]: (int(r[1]), str(r[-1])) for r in rows})
+                table = mod_resources.setdefault(slot, {})
+                for row in rows:
+                    if len(row) >= 5 and row[3] and is_translatable(str(row[3]), is_mod=True) and not str(row[-1] or '').strip():
+                        raise RuntimeError(f'Empty translation: {_mname}/{slot}/{row[0]}')
+                    table[row[0]] = (int(row[1]), str(row[-1]))
             for r in mstate.get('core_additions') or ():
                 k, h = r[0], int(r[1])
                 zh_text = str(r[-1])
                 src_text = str(r[3]) if len(r) >= 5 and r[3] else zh_text
                 if k not in stock_core_keys:
+                    if is_translatable(src_text, is_mod=True) and not str(r[-1] or '').strip():
+                        raise RuntimeError(f'Empty translation: {_mname}/{core_path}/{k}')
                     mod_zh_entries[k] = (h, zh_text)
                     mod_en_entries[k] = (h, src_text)
 
@@ -403,36 +416,45 @@ def pack_and_archive(
             raise RuntimeError(f'P1 硬 QA 门禁拦截：检出 {len(p1_blockers)} 条严重错误（详见 p1_blockers.csv）')
 
     # 5. Build & round-trip verify .pak artifacts
+    ts = datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S-%f')
+    if diagnostic_only:
+        release_dir = storage.run_output_dir / 'diagnostics' / ts
+        output_dir = release_dir
+        prefix = 'DIAGNOSTIC-'
+    else:
+        release_dir = storage.releases_dir / f'{release_prefix}-{ts}'
+        output_dir = storage.output_dir
+        prefix = ''
     built_paks: list[Path] = []
     if has_dlc_stage:
         if dlc_resources or (dlc_extra and not separate_assets):
             built_paks.append(_build_verified_pak(
-                'TSW7-ZH-DLC.pak', dlc_resources, repak_bin, storage.output_dir,
+                prefix + 'TSW7-ZH-DLC.pak', dlc_resources, repak_bin, output_dir,
                 extra_files=(None if separate_assets else (dlc_extra or None)),
             ))
         if overhaul_resources:
             built_paks.append(_build_verified_pak(
-                'TSW7-ZH-OfficialOverhaul.pak', overhaul_resources, repak_bin, storage.output_dir,
+                prefix + 'TSW7-ZH-OfficialOverhaul.pak', overhaul_resources, repak_bin, output_dir,
             ))
         if separate_assets and dlc_extra:
             built_paks.append(_build_verified_pak(
-                'TSW7-ZH-Assets.pak', {}, repak_bin, storage.output_dir, extra_files=dlc_extra,
+                prefix + 'TSW7-ZH-Assets.pak', {}, repak_bin, output_dir, extra_files=dlc_extra,
             ))
 
     if has_mod_stage and mod_resources:
         built_paks.append(_build_verified_pak(
-            'TSW7-ZH-Mods.pak', mod_resources, repak_bin, storage.output_dir, extra_files=mod_extra_files,
+            prefix + 'TSW7-ZH-Mods.pak', mod_resources, repak_bin, output_dir, extra_files=mod_extra_files,
         ))
-        storage.save_mod_state({'version': 2, 'run': storage.run_tag, 'mods': state_mods})
+        if not diagnostic_only:
+            storage.save_mod_state({'version': 2, 'run': storage.run_tag, 'mods': state_mods})
 
     # 6. Archive release artifacts & RUN_SUMMARY.md
-    ts = datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')
-    release_dir = storage.releases_dir / f'{release_prefix}-{ts}'
     release_dir.mkdir(parents=True, exist_ok=True)
     archived: list[str] = []
     for p in built_paks:
         dst = release_dir / p.name
-        shutil.copy2(p, dst)
+        if p != dst:
+            shutil.copy2(p, dst)
         archived.append(dst.name)
 
     for aux in (
@@ -468,12 +490,15 @@ def pack_and_archive(
         *[f'- `{name}`' for name in archived],
         '',
     ]
+    if diagnostic_only:
+        summary_lines.insert(0, '# DIAGNOSTIC ONLY - DO NOT RELEASE')
     if extra_log:
         summary_lines.extend(['## 事件日志', *[f'- {line}' for line in extra_log], ''])
     summary_path = release_dir / 'RUN_SUMMARY.md'
     summary_path.write_text('\n'.join(summary_lines), encoding='utf-8')
 
     return {
+        'diagnostic_only': diagnostic_only,
         'built_paks': built_paks,
         'release_dir': release_dir,
         'summary_path': summary_path,

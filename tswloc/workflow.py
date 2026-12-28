@@ -415,6 +415,7 @@ class TranslationWorkflow:
             separate_overhaul_pak=self.separate_overhaul_pak,
             prune_library=self.cfg.prune_library,
             allow_partial=partial,
+            diagnostic_only=bool(self.cfg.allow_partial and partial),
             strict_p1_gate=self.cfg.strict_p1_gate,
             release_prefix=self.cfg.release_prefix,
             require_audit_file=self.cfg.require_audit_file,
@@ -550,7 +551,7 @@ class TranslationWorkflow:
         try:
             if review_only:
                 plan = self.plan()
-                self.confirmed_stubborn = True
+                self.confirmed_stubborn = False
                 self._log(f'review_only=True remaining={len(self._remaining_ids(plan))}')
             else:
                 _ensure('translate', slots_state['translate'])
@@ -598,7 +599,8 @@ class TranslationWorkflow:
                 )
                 rem_final = len(self._remaining_ids(plan))
 
-            self.storage.verify_mandatory_audit_gate(require_file=True)
+            if not self.cfg.allow_partial:
+                self.storage.verify_mandatory_audit_gate(require_file=True)
             allow_partial = bool(self.cfg.allow_partial or (
                 self.confirmed_stubborn and 0 < rem_final <= self.cfg.stubborn_fallback_max
             ))

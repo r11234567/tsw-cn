@@ -1114,7 +1114,9 @@ class RulesEngine:
         pak_name: str = '',
         stage_semantic: bool = True,
     ) -> tuple[str, str]:
-        if not old_zh or not new_zh or old_zh.strip() == new_zh.strip():
+        if not isinstance(new_zh, str) or not new_zh.strip():
+            return 'reject', 'empty_translation'
+        if old_zh and old_zh.strip() == new_zh.strip():
             return 'allow_direct', 'no_change'
         ctx = {'source': source or '', 'old_zh': old_zh, 'new_zh': new_zh, 'terms': row_terms or {}, 'pak_name': pak_name, 'engine': self}
         for rule in self._writeback_rules:

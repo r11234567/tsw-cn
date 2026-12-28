@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -246,6 +247,61 @@ def run_parallel_batches(
     return [results_by_idx[i] for i in range(len(batches))]
 
 
+class ResponseProtocolError(ValueError):
+    """The backend replied, but its data cannot safely be mapped to the request."""
+
+
+def _unique_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ResponseProtocolError(f'duplicate JSON key: {key}')
+        obj[key] = value
+    return obj
+
+
+def aligned_response(raw: str, ids: list[str]) -> list[Any]:
+    """Validate the whole batch before returning any item. Only ID-free arrays are positional."""
+    expected = [str(key) for key in ids]
+    if not expected or len(set(expected)) != len(expected):
+        raise ResponseProtocolError('empty batch or duplicate request ID')
+    if not isinstance(raw, str):
+        raise ResponseProtocolError('expected JSON text')
+    text = raw.strip()
+    if text.startswith('```') and text.endswith('```'):
+        text = re.sub(r'^```(?:json)?', '', text[:-3], flags=re.I).strip()
+    try:
+        data = json.loads(text, object_pairs_hook=_unique_object)
+    except json.JSONDecodeError as exc:
+        raise ResponseProtocolError('invalid JSON response') from exc
+
+    def row_id(item):
+        val = item['id']
+        if type(val) not in (str, int):
+            raise ResponseProtocolError('invalid ID type')
+        return str(val)
+
+    if isinstance(data, dict):
+        if set(data) == {'rows'}:
+            data = data['rows']
+        else:
+            if set(data) != set(expected):
+                raise ResponseProtocolError('response keys do not match request IDs')
+            for key, item in data.items():
+                if isinstance(item, dict) and 'id' in item and row_id(item) != key:
+                    raise ResponseProtocolError('conflicting nested ID')
+            return [data[key] for key in expected]
+    if not isinstance(data, list) or len(data) != len(expected):
+        raise ResponseProtocolError('response batch length mismatch')
+    tagged = [item for item in data if isinstance(item, dict) and 'id' in item]
+    if not tagged:
+        return data
+    by_id = {row_id(item): item for item in tagged}
+    if set(by_id) != set(expected):
+        raise ResponseProtocolError('missing, duplicate or unknown response ID')
+    return [by_id[key] for key in expected]
+
+
 class OpenAICompatClient:
     """Lightweight OpenAI-compatible client (supports mock transport and CommercialClient wrapping)."""
 
@@ -293,7 +349,13 @@ class OpenAICompatClient:
         if extra:
             payload.update(extra)
         if self._commercial is not None:
-            return str(self._commercial.complete(payload, {}))
+            try:
+                return str(self._commercial.complete(payload, {}))
+            except Exception as exc:
+                if is_budget_stop_error(exc):
+                    raise
+                # Never issue implicit paid retries for transport or configuration errors.
+                raise ResponseProtocolError(f'商业接口请求失败: {exc}') from exc
         resp = requests.post(
             f'{self.base_url}/chat/completions',
             headers=self.headers,
@@ -301,8 +363,13 @@ class OpenAICompatClient:
             timeout=self.timeout,
         )
         resp.raise_for_status()
-        data = resp.json()
-        return str(data['choices'][0]['message']['content'])
+        try:
+            content = resp.json()['choices'][0]['message']['content']
+        except (ValueError, LookupError, TypeError) as exc:
+            raise ResponseProtocolError('invalid chat completion envelope') from exc
+        if not isinstance(content, str):
+            raise ResponseProtocolError('missing completion text')
+        return content
 
     def translate_batch(
         self,
@@ -313,28 +380,19 @@ class OpenAICompatClient:
         extra: dict[str, Any] | None = None,
     ) -> list[str]:
         """Parse either `{"rows": [{"id": ..., "zh": "..."}]}` or plain JSON array `[...]`."""
+        # Commercial providers use request-local numeric IDs. Send them
+        # explicitly, validate against those IDs, then restore caller order.
+        if self._commercial is not None:
+            if len({str(row['id']) for row in rows}) != len(rows):
+                raise ResponseProtocolError('duplicate work ID')
+            rows = [{**row, 'id': i} for i, row in enumerate(rows)]
         user_json = json.dumps(rows, ensure_ascii=False)
         raw = self.complete(system_prompt, user_json, temperature=temperature, extra=extra)
-        parsed = safe_json_loads(raw)
-        if isinstance(parsed, dict) and isinstance(parsed.get('rows'), list):
-            by_id: dict[Any, str] = {}
-            ordered: list[str] = []
-            for item in parsed['rows']:
-                if isinstance(item, dict) and 'zh' in item:
-                    if 'id' in item:
-                        by_id[item['id']] = str(item['zh'])
-                    ordered.append(str(item['zh']))
-            if len(by_id) == len(rows):
-                if all(r.get('id') in by_id for r in rows):
-                    return [by_id[r['id']] for r in rows]
-                if all(idx in by_id for idx in range(len(rows))):
-                    return [by_id[idx] for idx in range(len(rows))]
-            if len(ordered) == len(rows):
-                return ordered
-            raise ValueError(f'Expected {len(rows)} rows in {{"rows": ...}}, got {len(ordered)}')
-        if isinstance(parsed, list) and len(parsed) == len(rows):
-            return [str(item['zh']) if (isinstance(item, dict) and 'zh' in item) else str(item) for item in parsed]
-        raise ValueError(f'Expected JSON array or {{"rows": [...]}} of length {len(rows)}, got {type(parsed).__name__}')
+        items = aligned_response(raw, [str(row['id']) for row in rows])
+        translations = [item.get('zh') if isinstance(item, dict) else item for item in items]
+        if any(not isinstance(zh, str) or not zh.strip() for zh in translations):
+            raise ResponseProtocolError('empty or invalid translation')
+        return translations
 
 
 class LlamaServerManager:
@@ -514,13 +572,8 @@ def is_backend_service_error(exc: BaseException) -> bool:
     """Return True for OOM / timeout / HTTP 5xx/429 / dead server / watchdog errors that must bubble to recovery."""
     if isinstance(exc, TimeoutError):
         return True
-    if isinstance(exc, (requests.ConnectionError, requests.Timeout, ConnectionError, BrokenPipeError)):
+    if isinstance(exc, (requests.RequestException, ConnectionError, BrokenPipeError, ResponseProtocolError)):
         return True
-    if isinstance(exc, requests.HTTPError):
-        resp = getattr(exc, 'response', None)
-        code = getattr(resp, 'status_code', None)
-        if code in (429, 500, 502, 503, 504):
-            return True
     low = str(exc).lower()
     return any(k in low for k in (
         'out of memory', 'cuda error', 'ggml_backend_cuda', 'cudamalloc',
@@ -543,6 +596,13 @@ def decide_recovery_action(
     client: OpenAICompatClient | None = None,
 ) -> tuple[str, str]:
     """Classify runtime errors for unattended recovery (RETRY_SAME | LOWER_SLOTS | REPAIR_JSONL | ABORT)."""
+    if isinstance(exc, ResponseProtocolError):
+        return ('ABORT', '服务返回格式无效或接口配置异常，停止本阶段')
+    if isinstance(exc, requests.HTTPError):
+        status = getattr(exc.response, 'status_code', None)
+        if status in (408, 429) or (status is not None and 500 <= status < 600):
+            return ('RETRY_SAME', f'后端 HTTP {status}，有限重试')
+        return ('ABORT', f'后端 HTTP {status}，请检查授权与端点')
     low = (exc_text or '').lower()
     if isinstance(exc, (UnicodeDecodeError, json.JSONDecodeError)) or 'unicodedecodeerror' in low:
         return ('REPAIR_JSONL', '检测到 JSONL 编码/截断损坏，执行备份与坏行隔离')
@@ -593,18 +653,11 @@ def translate_with_bisect(
     payload_rows = [{**rows[0], 'retry_hint': _retry_hint}] if (len(rows) == 1 and _retry_hint) else rows
     try:
         outputs = client.translate_batch(system_prompt, payload_rows)
-    except Exception as exc:
-        if is_budget_stop_error(exc) or is_backend_service_error(exc):
+    except ResponseProtocolError:
+        # A mismatched multi-row response can be retried in smaller groups.
+        # A single bad protocol response is never a stubborn translation.
+        if len(rows) <= 1 or _depth >= max_depth or getattr(client, '_commercial', None) is not None:
             raise
-        if len(rows) == 1:
-            if _depth < max_depth:
-                return translate_with_bisect(
-                    client, system_prompt, rows,
-                    validator=validator, max_depth=max_depth,
-                    _depth=_depth + 1, _retry_hint=f'error:{type(exc).__name__}',
-                )
-            failed.append({**rows[0], 'error': str(exc)})
-            return accepted, failed
         mid = len(rows) // 2
         a1, f1 = translate_with_bisect(client, system_prompt, rows[:mid], validator=validator, max_depth=max_depth, _depth=_depth + 1)
         a2, f2 = translate_with_bisect(client, system_prompt, rows[mid:], validator=validator, max_depth=max_depth, _depth=_depth + 1)

@@ -19,6 +19,7 @@ from .text_utils import (
     is_translatable,
     load_routes_countries_from_dict,
     needs_context_isolated_tm,
+    normalize_zh_punctuation,
     text_sha16,
     try_compose_formation,
 )
@@ -171,6 +172,10 @@ def build_work_plan(
         exclude_dlc_paks=exclude_dlc_paks,
         exclude_mod_paks=exclude_mod_paks,
     )
+    # Work identity is a property of the complete input, not the current pilot.
+    all_owners = sid_paks
+    if scope != 'all' or canary_paks or pilot_paks or exclude_dlc_paks or exclude_mod_paks:
+        _, all_owners, _ = _collect_selected_sids(strings, dlc_tables, mod_tables, scope='all')
     ai_tm = storage.load_ai_tm(reuse_all_runs=reuse_all_runs)
     station_tm = storage.load_station_tm(reuse_all_runs=reuse_all_runs)
     manual_map = storage.load_manual_overrides()
@@ -219,25 +224,28 @@ def build_work_plan(
         seq = rec.get('seq', 0)
         isolate_pak = role == 'cab_ui' or needs_context_isolated_tm(src) or (is_polysemous_ctx_term(src) and len(src.split()) <= 2)
 
+        owners = all_owners.get(sid) or set(paks)
         work_specs: list[tuple[str, str, list[str], str]] = []
         if isolate_pak:
             isolated_sids.add(sid)
-            if len(paks) == 1:
+            if len(owners) == 1:
                 work_specs.append((sid, f'{paks[0]}::{sid}', paks, 'pak'))
             else:
                 for pk in paks:
                     work_specs.append((f'{pk}::{sid}', f'{pk}::{sid}', [pk], 'pak'))
         else:
             reg_groups: dict[str, list[str]] = defaultdict(list)
-            for pk in paks:
-                r_pk = infer_pak_region_context([pk], ns, routes_countries)[0]
-                reg_groups[r_pk].append(pk)
+            for pk in sorted(owners):
+                region_key = infer_pak_region_context([pk], ns, routes_countries)[0]
+                reg_groups[region_key].append(pk)
             if len(reg_groups) == 1:
                 work_specs.append((sid, sid, paks, 'global'))
             else:
                 isolated_sids.add(sid)
                 for reg_k in sorted(reg_groups.keys()):
-                    reg_paks = sorted(reg_groups[reg_k])
+                    reg_paks = sorted(set(reg_groups[reg_k]).intersection(paks))
+                    if not reg_paks:
+                        continue
                     work_specs.append((f'reg:{reg_k}::{sid}', f'reg:{reg_k}::{sid}', reg_paks, 'region'))
 
         is_mod_item = 'mod' in (rec.get('scopes') or ())
@@ -272,6 +280,10 @@ def build_work_plan(
             }
 
             def _record_resolved(layer_name: str, zh_val: str) -> None:
+                # Review the same final form the packer will emit, including
+                # cached translations with legacy half-width punctuation.
+                if is_forced and rules and layer_name not in ('literal', 'manual_override'):
+                    zh_val = rules.normalize_post(normalize_zh_punctuation(src, zh_val), pak_name)
                 resolved_layers[wid] = (layer_name, zh_val)
                 for pk in target_paks:
                     resolved_scoped[(pk, sid)] = zh_val
