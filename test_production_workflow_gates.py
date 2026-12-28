@@ -12,6 +12,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import reference_pass
+import text_ops
+
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -299,22 +302,32 @@ class TestProductionWorkflowStep1Gates(unittest.TestCase):
             root = Path(tmp)
             ns = load_colab_engine(root)
 
-            sid = 's_missing_resp'
-            src = 'Apply emergency brake immediately.'
-            old_zh = '立即施加紧急制动。'
-            strings = {sid: {'s': src, 'role': 'general', 'slot': '', 'ns': ''}}
+            sid_forced = 's_forced_missing'
+            sid_normal = 's_normal_missing'
+            src_forced = 'Apply emergency brake immediately.'
+            old_forced = '立即施加紧急制动。'
+            src_normal = 'Proceed to the next signal.'
+            old_normal = '前进至下一信号机。'
+            strings = {
+                sid_forced: {'s': src_forced, 'role': 'general', 'slot': '', 'ns': ''},
+                sid_normal: {'s': src_normal, 'role': 'general', 'slot': '', 'ns': ''},
+            }
             plan = {
-                'selected_sids': [sid],
-                'item_meta': {sid: (sid, 'TestPak', 'uk', 'TestPak', sid)},
-                'resolved': {sid: old_zh},
-                'resolved_scoped': {('TestPak', sid): old_zh},
-                'resolved_layers': {sid: 'ai'},
+                'selected_sids': [sid_forced, sid_normal],
+                'item_meta': {
+                    sid_forced: (sid_forced, 'TestPak', 'uk', 'TestPak', sid_forced),
+                    sid_normal: (sid_normal, 'TestPak', 'uk', 'TestPak', sid_normal),
+                },
+                'resolved': {sid_forced: old_forced, sid_normal: old_normal},
+                'resolved_scoped': {('TestPak', sid_forced): old_forced, ('TestPak', sid_normal): old_normal},
+                'resolved_layers': {sid_forced: 'ai', sid_normal: 'ai'},
                 'locked': set(),
                 'title_aliases': {},
                 'tiered_dicts': {'L0': {}, 'L1': {}, 'L2': {}, 'L3': {}},
                 'match_terms_for': lambda _s, _r, _p: {},
                 'scope_bundle_for': lambda _r, _p: ({}, {}, {}, {}),
                 'rejected_by_key': {},
+                'audit_force_pairs': {('testpak', sid_forced)},
             }
 
             # Simulate LLM returning empty dict (timeout / bisect drop)
@@ -326,12 +339,15 @@ class TestProductionWorkflowStep1Gates(unittest.TestCase):
                 req_headers={},
                 active_slots=1,
                 reasoning_effort='off',
-                prepared_review=(plan, [sid], {}, {}),
+                prepared_review=(plan, [sid_forced, sid_normal], {}, {}),
             )
-            self.assertEqual(res['pending'], 1)
+            self.assertEqual(res['pending'], 2)
             state = json.loads((ns['OUTPUT_DIR'] / 'mandatory_audit_state.json').read_text(encoding='utf-8'))
+            # Forced item must be recorded in mandatory ledger; normal clean item must NOT deadlock unattended packing
             self.assertEqual(state['unresolved_count'], 1)
-            self.assertEqual(state['items'][f'TestPak::{sid}']['status'], 'pending_no_response')
+            self.assertIn(f'TestPak::{sid_forced}', state['items'])
+            self.assertEqual(state['items'][f'TestPak::{sid_forced}']['status'], 'pending_no_response')
+            self.assertNotIn(f'TestPak::{sid_normal}', state['items'])
 
     def test_module3_forced_audit_item_not_skipped_by_unversioned_old_done_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -530,6 +546,100 @@ class TestProductionWorkflowStep1Gates(unittest.TestCase):
                 reuse_drive_tm=False, reuse_official_tm=False,
             )
             self.assertEqual(plan['selected_sids'], ['s1'])
+
+    def test_fix_corrupt_ledger_raises_fail_closed_instead_of_resetting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ns = load_colab_engine(root)
+            state_path = ns['OUTPUT_DIR'] / 'mandatory_audit_state.json'
+            state_path.write_text('{corrupt json', encoding='utf-8')
+            with self.assertRaises(RuntimeError):
+                ns['update_mandatory_audit_state'](upserts=[], resolved_keys=set(), run_tag='test')
+            # Corrupt file must remain untouched (never overwritten with empty items)
+            self.assertEqual(state_path.read_text(encoding='utf-8'), '{corrupt json')
+
+    def test_fix_broken_original_repaired_commits_directly_without_deadlock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ns = load_colab_engine(root)
+            decision = ns['evaluate_and_commit_review_edit'](
+                wid='s_cb', sid='s_cb', pak_name='TestPak', tm_k='s_cb',
+                src='Close the circuit breaker to restore power.',
+                old_zh='关闭断路器以恢复供电。',
+                res={'ok': False, 'zh': '合上断路器以恢复供电。', 'note': '修正断路器合闸动词', 'cur_broken': True},
+                stage='ai_review', run_tag='test', session_id='sess', model_name='gemma4-31b',
+                now_iso='2026-12-27T00:00:00+00:00', row_terms={'circuit breaker': '断路器'},
+                is_mandatory=True, stage_proposals=True,
+            )
+            self.assertIsNotNone(decision['tm_update'])
+            self.assertEqual(decision['tm_update']['zh'], '合上断路器以恢复供电。')
+            self.assertIsNone(decision['unresolved'])
+            self.assertEqual(decision['resolved_key'], 'TestPak::s_cb')
+
+    def test_fix_pack_outputs_mandatory_gate_mod_p1_gate_and_canary_scope(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ns = load_colab_engine(root)
+            built_calls = []
+            ns['ensure_repak'] = lambda: Path('mock_repak')
+            ns['build_pak_from_resources'] = lambda name, resources, *_a, **_kw: (
+                built_calls.append((name, dict(resources))) or (ns['OUTPUT_DIR'] / name)
+            )
+
+            # 1) Studio pack_outputs must enforce mandatory_audit_state.json when present & unresolved
+            ns['update_mandatory_audit_state'](
+                upserts=[{'key': 'PakA::s1', 'status': 'broken_original_unrepaired', 'source': 'Open right doors.', 'cur_zh': '打开左侧车门。'}],
+                resolved_keys=set(), run_tag='test',
+            )
+            with self.assertRaises(RuntimeError) as ctx:
+                ns['pack_outputs']({}, {}, {'mods': {}}, {}, {}, allow_partial=False, reuse_drive_tm=False, reuse_official_tm=False)
+            self.assertIn('mandatory_audit_state.json', str(ctx.exception))
+            # Clear unresolved item
+            ns['update_mandatory_audit_state'](upserts=[], resolved_keys={'PakA::s1'}, run_tag='test')
+
+            # 2) Mod P1 error must block BEFORE building any .pak (even when DLC is clean)
+            strings_mod = {
+                's_dlc': {'s': 'Release brakes.', 'scopes': ['dlc'], 'paks': ['PakA'], 'regions': ['uk'], 'role': 'general', 'slot': '', 'ns': ''},
+                's_mod': {'s': 'Close the MCB.', 'scopes': ['mod'], 'paks': ['ModA'], 'regions': ['uk'], 'role': 'general', 'slot': '', 'ns': ''},
+            }
+            ns['MANUAL_CSV'].write_text('source,zh\nRelease brakes.,缓解制动。\nClose the MCB.,关闭MCB。\n', encoding='utf-8')
+            dlc_tbl = {'slot_a': {'pak': 'PakA', 'entries': [['k1', 1, None, 's_dlc']]}}
+            mod_tbl = {'mods': {'ModA': {'native_tables': {'slot_m': [['km1', 2, None, 's_mod']]}, 'core_additions': []}}}
+            with self.assertRaises(RuntimeError) as ctx_p1:
+                ns['pack_outputs'](strings_mod, dlc_tbl, mod_tbl, {}, {}, allow_partial=False, reuse_drive_tm=False, reuse_official_tm=False)
+            self.assertIn('P1 硬 QA 门禁拦截', str(ctx_p1.exception))
+            self.assertEqual(built_calls, [])
+            self.assertTrue((ns['OUTPUT_DIR'] / 'p1_blockers.csv').is_file())
+
+            # 3) CANARY_PAKS must scope pack_outputs too (untranslated PakB does not block PakA)
+            ns['CANARY_PAKS'] = ['PakA']
+            strings_can = {
+                's_a': {'s': 'Release brakes.', 'scopes': ['dlc'], 'paks': ['PakA'], 'regions': ['uk'], 'role': 'general', 'slot': '', 'ns': ''},
+                's_b': {'s': 'Apply power.', 'scopes': ['dlc'], 'paks': ['PakB'], 'regions': ['uk'], 'role': 'general', 'slot': '', 'ns': ''},
+            }
+            dlc_can = {
+                'slot_a': {'pak': 'PakA', 'entries': [['k1', 1, None, 's_a']]},
+                'slot_b': {'pak': 'PakB', 'entries': [['k2', 2, None, 's_b']]},
+            }
+            ns['pack_outputs'](strings_can, dlc_can, {'mods': {}}, {}, {}, allow_partial=False, reuse_drive_tm=False, reuse_official_tm=False)
+            self.assertEqual(len(built_calls), 1)
+            self.assertEqual(built_calls[0][0], 'TSW7-ZH-DLC.pak')
+            self.assertEqual(set(built_calls[0][1].keys()), {'slot_a'})
+
+    def test_fix_dossier_route_brief_excluded_when_disabled(self):
+        dos = {'pak': 'TestPak', 'region': 'uk', 'route_brief': 'West Coast Main Line background.', 'stations': {'Crewe': '克鲁'}, 'terms': {'AWS': 'AWS'}}
+        full_p = reference_pass.format_pak_dossier_prompt(dos, include_route_brief=True)
+        rev_p = reference_pass.format_pak_dossier_prompt(dos, include_route_brief=False)
+        self.assertIn('West Coast Main Line', full_p)
+        self.assertNotIn('West Coast Main Line', rev_p)
+        self.assertIn('Crewe=克鲁', rev_p)
+
+    def test_fix_text_ops_edge_regexes_mcb_date_reorder_tab_and_slash_headcode(self):
+        self.assertIn('p1_circuit_breaker_close', text_ops.check_hard_p1_issues('Close the MCB.', '关闭MCB。'))
+        self.assertIn('p1_circuit_breaker_open', text_ops.check_hard_p1_issues('Open the MCB.', '打开MCB。'))
+        self.assertEqual(text_ops.check_hard_p1_issues('{Day}/{Month}/{Year}', '{Year}/{Month}/{Day}'), [])
+        self.assertEqual(text_ops.check_hard_p1_issues('Next station: Crewe\t', '下一站：克鲁'), [])
+        self.assertEqual(text_ops.check_hard_p1_issues('Class 313-2 EMU', '313/2 型电力动车组'), [])
 
 
 if __name__ == '__main__':

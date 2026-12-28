@@ -228,6 +228,9 @@
     },
     "FreightlinerBRClass70": {
       "operator": "Freightliner"
+    },
+    "ThamesValleyBranches": {
+      "line": "泰晤士河谷支线"
     }
   },
   "stations": {

@@ -94,7 +94,7 @@ def stock_package(out, dlc, tables, fixes):
         counts[reason] += 1
     check(resources, '没有适用的官中修复')
     for slot, expected in resources.items():
-        actual = {k:(h, value) for k,h,value,sid in tables[slot]['entries'] if sid is None}
+        actual = {row[0]: (row[1], row[2]) for row in tables[slot]['entries'] if row[3] is None}
         check(actual == expected and len(tables[slot]['entries']) == len(expected),
               f'该表还包含其他修改或待译项，请分开处理 {slot}')
     dest = out/'stock-only'
@@ -177,7 +177,8 @@ def regression_check(folder, archive, dlc, stock, tables, meta, diagnosis):
 
     locks = 0
     for slot, table in tables.items():
-        for key,h,_,sid in table['entries']:
+        for row in table['entries']:
+            key, h, _, sid = row[:4]
             record('dlc',table['pak'],slot,key,h,sid)
         for key,(h,source,zh,_) in table.get('key_edits',{}).items():
             check(d[slot][key] == (h,zh), f'逐键定稿不一致 {slot} {key}')
@@ -185,7 +186,8 @@ def regression_check(folder, archive, dlc, stock, tables, meta, diagnosis):
             locks += 1
     for pak, table in mods['mods'].items():
         for slot, entries in table.get('native_tables',{}).items():
-            for key,h,_,sid in entries:
+            for row in entries:
+                key, h, _, sid = row[:4]
                 record('mod',pak,slot,key,h,sid)
         for key,h,sid in table.get('core_additions',[]):
             record('mod',pak,host,key,h,sid)

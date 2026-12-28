@@ -3204,9 +3204,9 @@ def execute_translation_plan(
         return not _blocked_pair(src_text, zh_text) and is_acceptable_translation(src_text, zh_text, mode=mode)
 
     # Stage 1: Stations / Endpoints (with optional Wikipedia geographic lookup & confidence audit)
-    _use_web_ctx_s1 = bool(globals().get('USE_WEB_CONTEXT', True))
+    _use_web_ctx_s1 = bool(globals().get('USE_WEB_CONTEXT', True)) and bool(globals().get('WEB_LOOKUP', True))
     _sta_wiki_hints: dict[tuple[str, str], dict] = {}
-    _sta_wiki_checked = bool(globals().get('WEB_LOOKUP', False)) and _use_web_ctx_s1
+    _sta_wiki_checked = False
     if plan['station_queue']:
         _sta_wiki_fn = globals().get('lookup_station_wiki_hints')
         if _use_web_ctx_s1 and callable(_sta_wiki_fn):
@@ -3218,11 +3218,13 @@ def execute_translation_plan(
                 _sta_wiki_hints = _sta_wiki_fn(
                     _sta_pairs,
                     cache_path=LIB_DIR / 'station_wiki_cache.json',
-                    online=_sta_wiki_checked,
+                    online=True,
                     limit=int(globals().get('WEB_STATION_LIMIT', 30)),
                 )
+                _sta_wiki_checked = True
             except Exception:
                 _sta_wiki_hints = {}
+                _sta_wiki_checked = False
         station_writes = _StageWrites(STATION_TM_PATH)
         @memoize_row_builder
         def _sta_row(ep_id, pos):
@@ -3572,7 +3574,8 @@ def execute_translation_plan(
                         payload = {
                             'model': model_name,
                             'temperature': 0.1,
-                            'max_tokens': max_tokens,
+                            'max_tokens': max(int(max_tokens), 1200),
+                            'chat_template_kwargs': {'enable_thinking': False},
                             'messages': [
                                 {'role': 'system', 'content': sys_p},
                                 {'role': 'user', 'content': json.dumps(user_obj, ensure_ascii=False)},
@@ -3652,7 +3655,7 @@ def execute_translation_plan(
                             bypass_stopwords=_user_ovr_k,
                             cache_dir=dossiers_dir,
                             online=bool(globals().get('WEB_LOOKUP', False)),
-                            use_web_context=bool(globals().get('USE_WEB_CONTEXT', True)),
+                            use_web_context=bool(globals().get('USE_WEB_CONTEXT', True)) and bool(globals().get('WEB_LOOKUP', True)),
                             limit=int(globals().get('WEB_LIMIT', 12)),
                             llm_plan_fn=_ai_plan_fn,
                             llm_verify_fn=_ai_verify_fn,
@@ -4731,6 +4734,18 @@ def evaluate_and_commit_review_edit(
         return out
 
     provable, prov_reason = is_strictly_provable_review_fix(src, old_zh, final_zh, row_terms)
+    if not provable and cur_broken:
+        _p1_chk_fn = globals().get('check_hard_p1_issues')
+        _new_p1 = _p1_chk_fn(src, final_zh) if callable(_p1_chk_fn) else []
+        _new_hard = hard_rejection_reasons(src, final_zh, mode='general')
+        if (
+            not _new_p1
+            and not _new_hard
+            and not _blocked_pair(src, final_zh)
+            and is_acceptable_translation(src, final_zh, mode='general')
+            and len(final_zh.strip()) >= max(2, int(len(old_zh.strip()) * 0.5))
+        ):
+            provable, prov_reason = True, 'hard_defect_repaired'
     if provable or not stage_proposals:
         done_rec = {'k': tm_k, 'h': text_sha16(final_zh), 'ok': False, 'run': run_tag, 'ts': now_iso, 'av': av}
         if rf:
@@ -4839,10 +4854,15 @@ def update_mandatory_audit_state(
         if state_path.is_file():
             try:
                 loaded = json.loads(state_path.read_text(encoding='utf-8'))
-                if isinstance(loaded, dict) and isinstance(loaded.get('items'), dict):
-                    items = dict(loaded['items'])
-            except (OSError, ValueError):
-                items = {}
+            except (OSError, ValueError) as exc:
+                raise RuntimeError(
+                    f'必审合并台账 {state_path.name} 损坏，拒绝重置覆盖（Fail-Closed）：{exc}'
+                ) from exc
+            if not isinstance(loaded, dict) or not isinstance(loaded.get('items'), dict):
+                raise RuntimeError(
+                    f'必审合并台账 {state_path.name} 结构非法，拒绝重置覆盖（Fail-Closed）！'
+                )
+            items = dict(loaded['items'])
         for rk in resolved_keys:
             items.pop(rk, None)
         for rec in upserts:
@@ -4863,6 +4883,46 @@ def update_mandatory_audit_state(
         tmp_leg.write_text(json.dumps(list(items.values()), ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
         os.replace(tmp_leg, legacy_path)
     return payload
+
+
+def verify_mandatory_audit_gate(output_dir: Path | None = None, *, require_file: bool = False) -> None:
+    """Fail-Closed mandatory audit ledger gate shared by studio and unattended packing."""
+    out_dir = output_dir or OUTPUT_DIR
+    state_path = out_dir / 'mandatory_audit_state.json'
+    legacy_path = out_dir / 'ai_review_unresolved.json'
+    if not state_path.is_file():
+        if legacy_path.is_file():
+            try:
+                loaded_unres = json.loads(legacy_path.read_text(encoding='utf-8'))
+            except (OSError, ValueError) as exc:
+                raise RuntimeError(f'必审未解决项文件 ai_review_unresolved.json 损坏，拒绝出包：{exc}') from exc
+            if not isinstance(loaded_unres, list):
+                raise RuntimeError('必审未解决项文件 ai_review_unresolved.json 格式非法，拒绝出包！')
+            if loaded_unres:
+                raise RuntimeError(
+                    f'存在 {len(loaded_unres)} 条必审硬缺陷尚未闭环（详见 ai_review_unresolved.json），拒绝出包！'
+                )
+            return
+        if require_file:
+            raise RuntimeError('缺少必审合并台账 mandatory_audit_state.json（审核阶段未正常落盘），Fail-Closed 拒绝出包！')
+        return
+    try:
+        audit_state = json.loads(state_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f'必审合并台账 mandatory_audit_state.json 损坏，Fail-Closed 拒绝出包：{exc}') from exc
+    if not isinstance(audit_state, dict) or not isinstance(audit_state.get('items'), dict):
+        raise RuntimeError('必审合并台账 mandatory_audit_state.json 结构非法，Fail-Closed 拒绝出包！')
+    unres_items = audit_state['items']
+    unres_cnt = int(audit_state.get('unresolved_count', len(unres_items)))
+    if unres_items or unres_cnt > 0:
+        status_counts: dict[str, int] = {}
+        for it in unres_items.values():
+            st = str(it.get('status', 'unknown')) if isinstance(it, dict) else 'unknown'
+            status_counts[st] = status_counts.get(st, 0) + 1
+        raise RuntimeError(
+            f'存在 {max(len(unres_items), unres_cnt)} 条必审硬缺陷/无响应/顺序争议尚未闭环 '
+            f'({status_counts}，详见 mandatory_audit_state.json），拒绝出包！'
+        )
 
 
 def run_ai_review(
@@ -5042,12 +5102,12 @@ def run_ai_review(
                     bypass_stopwords=_user_ovr_k,
                     cache_dir=dossiers_dir,
                     online=False,
-                    use_web_context=bool(globals().get('USE_WEB_CONTEXT', True)),
+                    use_web_context=bool(globals().get('USE_WEB_CONTEXT', True)) and bool(globals().get('WEB_LOOKUP', True)),
                     save_cache=False,
                 )
                 _rev_dossiers[pak_n] = dos
-                if dos.get('stations') or dos.get('terms') or dos.get('route_brief'):
-                    _rev_dossier_sys[pak_n] = fmt_dossier_fn(dos, prev_pairs=None, include_wiki=False)
+                if dos.get('stations') or dos.get('terms'):
+                    _rev_dossier_sys[pak_n] = fmt_dossier_fn(dos, prev_pairs=None, include_wiki=False, include_route_brief=False)
 
         # Gemma 4 + thinking conflicts with llama.cpp GBNF json_schema regardless of compact mode; start with plain JSON
         init_schema = not (r_thinking_on and 'gemma' in model_name.lower())
@@ -5181,17 +5241,25 @@ def run_ai_review(
             flush_jsonl_tm(AI_REVIEW_DONE_PATH)
             now_fin = datetime.now(timezone.utc).isoformat(timespec='seconds')
             cur_audit_ver = str(globals().get('AUDIT_RULE_VERSION', 'v9.4-p1'))
+            _p1_chk_fin = globals().get('check_hard_p1_issues')
             for wid in candidates:
                 if wid not in answered_wids:
                     sid, pak_name, _reg, _lbl, tm_k = item_meta[wid]
+                    src_fin = strings[sid]['s']
                     old_zh = resolved_scoped.get((pak_name, sid)) or plan['resolved'][sid]
-                    unresolved_mandatory.append({
-                        'key': f'{pak_name}::{sid}', 'wid': wid, 'sid': sid, 'ctx': pak_name, 'tm_k': tm_k,
-                        'cur_zh_sha16': text_sha16(old_zh), 'audit_ver': cur_audit_ver, 'stage': 'ai_review',
-                        'status': 'pending_no_response', 'reason': 'pending_no_response',
-                        'source': strings[sid]['s'], 'cur_zh': old_zh, 'proposed_zh': '',
-                        'run': run_tag, 'ts': now_fin,
-                    })
+                    is_forced_fin, _ = _lookup_audit_force_info(plan, pak_name, sid)
+                    cur_broken_fin = bool(
+                        (_p1_chk_fin(src_fin, old_zh) if callable(_p1_chk_fin) else [])
+                        or hard_rejection_reasons(src_fin, old_zh, mode='general')
+                    )
+                    if is_forced_fin or cur_broken_fin:
+                        unresolved_mandatory.append({
+                            'key': f'{pak_name}::{sid}', 'wid': wid, 'sid': sid, 'ctx': pak_name, 'tm_k': tm_k,
+                            'cur_zh_sha16': text_sha16(old_zh), 'audit_ver': cur_audit_ver, 'stage': 'ai_review',
+                            'status': 'pending_no_response', 'reason': 'pending_no_response',
+                            'source': src_fin, 'cur_zh': old_zh, 'proposed_zh': '',
+                            'run': run_tag, 'ts': now_fin,
+                        })
             try:
                 if staged_proposals:
                     persist_review_proposals(staged_proposals, OUTPUT_DIR)
@@ -5495,12 +5563,12 @@ def run_review_arbiter(
                 bypass_stopwords=_user_ovr_k,
                 cache_dir=dossiers_dir,
                 online=False,
-                use_web_context=bool(globals().get('USE_WEB_CONTEXT', True)),
+                use_web_context=bool(globals().get('USE_WEB_CONTEXT', True)) and bool(globals().get('WEB_LOOKUP', True)),
                 save_cache=False,
             )
             _arb_dossiers[pak_n] = dos
-            if dos.get('stations') or dos.get('terms') or dos.get('route_brief'):
-                _arb_dossier_sys[pak_n] = fmt_dossier_fn(dos, prev_pairs=None, include_wiki=False)
+            if dos.get('stations') or dos.get('terms'):
+                _arb_dossier_sys[pak_n] = fmt_dossier_fn(dos, prev_pairs=None, include_wiki=False, include_route_brief=False)
 
     init_schema = not (a_thinking_on and 'gemma' in model_name.lower())
     arb_state = {'use_json_schema': init_schema}
@@ -5957,12 +6025,12 @@ def run_long_prose_polish(
                     bypass_stopwords=_user_ovr_k,
                     cache_dir=dossiers_dir,
                     online=False,
-                    use_web_context=bool(globals().get('USE_WEB_CONTEXT', True)),
+                    use_web_context=bool(globals().get('USE_WEB_CONTEXT', True)) and bool(globals().get('WEB_LOOKUP', True)),
                     save_cache=False,
                 )
                 _pol_dossiers[pak_n] = dos
-                if dos.get('stations') or dos.get('terms') or dos.get('route_brief'):
-                    _pol_dossier_sys[pak_n] = fmt_dossier_fn(dos, prev_pairs=None, include_wiki=False)
+                if dos.get('stations') or dos.get('terms'):
+                    _pol_dossier_sys[pak_n] = fmt_dossier_fn(dos, prev_pairs=None, include_wiki=False, include_route_brief=False)
 
         init_schema = not (p_thinking_on and 'gemma' in model_name.lower())
         polish_state = {'use_json_schema': init_schema}
@@ -6715,7 +6783,13 @@ def run_secondary_review(data, progress):
     )
     arbiter_backfill_flagged = detect_suspicious_review_changes(arbiter_backfill_pool) if arbiter_backfill_pool else []
     if not ids and not polish_ids and not arbiter_backfill_flagged:
-        print('本批没有待审、待回溯仲裁或待润色条目，跳过审校模型下载。')
+        update_mandatory_audit_state(
+            upserts=[],
+            resolved_keys=set(),
+            run_tag=RUN_TAG,
+            output_dir=OUTPUT_DIR,
+        )
+        print('本批没有待审、待回溯仲裁或待润色条目，已落盘必审台账并跳过审校模型下载。')
         return
     critic = AI_REVIEW_MODEL if AI_REVIEW_MODEL not in ('same', '') else MODEL
 
@@ -7165,8 +7239,12 @@ def pack_outputs(
     term_overrides: dict | None = None,
     dlc_binary_patches: dict[str, bytes] | None = None,
     repak_bin: Path | None = None,
+    check_mandatory_audit: bool | None = None,
 ):
     flush_jsonl_tm()
+    do_audit_gate = bool(globals().get('STRICT_MANDATORY_AUDIT_GATE', True)) if check_mandatory_audit is None else bool(check_mandatory_audit)
+    if do_audit_gate:
+        verify_mandatory_audit_gate(OUTPUT_DIR, require_file=False)
     if repak_bin is None:
         repak_bin = ensure_repak()
     do_prune = globals().get('PRUNE_LIBRARY_TO_CURRENT', False) if prune_library is None else prune_library
@@ -7212,6 +7290,18 @@ def pack_outputs(
 
     excl_dlc = {p.strip().lower() for p in (globals().get('EXCLUDE_DLC_PAKS', []) if exclude_dlc_paks is None else exclude_dlc_paks) if p.strip()}
     excl_mod = {p.strip().lower() for p in (globals().get('EXCLUDE_MOD_PAKS', []) if exclude_mod_paks is None else exclude_mod_paks) if p.strip()}
+    pilot_raw = globals().get('CANARY_PAKS') or globals().get('PILOT_PAKS') or []
+    pilot_set = {p.strip().lower() for p in pilot_raw if isinstance(p, str) and p.strip()}
+    if pilot_set:
+        print(f'[试点/金丝雀打包] 仅打包选中范围: {sorted(pilot_set)}', flush=True)
+
+    def pak_in_pilot(pak_name: str, slot: str = '') -> bool:
+        if not pilot_set:
+            return True
+        pn = (pak_name or '').lower()
+        pn_short = pn.removeprefix('ts2prototype-windowsnoeditor-')
+        slot_stem = Path(slot).stem.lower() if slot else ''
+        return pn in pilot_set or pn_short in pilot_set or (bool(slot_stem) and slot_stem in pilot_set)
 
     def pak_is_forced(pak_name: str) -> bool:
         if force_all:
@@ -7423,8 +7513,13 @@ def pack_outputs(
         return [key, h, sid, source, normalize_zh_punctuation(source, new_zh) if source else new_zh]
 
     built = []
-    # 1. DLC PAK
+    dlc_resources: dict = {}
+    overhaul_resources: dict = {}
+    dlc_extra: dict = {}
+    has_dlc_stage = False
+    # 1. Collect & validate DLC PAK resources
     if scope in ('all', 'dlc') and bundle_mode in ('full', 'dlc') and dlc_tables:
+        has_dlc_stage = True
         overhaul_paks = {p.strip().lower() for p in (globals().get('OVERHAUL_OFFICIAL_PAKS') or ()) if isinstance(p, str) and p.strip()}
         def _matches_overhaul_pak(p_name: str) -> bool:
             if not overhaul_paks:
@@ -7432,11 +7527,9 @@ def pack_outputs(
             pn = p_name.lower()
             pn_short = p_name.removeprefix('TS2Prototype-WindowsNoEditor-').lower()
             return any(t == pn or t == pn_short or t in pn or t in pn_short for t in overhaul_paks)
-        dlc_resources = {}
-        overhaul_resources = {}
         for slot, tbl in dlc_tables.items():
             pak_name = tbl['pak']
-            if pak_is_excluded(pak_name, excl_dlc):
+            if pak_is_excluded(pak_name, excl_dlc) or not pak_in_pilot(pak_name, slot):
                 continue
             entries = {}
             for entry_row in tbl['entries']:
@@ -7464,48 +7557,27 @@ def pack_outputs(
                 f'自动移除 {len(old_paths - new_paths)} 张旧包多余表'
             )
         raw_patches = globals().get('DLC_BINARY_PATCHES', {}) if dlc_binary_patches is None else dlc_binary_patches
-        dlc_extra = {}
         if bool(globals().get('INCLUDE_BINARY_PATCHES', True)) and raw_patches:
             for rel_path, raw_bytes in sorted(raw_patches.items()):
                 parts = PurePosixPath(rel_path).parts
                 dlc_folder = parts[3] if len(parts) > 3 and parts[:3] == ('TS2Prototype', 'Plugins', 'DLC') else ''
                 owner = globals().get('META', {}).get('binary_sources', {}).get(rel_path, {}).get('pak')
-                if owner and pak_is_excluded(owner, excl_dlc):
+                if owner and (pak_is_excluded(owner, excl_dlc) or not pak_in_pilot(owner)):
                     continue
-                if not owner and dlc_folder and (
-                    pak_is_excluded(dlc_folder, excl_dlc)
-                    or any(dlc_folder.lower() in ex or ex in dlc_folder.lower() for ex in excl_dlc)
-                ):
-                    continue
+                if not owner and dlc_folder:
+                    if pak_is_excluded(dlc_folder, excl_dlc) or any(dlc_folder.lower() in ex or ex in dlc_folder.lower() for ex in excl_dlc):
+                        continue
+                    if pilot_set and not pak_in_pilot(dlc_folder):
+                        continue
                 dlc_extra[rel_path] = raw_bytes
-        for (t_pak, t_slot), t_rows in table_qa_rows.items():
-            for warn in _table_term_checker(t_slot, t_rows):
-                qa_counts['table_term_split'] += 1
-                if len(review_rows) < 5000:
-                    review_rows.append({'pak': t_pak, **warn})
-        if p1_blockers:
-            blocker_path = OUTPUT_DIR / 'p1_blockers.csv'
-            b_buf = io.StringIO(newline='')
-            bw = csv.DictWriter(b_buf, ['pak', 'slot', 'key', 'issues', 'source', 'zh'])
-            bw.writeheader()
-            bw.writerows(p1_blockers)
-            blocker_path.write_bytes(b_buf.getvalue().encode('utf-8-sig'))
-            strict_gate = bool(globals().get('STRICT_P1_GATE', True))
-            print(f'[P1硬QA门禁] 检出 {len(p1_blockers)} 条严重错误，已落盘: {blocker_path}', flush=True)
-            if strict_gate:
-                raise RuntimeError(f'P1 硬 QA 门禁拦截：发现 {len(p1_blockers)} 条严重错误（详情见 {blocker_path}）。如需降级为仅告警请设 STRICT_P1_GATE=False。')
-        separate = bool(globals().get('SEPARATE_ASSETS', False))
-        if dlc_resources or (dlc_extra and not separate):
-            built.append(build_pak_from_resources('TSW7-ZH-DLC.pak', dlc_resources, repak_bin, extra_files=None if separate else dlc_extra or None))
-        if overhaul_resources:
-            built.append(build_pak_from_resources('TSW7-ZH-OfficialOverhaul.pak', overhaul_resources, repak_bin))
-        if separate and dlc_extra:
-            built.append(build_pak_from_resources('TSW7-ZH-Assets.pak', {}, repak_bin, extra_files=dlc_extra))
 
-    # 2. Mods PAK (official DLC carrier slot when available; otherwise standalone TSW7_ZH_Mods plugin — never touches CSXHeavyHaul.locres)
+    # 2. Collect & validate Mods PAK resources (before unified P1 gate so Mod errors also block export)
+    mod_stage_ready = False
+    state_mods: dict = {}
+    mod_resources: dict = {}
+    mod_extra_files = None
     if scope in ('all', 'mods') and bundle_mode in ('full', 'mods', 'mods_delta') and (mod_tables.get('mods') or mod_tables.get('stock_core') or MOD_STATE_PATH.is_file()):
         prev_missing = missing_total
-        state_mods = {}
         if bundle_mode == 'mods_delta' and merge_previous_mods and MOD_STATE_PATH.is_file():
             try:
                 old_state = json.loads(MOD_STATE_PATH.read_text(encoding='utf-8'))
@@ -7517,7 +7589,7 @@ def pack_outputs(
                 state_mods = {m: d for m, d in state_mods.items() if m in active_set}
             core_path_ref = mod_tables.get('core_path', '')
             for mname, mdata in state_mods.items():
-                if mname in mod_tables.get('mods', {}) or pak_is_excluded(mname, excl_mod):
+                if mname in mod_tables.get('mods', {}) or pak_is_excluded(mname, excl_mod) or not pak_in_pilot(mname):
                     continue
                 for slot, rows in mdata.get('native_tables', {}).items():
                     mdata['native_tables'][slot] = [refresh_preserved_entry(slot, mname, r) for r in rows]
@@ -7528,7 +7600,7 @@ def pack_outputs(
 
         core_path = mod_tables.get('core_path', 'TS2Prototype/Content/Localization/CSXHeavyHaul/zh/CSXHeavyHaul.locres')
         for mod_name, mod_data in mod_tables.get('mods', {}).items():
-            if pak_is_excluded(mod_name, excl_mod):
+            if pak_is_excluded(mod_name, excl_mod) or not pak_in_pilot(mod_name):
                 continue
             native_built = {}
             for slot, rows in mod_data.get('native_tables', {}).items():
@@ -7546,59 +7618,89 @@ def pack_outputs(
             ]
             state_mods[mod_name] = {'native_tables': native_built, 'core_additions': core_built}
 
-        state_mods = {m: d for m, d in state_mods.items() if not pak_is_excluded(m, excl_mod)}
+        state_mods = {m: d for m, d in state_mods.items() if not pak_is_excluded(m, excl_mod) and pak_in_pilot(m)}
 
         if (missing_total - prev_missing) and not allow_partial:
             write_fallback()
             raise RuntimeError(f'Mod 仍有 {missing_total - prev_missing} 条未翻译，且 ALLOW_PARTIAL_PACK=False。')
 
-        tmp_state = MOD_STATE_PATH.with_suffix('.tmp')
-        tmp_state.write_text(
-            json.dumps({'updated_at': datetime.now(timezone.utc).isoformat(timespec='seconds'), 'mods': state_mods}, ensure_ascii=False),
-            encoding='utf-8',
-        )
-        tmp_state.replace(MOD_STATE_PATH)
+        if not pilot_set or state_mods:
+            mod_stage_ready = True
+            stock_core_keys = {k for k, _, _ in mod_tables.get('stock_core', [])}
+            mod_zh_entries: dict[str, tuple[int, str]] = {}
+            mod_en_entries: dict[str, tuple[int, str]] = {}
+            for mod_name, mstate in sorted(state_mods.items()):
+                for slot, rows in mstate.get('native_tables', {}).items():
+                    mod_resources.setdefault(slot, {}).update({r[0]: (r[1], r[-1]) for r in rows})
+                for r in mstate.get('core_additions', []):
+                    k, h = r[0], r[1]
+                    zh_text = r[-1]
+                    src_text = r[3] if len(r) >= 5 and r[3] else zh_text
+                    if k not in stock_core_keys:
+                        mod_zh_entries[k] = (h, zh_text)
+                        mod_en_entries[k] = (h, src_text)
 
-        stock_core_keys = {k for k, _, _ in mod_tables.get('stock_core', [])}
-        mod_zh_entries: dict[str, tuple[int, str]] = {}
-        mod_en_entries: dict[str, tuple[int, str]] = {}
-        mod_resources = {}
-        for mod_name, mstate in sorted(state_mods.items()):
-            for slot, rows in mstate.get('native_tables', {}).items():
-                mod_resources.setdefault(slot, {}).update({r[0]: (r[1], r[-1]) for r in rows})
-            for r in mstate.get('core_additions', []):
-                k, h = r[0], r[1]
-                zh_text = r[-1]
-                src_text = r[3] if len(r) >= 5 and r[3] else zh_text
-                if k not in stock_core_keys:
-                    mod_zh_entries[k] = (h, zh_text)
-                    mod_en_entries[k] = (h, src_text)
+            host_dlc = mod_tables.get('host_dlc') or {}
+            host_slot = host_dlc.get('slot', '')
+            if host_slot:
+                host_entries = dict(mod_zh_entries)
+                base_rows = host_dlc.get('base_entries', [])
+                host_pak = host_dlc.get('pak', '')
+                for item in base_rows:
+                    host_entries[item[0]] = (item[1], sanitize_legacy_zh(item[2], host_pak))
+                mod_resources[host_slot] = host_entries
+                print(
+                    f'Mod 载体槽位: {host_slot} (pak={host_dlc.get("pak", "")}) | '
+                    f'保留官方={len(base_rows)} | 注入 Mod={len(mod_zh_entries)}',
+                    flush=True,
+                )
+            else:
+                mod_resources[MOD_LOCRES_ZH] = mod_zh_entries
+                mod_resources[MOD_LOCRES_EN] = mod_en_entries
+                mod_extra_files = {
+                    MOD_UPLUGIN: build_mod_uplugin_bytes(),
+                    MOD_UPLUGINMANIFEST: build_mod_upluginmanifest_bytes(),
+                    MOD_UGC: build_mod_ugc_bytes(),
+                    MOD_LOCMETA: build_locmeta_bytes(MOD_PLUGIN_NAME, 'en'),
+                }
 
-        host_dlc = mod_tables.get('host_dlc') or {}
-        host_slot = host_dlc.get('slot', '')
-        extra_files = None
-        if host_slot:
-            host_entries = dict(mod_zh_entries)
-            base_rows = host_dlc.get('base_entries', [])
-            host_pak = host_dlc.get('pak', '')
-            for item in base_rows:
-                host_entries[item[0]] = (item[1], sanitize_legacy_zh(item[2], host_pak))
-            mod_resources[host_slot] = host_entries
-            print(
-                f'Mod 载体槽位: {host_slot} (pak={host_dlc.get("pak", "")}) | '
-                f'保留官方={len(base_rows)} | 注入 Mod={len(mod_zh_entries)}',
-                flush=True,
+    # 3. Unified table consistency & hard P1 QA gate covering BOTH DLC and Mods BEFORE exporting any .pak
+    for (t_pak, t_slot), t_rows in table_qa_rows.items():
+        for warn in _table_term_checker(t_slot, t_rows):
+            qa_counts['table_term_split'] += 1
+            if len(review_rows) < 5000:
+                review_rows.append({'pak': t_pak, **warn})
+    if p1_blockers:
+        blocker_path = OUTPUT_DIR / 'p1_blockers.csv'
+        b_buf = io.StringIO(newline='')
+        bw = csv.DictWriter(b_buf, ['pak', 'slot', 'key', 'issues', 'source', 'zh'])
+        bw.writeheader()
+        bw.writerows(p1_blockers)
+        blocker_path.write_bytes(b_buf.getvalue().encode('utf-8-sig'))
+        strict_gate = bool(globals().get('STRICT_P1_GATE', True))
+        print(f'[P1硬QA门禁] 检出 {len(p1_blockers)} 条严重错误，已落盘: {blocker_path}', flush=True)
+        if strict_gate:
+            raise RuntimeError(f'P1 硬 QA 门禁拦截：发现 {len(p1_blockers)} 条严重错误（详情见 {blocker_path}）。如需降级为仅告警请设 STRICT_P1_GATE=False。')
+
+    # 4. Build .pak artifacts after all gates pass
+    if has_dlc_stage:
+        separate = bool(globals().get('SEPARATE_ASSETS', False))
+        if dlc_resources or (dlc_extra and not separate):
+            built.append(build_pak_from_resources('TSW7-ZH-DLC.pak', dlc_resources, repak_bin, extra_files=None if separate else dlc_extra or None))
+        if overhaul_resources:
+            built.append(build_pak_from_resources('TSW7-ZH-OfficialOverhaul.pak', overhaul_resources, repak_bin))
+        if separate and dlc_extra:
+            built.append(build_pak_from_resources('TSW7-ZH-Assets.pak', {}, repak_bin, extra_files=dlc_extra))
+
+    if mod_stage_ready:
+        if not pilot_set:
+            tmp_state = MOD_STATE_PATH.with_suffix('.tmp')
+            tmp_state.write_text(
+                json.dumps({'updated_at': datetime.now(timezone.utc).isoformat(timespec='seconds'), 'mods': state_mods}, ensure_ascii=False),
+                encoding='utf-8',
             )
-        else:
-            mod_resources[MOD_LOCRES_ZH] = mod_zh_entries
-            mod_resources[MOD_LOCRES_EN] = mod_en_entries
-            extra_files = {
-                MOD_UPLUGIN: build_mod_uplugin_bytes(),
-                MOD_UPLUGINMANIFEST: build_mod_upluginmanifest_bytes(),
-                MOD_UGC: build_mod_ugc_bytes(),
-                MOD_LOCMETA: build_locmeta_bytes(MOD_PLUGIN_NAME, 'en'),
-            }
-        built.append(build_pak_from_resources('TSW7-ZH-Mods.pak', mod_resources, repak_bin, extra_files=extra_files))
+            tmp_state.replace(MOD_STATE_PATH)
+        built.append(build_pak_from_resources('TSW7-ZH-Mods.pak', mod_resources, repak_bin, extra_files=mod_extra_files))
 
     review_path = OUTPUT_DIR / 'review_report.csv'
     write_fallback()

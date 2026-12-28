@@ -941,8 +941,13 @@ def main(argv=None):
 
             if counts['stock_corrected'] and not counts['pending']:
                 # A correction-only table must retain exactly the shipped Chinese key set.
-                entries_out = [[key, h, exact_fixes.get((slot, key), text), None]
-                               for key, (h, text) in zh.items()]
+                # Preserve English source as the 5th element so pack-time hard P1 checks stay active.
+                entries_out = [
+                    ([key, h, exact_fixes.get((slot, key), text), None, en[key][1]]
+                     if key in en and en[key][1]
+                     else [key, h, exact_fixes.get((slot, key), text), None])
+                    for key, (h, text) in zh.items()
+                ]
             if counts['pending'] > 0 or counts['stock_corrected']:
                 tbl_obj = {'pak': pak_name, 'entries': entries_out}
                 if is_overhaul:
@@ -1190,7 +1195,7 @@ def main(argv=None):
                 for key, (h, source) in en.items():
                     oz = zh.get(key)
                     if oz and oz[0] == h and (HAN.search(oz[1]) or not is_translatable(source, is_mod=True)):
-                        rows.append([key, h, oz[1], None])
+                        rows.append([key, h, oz[1], None, source])
                         counts['native_zh'] += 1
                     elif not is_translatable(source, is_mod=True):
                         rows.append([key, h, source, None])

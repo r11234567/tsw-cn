@@ -1013,8 +1013,9 @@ def format_pak_dossier_prompt(
     *,
     prev_pairs: list[tuple[str, str]] | None = None,
     include_wiki: bool = False,
+    include_route_brief: bool = True,
 ) -> str:
-    """Render a trusted per-pak dossier block for System Prompt injection (always includes verified route_brief)."""
+    """Render a trusted per-pak dossier block for System Prompt injection."""
     if not dossier and not prev_pairs:
         return ''
     parts: list[str] = []
@@ -1023,9 +1024,10 @@ def format_pak_dossier_prompt(
         region = dossier.get('region', '')
         if pak:
             parts.append(f'【当前独立包】{pak}（区域：{region or "global"}）。本包内译名必须前后完全一致，跨包不沿用。')
-        route_brief = _sanitize_untrusted_text(dossier.get('route_brief') or '', max_len=640)
-        if route_brief:
-            parts.append('【本包线路与车型背景】\n' + route_brief)
+        if include_route_brief:
+            route_brief = _sanitize_untrusted_text(dossier.get('route_brief') or '', max_len=640)
+            if route_brief:
+                parts.append('【本包线路与车型背景】\n' + route_brief)
         stations = dossier.get('stations') or {}
         if stations:
             st_items = [f'{k}={v}' for k, v in list(stations.items())[:45]]

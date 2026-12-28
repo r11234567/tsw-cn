@@ -1,3 +1,4 @@
+from collections import Counter as _TokCounter
 import hashlib
 import json
 import re
@@ -944,16 +945,17 @@ def find_unsolicited_paren_glosses(source: str, target: str) -> list[str]:
 _P1_STOPPED_SHORT_EN_RE = re.compile(r'\bstopped\s+short\s+of\b', re.I)
 _P1_STOPPED_SHORT_ZH_BAD_RE = re.compile(r'(?<![不未没非])(?<!没有)(?<!并非)(?<!尚未)已在连挂范围内|(?<![不未没非])(?<!没有)(?<!并非)(?<!尚未)在连挂距离内|范围内停车|过近|太近')
 _P1_CB_OPEN_EN_RE = re.compile(
-    r'\bcircuit\s+breaker\b[^\n]{0,30}\b(?:open(?:ed|s|ing)?|is\s+open)\b'
-    r'|\bopen(?:ed|s|ing)?\b[^\n]{0,20}\bcircuit\s+breaker\b',
+    r'\b(?:circuit\s+breaker|mcb)\b[^\n]{0,30}\b(?:open(?:ed|s|ing)?|is\s+open)\b'
+    r'|\bopen(?:ed|s|ing)?\b[^\n]{0,24}\b(?:circuit\s+breaker|mcb)\b',
     re.I,
 )
-_P1_CB_OPEN_ZH_BAD_RE = re.compile(r'^(?!.*断开).*(?:(?:断路器|断电器)[^\n]{0,6}(?:打开|开启)|(?:打开|开启)[^\n]{0,6}(?:主电路)?(?:断路器|断电器))')
+_P1_CB_OPEN_ZH_BAD_RE = re.compile(r'^(?!.*断开).*(?:(?:断路器|断电器|MCB)[^\n]{0,6}(?:打开|开启)|(?:打开|开启)[^\n]{0,6}(?:主电路)?(?:断路器|断电器|MCB))', re.I)
 _P1_CB_CLOSE_EN_RE = re.compile(
-    r'\bcircuit\s+breaker\b[^\n]{0,40}\bclos(?:e|ed|ing)\b|\bclos(?:e|ed|ing)\b[^\n]{0,30}\bcircuit\s+breaker\b',
+    r'\b(?:circuit\s+breaker|mcb)\b[^\n]{0,40}\bclos(?:e|ed|ing)\b|\bclos(?:e|ed|ing)\b[^\n]{0,30}\b(?:circuit\s+breaker|mcb)\b',
     re.I,
 )
-_P1_CB_CLOSE_ZH_BAD_RE = re.compile(r'^(?!.*合上).*(?:关掉|关闭)[^\n]{0,8}(?:主电路)?(?:断路器|断电器)')
+_P1_CB_CLOSE_ZH_BAD_RE = re.compile(r'^(?!.*合上).*(?:关掉|关闭)[^\n]{0,8}(?:主电路)?(?:断路器|断电器|MCB)', re.I)
+_NAMED_PLACEHOLDER_RE = re.compile(r'^\{[A-Za-z_][A-Za-z0-9_]*\}$')
 _P1_RIGHT_ONLY_EN_RE = re.compile(
     r'^(?!.*\bleft\b).*\b(?:right\s+side|passenger\s+doors?\s+right|right\s+arrow\s+key|right\s+(?:passenger\s+)?doors?)\b',
     re.I,
@@ -2789,11 +2791,23 @@ def check_hard_p1_issues(source: str, zh: str) -> list[str]:
     src = source if isinstance(source, str) else ''
 
     # 1. Placeholder / token equality (runs even on pure tokens like {Step})
+    # Ignore trailing \t whitespace differences and allow reordering of named {Placeholder} tokens
+    # (e.g. {Day}/{Month}/{Year} -> {Year}/{Month}/{Day}) when the multiset matches.
     if src:
-        en_toks = TOKEN.findall(src)
-        zh_toks = TOKEN.findall(zh)
+        en_toks = TOKEN.findall(src.rstrip('\t'))
+        zh_toks = TOKEN.findall(zh.rstrip('\t'))
         if en_toks and en_toks != zh_toks:
-            issues.append('p1_token_mismatch')
+            _only_named_reordered = (
+                len(en_toks) == len(zh_toks)
+                and _TokCounter(en_toks) == _TokCounter(zh_toks)
+                and all(
+                    (_NAMED_PLACEHOLDER_RE.match(a) and _NAMED_PLACEHOLDER_RE.match(b))
+                    for a, b in zip(en_toks, zh_toks)
+                    if a != b
+                )
+            )
+            if not _only_named_reordered:
+                issues.append('p1_token_mismatch')
 
     # 2. Post-processing tautology (works even when src is empty)
     if _P1_TAUTOLOGY_ZH_RE.search(zh):
@@ -2827,11 +2841,11 @@ def check_hard_p1_issues(source: str, zh: str) -> list[str]:
     elif _P1_LEFT_ONLY_EN_RE.search(src) and '右' in zh and '左' not in zh:
         issues.append('p1_direction_reversed')
 
-    # 6. Headcode / numeric trip-ID drift (e.g. 204-10 -> 240-10)
+    # 6. Headcode / numeric trip-ID drift (e.g. 204-10 -> 240-10); allow UK class slash variant (313-2 <-> 313/2)
     src_hcs = _P1_HEADCODE_NUM_RE.findall(src)
     if src_hcs:
         for hc in src_hcs:
-            if hc not in zh:
+            if hc not in zh and hc.replace('-', '/') not in zh:
                 issues.append('p1_headcode_drift')
                 break
 

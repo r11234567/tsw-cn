@@ -335,40 +335,7 @@ try:
         _log_event(f'[审后补漏结束] 最终剩余待补 {rem_final:,} 条（确认顽固={confirmed_stubborn}）。')
 
     # --- 阶段 4：严格门禁判定（缺译数 + 必审合并台账双门禁，Fail-Closed，与可选润色解耦） ---
-    _state_path = OUTPUT_DIR / 'mandatory_audit_state.json'
-    _unres_path = OUTPUT_DIR / 'ai_review_unresolved.json'
-    if not _state_path.is_file():
-        if _unres_path.is_file():
-            try:
-                _loaded_unres = json.loads(_unres_path.read_text(encoding='utf-8'))
-            except (OSError, ValueError) as exc:
-                raise RuntimeError(f'必审未解决项文件 ai_review_unresolved.json 损坏，拒绝自动出包：{exc}') from exc
-            if not isinstance(_loaded_unres, list):
-                raise RuntimeError('必审未解决项文件 ai_review_unresolved.json 格式非法，拒绝自动出包！')
-            if _loaded_unres:
-                raise RuntimeError(
-                    f'存在 {len(_loaded_unres)} 条必审硬缺陷尚未闭环（详见 ai_review_unresolved.json），拒绝自动出包！'
-                )
-        else:
-            raise RuntimeError('缺少必审合并台账 mandatory_audit_state.json（审核阶段未正常落盘），Fail-Closed 拒绝自动出包！')
-    else:
-        try:
-            _audit_state = json.loads(_state_path.read_text(encoding='utf-8'))
-        except (OSError, ValueError) as exc:
-            raise RuntimeError(f'必审合并台账 mandatory_audit_state.json 损坏，Fail-Closed 拒绝自动出包：{exc}') from exc
-        if not isinstance(_audit_state, dict) or not isinstance(_audit_state.get('items'), dict):
-            raise RuntimeError('必审合并台账 mandatory_audit_state.json 结构非法，Fail-Closed 拒绝自动出包！')
-        _unres_items = _audit_state['items']
-        _unres_cnt = int(_audit_state.get('unresolved_count', len(_unres_items)))
-        if _unres_items or _unres_cnt > 0:
-            _status_counts: dict[str, int] = {}
-            for _it in _unres_items.values():
-                _st = str(_it.get('status', 'unknown')) if isinstance(_it, dict) else 'unknown'
-                _status_counts[_st] = _status_counts.get(_st, 0) + 1
-            raise RuntimeError(
-                f'存在 {max(len(_unres_items), _unres_cnt)} 条必审硬缺陷/无响应/顺序争议尚未闭环 '
-                f'({_status_counts}，详见 mandatory_audit_state.json），拒绝自动出包！'
-            )
+    verify_mandatory_audit_gate(OUTPUT_DIR, require_file=True)
 
     allow_partial_pack = False
     if rem_final == 0:
