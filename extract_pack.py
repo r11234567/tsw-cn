@@ -1012,7 +1012,10 @@ def main(argv=None):
                 m_info = pak_mod_index.get(key)
                 m_name, m_ord = (m_info[0], m_info[1]) if m_info else ('', None)
                 is_audit_ret = (pak_name, slot, key) in audit_retranslate_exact
-                if is_overhaul or is_audit_ret:
+                fixed = exact_fixes.get((slot, key))
+                fix_tags = (rules_engine.fixed_review_tags(source, rules_engine.normalize_post(fixed, pak_name))
+                            if fixed is not None else [])
+                if is_overhaul or is_audit_ret or fix_tags:
                     if not is_translatable(source):
                         entries_out.append([key, h, source, None])
                         counts['literal'] += 1
@@ -1021,6 +1024,10 @@ def main(argv=None):
                         sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord, neighbors=_neighbors_at(seq_idx, source))
                         entries_out.append([key, h, None, sid])
                         audit_force_pairs.add((pak_name, sid))
+                        if fix_tags:
+                            audit_force_meta.setdefault(f'{pak_name}::{sid}', {
+                                'reason': f'逐键修复需要复核: {"|".join(fix_tags)}', 'prev_bad': fixed,
+                            })
                         if is_audit_ret:
                             af_info = audit_retranslate_info.get((pak_name, slot, key))
                             if af_info:
@@ -1030,8 +1037,8 @@ def main(argv=None):
                         if is_audit_ret:
                             counts['fix_keys'] += 1
                         counts['pending'] += 1
-                elif (slot, key) in exact_fixes:
-                    entries_out.append([key, h, exact_fixes[slot,key], None, source])
+                elif fixed is not None:
+                    entries_out.append([key, h, fixed, None, source])
                     counts['stock_corrected'] += 1
                 elif key in fix_keys:
                     german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
@@ -1060,13 +1067,10 @@ def main(argv=None):
                             counts['official_untrusted'] += 1
                             counts['pending'] += 1
                     else:
-                        if is_trusted_ref or kick_official_p1:
-                            oz_norm = rules_engine.normalize_post(oz[1], pak_name)
-                            p1_bad = rules_engine.check_p1_tags(source, oz_norm, stage='extract_official')
-                            dom_bad = [hit.rule_id for hit in rules_engine.check_fixed_text_domain_issues(source, oz_norm, stage='extract_official')]
-                            bad_tags = list(dict.fromkeys(p1_bad + dom_bad))
-                        else:
-                            bad_tags = []
+                        oz_norm = rules_engine.normalize_post(oz[1], pak_name)
+                        p1_bad = (rules_engine.check_p1_tags(source, oz_norm, stage='extract_official')
+                                  if is_trusted_ref or kick_official_p1 else [])
+                        bad_tags = list(dict.fromkeys(p1_bad + rules_engine.fixed_review_tags(source, oz_norm)))
                         if bad_tags:
                             if not is_translatable(source):
                                 entries_out.append([key, h, source, None])

@@ -153,8 +153,10 @@ def select_review_candidates(
         if stations is None:
             service = decompose_service(src)
             stations = (service['origin'], service['destination']) if service else ()
+        keys = meta.get('station_keys')
         low_station = meta.get('low_station', False) or src in low_st or any(
-            name in low_st or text_sha16(f"{meta.get('region', '')}::{name}") in low_st for name in stations
+            name in low_st or (keys[name] if keys is not None else text_sha16(f"{meta.get('region', '')}::{name}")) in low_st
+            for name in stations
         )
         if tm_key in pending:
             continue

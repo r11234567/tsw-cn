@@ -23,6 +23,7 @@ from .text_utils import (
     _NAMED_PLACEHOLDER_RE,
     _REPEAT_CHAR_RE,
     _ZH_DIGITS,
+    _ZH_MONTH_MAP,
     _ALLOW_PROSE_LATIN_LOWER,
     _extract_significant_src_numbers,
     _extract_target_numbers,
@@ -351,7 +352,18 @@ def _op_regex_pair(rule: dict[str, Any], ctx: dict[str, Any]) -> bool:
     src_re, bad_re = rule.get('_compiled_src'), rule.get('_compiled_bad')
     if src_re is not None and (not src or not src_re.search(src)):
         return False
-    return bool(bad_re and bad_re.search(zh))
+    if not bad_re or not bad_re.search(zh):
+        return False
+    # A line may contain two actions or labels. Restrict these matches to
+    # the offending phrase, including during generation and final QA.
+    rid = rule.get('id')
+    if rid == 'domain_bad_111' and re.search(r'\b(?:hand)?brakes?\b', src, re.I):
+        return bool(re.search(r'缓解(?:了|所有|左侧|右侧|两侧|乘客|列车|的|本侧|\s)*车?门|车?门(?:已|被|的|\s)*缓解', zh))
+    if rid == 'domain_bad_008' and re.search(r'[\[［]\s*(?:载客|满员)\s*[\]］]', zh):
+        return bool(re.search(r'载货|重载|[\[［]\s*重联\s*[\]］]', zh))
+    if rid == 'domain_bad_119' and '站站' in zh:
+        return bool(bad_re.search(re.sub(r'站站(?=[台场])', '站', zh)))
+    return True
 
 
 def _op_coupling_polarity(rule: dict[str, Any], ctx: dict[str, Any]) -> bool:
@@ -652,6 +664,11 @@ class RulesEngine:
         self._hard_rules = [_compile_rule_entry(r) for r in (kb.rules.get('hard_reject', {}).get('rules') or ()) if r.get('enabled', True)]
         self._domain_bad_rules = [r for r in self._hard_rules if str(r.get('id', '')).startswith('domain_bad_')]
         self._policy_reject_rules = [r for r in self._hard_rules if str(r.get('id', '')).startswith('policy_reject_')]
+        self._fixed_review_rules = [
+            rule for rule in (*self._domain_bad_rules, *self._policy_reject_rules)
+            if rule.get('action', 'block') == 'block'
+            and {'translate_hard', 'extract_official'}.intersection(rule.get('stages') or ())
+        ]
         self._selector_rules = [_compile_rule_entry(r) for r in (kb.rules.get('review_selectors', {}).get('rules') or ()) if r.get('enabled', True)]
         self._writeback_rules = [_compile_rule_entry(r) for r in (kb.rules.get('writeback_guard', {}).get('rules') or ()) if r.get('enabled', True)]
 
@@ -730,6 +747,52 @@ class RulesEngine:
                 hits.append(RuleHit(rule['id'], rule.get('action', 'block'), rule.get('message', ''), stage))
         return hits
 
+    def fixed_review_tags(self, source: str, zh: str) -> list[str]:
+        """Unreviewed bilingual rows must pass both retention and translation rules.
+
+        Translation-only findings request review, not a permanent veto on a
+        reviewed synonym. Old ZIP snapshots also pass through this path.
+        """
+        if not source or not zh:
+            return []
+        ctx = {'source': source.strip(), 'zh': zh.strip(), 'engine': self}
+        tags = []
+        for rule in self._fixed_review_rules:
+            # Most pairs fail on the target. Avoid expensive source lookaheads
+            # for the hundreds of thousands of retained bilingual entries.
+            bad = rule.get('_compiled_bad')
+            if bad and not bad.search(ctx['zh']):
+                continue
+            if self._eval_rule(rule, ctx):
+                if rule['id'] == 'domain_bad_100' and ctx['zh'].endswith('月'):
+                    number = _ZH_MONTH_MAP.get(ctx['zh'][:-1])
+                    months = 'JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC'.split()
+                    if number and months[int(number) - 1] == ctx['source'].upper():
+                        continue
+                tags.append(rule['id'])
+        if (not HAN.search(zh) and source.strip() != zh.strip() and is_translatable(source)
+                and re.fullmatch(r'[A-Za-z][A-Za-z0-9.-]*', zh.strip())
+                and re.search(r'(?<!\w)' + re.escape(zh.strip()) + r'(?!\w)', source, re.I)
+                and self.missing_han(source, zh)):
+            tags.append('missing_han')
+        return tags
+
+    def missing_han(self, source: str, target: str, terms: dict[str, str] | None = None) -> bool:
+        """Only a whole-source equivalence may excuse a non-Han response."""
+        if HAN.search(target) or not is_translatable(source):
+            return False
+        src, zh = source.strip(), target.strip()
+        if not zh:
+            return True
+        exact = (terms or {}).get(src) == zh
+        same = _WS_HYPHEN_RE.sub('', src).casefold() == _WS_HYPHEN_RE.sub('', zh).casefold()
+        if _TEMP_TGT_RE.fullmatch(zh):
+            return not self.is_valid_non_han_override(src, zh)
+        if exact or same:
+            if self.is_valid_non_han_override(src, zh):
+                return False
+        return (len(src) >= 6 or (not same and len(zh) < len(src))) and 'no_han' in self.audit_translation(src, zh)
+
     def is_valid_non_han_override(self, source: str, target: str) -> bool:
         """Allow curated non-HAN verbatim rail codes/brands/temperatures without triggering missing_han deadlock."""
         if not isinstance(target, str):
@@ -737,6 +800,9 @@ class RulesEngine:
         t_s = target.strip()
         s_s = (source or '').strip()
         if not t_s or not is_valid_translation(source, target):
+            return False
+        if t_s.casefold() != s_s.casefold() and re.search(r'(?<!\w)' + re.escape(t_s) + r'(?!\w)', s_s, re.I):
+            # A copied subterm is not evidence of a complete translation.
             return False
         if _TEMP_TGT_RE.fullmatch(t_s):
             s_temp = _TEMP_SRC_RE.fullmatch(s_s)
@@ -1173,6 +1239,8 @@ class RulesEngine:
             return 'reject', 'empty_translation'
         if old_zh and old_zh.strip() == new_zh.strip():
             return 'allow_direct', 'no_change'
+        if self.missing_han(source, new_zh, row_terms):
+            return 'reject', 'missing_han'
         ctx = {'source': source or '', 'old_zh': old_zh, 'new_zh': new_zh, 'terms': row_terms or {}, 'pak_name': pak_name, 'engine': self}
         for rule in self._writeback_rules:
             if rule.get('action') == 'stage_proposal' and self._eval_rule(rule, ctx):

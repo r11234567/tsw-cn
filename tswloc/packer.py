@@ -22,7 +22,7 @@ import requests
 from .locres import build_locmeta_bytes, read as read_locres, save as save_locres
 from .rules_engine import RulesEngine
 from .storage import RunStorage, can_prune_stale
-from .text_utils import check_table_term_consistency, is_translatable, normalize_zh_punctuation, text_sha16
+from .text_utils import HAN, check_table_term_consistency, is_translatable, normalize_zh_punctuation, text_sha16
 
 REPAK_LINUX_URL = 'https://github.com/trumank/repak/releases/download/v0.2.3/repak_cli-x86_64-unknown-linux-gnu.tar.xz'
 REPAK_LINUX_SHA256 = '933bdb8e26f34e8fd70ea50201efca39df041de58aa83b1cd6eb83da124a2046'
@@ -232,15 +232,35 @@ def pack_and_archive(
             storage.compact_and_purge_tm(set(strings.keys()), prune_stale=True)
 
     p1_blockers: list[dict[str, Any]] = []
+    release_blocked = False
     review_rows: list[dict[str, Any]] = []
     missing_rows: list[dict[str, Any]] = []
     qa_counts: Counter[str] = Counter()
     table_qa_rows: dict[tuple[str, str], list[tuple[str, str, str]]] = defaultdict(list)
 
-    def _record_p1(pak_name: str, slot: str, key: str, src: str, zh: str) -> None:
+    def _record_p1(pak_name: str, slot: str, key: str, src: str, zh: str, *, fixed: bool = False) -> None:
+        nonlocal release_blocked
         if src and is_translatable(src) and not zh.strip():
             raise RuntimeError(f'Empty translation: {pak_name}/{slot}/{key}')
         hits = rules.check_p1_tags(src, zh, stage='pack_gate')
+        extra = []
+        if fixed and src:
+            # A legacy snapshot may still contain an unreviewed fixed value
+            # that current extraction would route to mandatory review.
+            extra = rules.fixed_review_tags(src, zh)
+        elif src:
+            extra = [hit.rule_id for hit in rules.check_fixed_text_domain_issues(src, zh) if hit.action == 'block']
+            if not HAN.search(zh) and src.strip() != zh.strip():
+                matcher = plan.get('match_terms_for')
+                region = regions.get(pak_name, '')
+                terms = matcher(src, region, pak_name) if matcher and region else {}
+                if rules.missing_han(src, zh, terms):
+                    extra.append('missing_han')
+        if extra:
+            release_blocked = True
+            hits = list(dict.fromkeys(hits + extra))
+            if len(review_rows) < 5000:
+                review_rows.append({'pak': pak_name, 'slot': slot, 'key': key, 'issues': '|'.join(extra), 'source': src, 'zh': zh})
         if hits:
             for tag in hits:
                 qa_counts[tag] += 1
@@ -262,14 +282,7 @@ def pack_and_archive(
         fixed_src = str(entry[4]) if len(entry) >= 5 and entry[4] else ''
         if sid is None:
             zh = rules.normalize_post(str(literal_zh if literal_zh is not None else fixed_src), pak_name)
-            _record_p1(pak_name, slot, key, fixed_src, zh)
-            if fixed_src:
-                dom_hits = [hit.rule_id for hit in rules.check_fixed_text_domain_issues(fixed_src, zh, stage='extract_official')]
-                if dom_hits:
-                    for tag in dom_hits:
-                        qa_counts[tag] += 1
-                    if len(review_rows) < 5000:
-                        review_rows.append({'pak': pak_name, 'slot': slot, 'key': key, 'issues': '|'.join(dom_hits), 'source': fixed_src, 'zh': zh})
+            _record_p1(pak_name, slot, key, fixed_src, zh, fixed=True)
             return key, h, fixed_src, zh
         src = str(strings[sid]['s'])
         slot_stem = Path(slot).stem if slot else ''
@@ -295,6 +308,9 @@ def pack_and_archive(
         if len(review_rows) < 5000:
             review_rows.append({'pak': pak_name, 'slot': slot, 'key': key, 'issues': 'untranslated', 'source': src, 'zh': ''})
         return key, h, src, src
+
+    regions = {pk: m.get('region', '') for m in (plan.get('item_meta') or {}).values()
+               for pk in (m.get('paks') or [m.get('pak')])}
 
     # 1. Collect DLC + OfficialOverhaul resources
     dlc_resources: dict[str, dict[str, tuple[int, str]]] = {}
@@ -374,9 +390,12 @@ def pack_and_archive(
         mod_zh_entries: dict[str, tuple[int, str]] = {}
         mod_en_entries: dict[str, tuple[int, str]] = {}
         for _mname, mstate in sorted(state_mods.items()):
+            carried = _mname not in (mod_tables.get('mods') or {})
             for slot, rows in (mstate.get('native_tables') or {}).items():
                 table = mod_resources.setdefault(slot, {})
                 for row in rows:
+                    if carried and len(row) >= 5 and row[3]:
+                        _record_p1(_mname, slot, row[0], str(row[3]), str(row[-1] or ''), fixed=row[2] is None)
                     if len(row) >= 5 and row[3] and is_translatable(str(row[3]), is_mod=True) and not str(row[-1] or '').strip():
                         raise RuntimeError(f'Empty translation: {_mname}/{slot}/{row[0]}')
                     table[row[0]] = (int(row[1]), str(row[-1]))
@@ -385,6 +404,8 @@ def pack_and_archive(
                 zh_text = str(r[-1])
                 src_text = str(r[3]) if len(r) >= 5 and r[3] else zh_text
                 if k not in stock_core_keys:
+                    if carried and len(r) >= 5 and r[3]:
+                        _record_p1(_mname, core_path, k, src_text, zh_text, fixed=r[2] is None)
                     if is_translatable(src_text, is_mod=True) and not str(r[-1] or '').strip():
                         raise RuntimeError(f'Empty translation: {_mname}/{core_path}/{k}')
                     mod_zh_entries[k] = (h, zh_text)
@@ -426,8 +447,9 @@ def pack_and_archive(
 
     if p1_blockers:
         storage.write_p1_blockers_csv(p1_blockers)
-        if strict_p1_gate:
-            raise RuntimeError(f'P1 硬 QA 门禁拦截：检出 {len(p1_blockers)} 条严重错误（详见 p1_blockers.csv）')
+        if strict_p1_gate or (release_blocked and not diagnostic_only):
+            raise RuntimeError(f'P1 硬 QA 门禁拦截：检出 {len(p1_blockers)} 条待处理项（详见 p1_blockers.csv）。'
+                               '旧输入中的固定译文需重新提取并完成复核。')
 
     # 5. Build & round-trip verify .pak artifacts
     ts = datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S-%f')

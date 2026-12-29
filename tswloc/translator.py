@@ -62,10 +62,11 @@ def run_stage1_stations(
     # current-run checkpoints here when repeating a previously built plan.
     existing = storage.load_station_tm(reuse_all_runs=reuse_all_runs and 'station_tm' not in plan)
     for k, v in existing.items():
-        if v.get('zh'):
+        if v.get('zh') and k not in locked_stations and v.get('source') != 'locked_dict':
             station_zh[k] = str(v['zh'])
     station_texts: dict[str, str] = plan.get('station_texts') or {}
     station_regions: dict[str, str] = plan.get('station_regions') or {}
+    station_paks: dict[str, str] = plan.get('station_paks') or {}
     match_terms_for = plan.get('match_terms_for')
     locked_to_save = [
         {'k': sk, 's': station_texts[sk], 'zh': zh, 'region': station_regions.get(sk, 'global'), 'source': 'locked_dict'}
@@ -94,7 +95,9 @@ def run_stage1_stations(
                 reg = station_regions.get(sk, 'global')
                 row_obj: dict[str, Any] = {'id': sk, 'src': station_texts[sk], 'region': reg}
                 if callable(match_terms_for):
-                    terms = match_terms_for(station_texts[sk], reg, '')
+                    terms = match_terms_for(station_texts[sk], reg, station_paks.get(sk, ''))
+                    # An exact lock may have been explicitly bypassed for audit.
+                    terms = {k: v for k, v in terms.items() if k != station_texts[sk]}
                     if terms:
                         row_obj['terms'] = terms
                 rows.append(row_obj)
@@ -242,9 +245,12 @@ def run_stage2_translate(
             src = meta['source']
             svc = meta.get('service_parts')
             loc = meta.get('track_parts')
+            keys = meta.get('station_keys')
+            if keys is None:  # Older in-memory plans only carried region and names.
+                names = (svc['origin'], svc['destination']) if svc else (loc or {}).get('places', ())
+                keys = {name: text_sha16(f'{meta["region"]}::{name}') for name in names}
             if svc:
-                ok = text_sha16(f'{meta["region"]}::{svc["origin"]}')
-                dk = text_sha16(f'{meta["region"]}::{svc["destination"]}')
+                ok, dk = keys[svc['origin']], keys[svc['destination']]
                 if ok in st_map and dk in st_map:
                     zh_raw = assemble_service(src, svc, st_map[ok], st_map[dk])
                     if zh_raw:
@@ -253,12 +259,12 @@ def run_stage2_translate(
                             resolved[wid] = ('station_assembled', zh)
                             for pk in target_paks:
                                 resolved_scoped[(pk, raw_sid)] = zh
-                            assembled_to_save.append({'k': meta['tm_key'], 'sid': raw_sid, 'wid': wid, 's': src, 'zh': zh, 'layer': 'station_assembled', 'pak': meta['pak']})
+                            assembled_to_save.append({'k': meta['tm_key'], 'sid': raw_sid, 'wid': wid, 's': src, 'zh': zh, 'layer': 'station_assembled', 'pak': meta['pak'], 'station_keys': keys})
                             assembled_count += 1
                             continue
             elif loc:
                 places = loc.get('places', ())
-                pmap = {pl: st_map[text_sha16(f'{meta["region"]}::{pl}')] for pl in places if text_sha16(f'{meta["region"]}::{pl}') in st_map}
+                pmap = {pl: st_map[keys[pl]] for pl in places if keys[pl] in st_map}
                 if len(pmap) == len(places):
                     zh_raw = assemble_location_track(src, loc, pmap)
                     if zh_raw:
@@ -267,7 +273,7 @@ def run_stage2_translate(
                             resolved[wid] = ('track_assembled', zh)
                             for pk in target_paks:
                                 resolved_scoped[(pk, raw_sid)] = zh
-                            assembled_to_save.append({'k': meta['tm_key'], 'sid': raw_sid, 'wid': wid, 's': src, 'zh': zh, 'layer': 'track_assembled', 'pak': meta['pak']})
+                            assembled_to_save.append({'k': meta['tm_key'], 'sid': raw_sid, 'wid': wid, 's': src, 'zh': zh, 'layer': 'track_assembled', 'pak': meta['pak'], 'station_keys': keys})
                             assembled_count += 1
                             continue
             pending_llm.append(wid)
@@ -327,10 +333,8 @@ def run_stage2_translate(
                     zh = rules.normalize_post(zh, item_meta[wid]['pak'])
                     if not zh or not zh.strip():
                         return ['empty']
-                    if not HAN.search(zh) and len(src.strip()) >= 6:
-                        allowed_non_han = {str(v).strip() for v in (row.get('terms') or {}).values() if v}
-                        if zh.strip() not in allowed_non_han and rules.audit_translation(src, zh):
-                            return ['missing_han']
+                    if rules.missing_han(src, zh, row.get('terms')):
+                        return ['missing_han']
                     bad = rules.hard_rejection_reasons(src, zh, mode='general')
                     p1 = [h.rule_id for h in rules.check_p1(src, zh, stage='translate_hard')]
                     return list(dict.fromkeys(bad + p1))

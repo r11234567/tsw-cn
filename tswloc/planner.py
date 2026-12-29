@@ -333,6 +333,9 @@ def build_work_plan(
         _, all_owners, _ = _collect_selected_sids(strings, dlc_tables, mod_tables, scope='all')
     ai_tm = storage.load_ai_tm(reuse_all_runs=reuse_all_runs)
     station_tm = storage.load_station_tm(reuse_all_runs=reuse_all_runs)
+    # Recompute dictionary locks from the current input. A saved lock is
+    # not an independent human/model translation and might now be out of scope.
+    station_tm = {k: v for k, v in station_tm.items() if v.get('source') != 'locked_dict'}
     manual_map = storage.load_manual_overrides()
     rail_hints = _rail_hints(storage, rail_references or {})
     extra_overrides = dict(term_overrides or {})
@@ -352,6 +355,23 @@ def build_work_plan(
     station_texts: dict[str, str] = {}
     station_regions: dict[str, str] = {}
     station_queue: list[str] = []
+    station_paks: dict[str, str] = {}
+    package_terms: dict[str, set[str]] = defaultdict(set)
+    for layer in ((tiered_dicts or {}).get('L3'), (curated_overrides or {}).get('by_pak')):
+        for pk, mapping in (layer or {}).items():
+            if isinstance(mapping, dict):
+                package_terms[pk].update(mapping)
+    scoped_atoms = {term for terms in package_terms.values() for term in terms}
+
+    def _station_key(atom: str, reg: str, pk: str, forced: bool) -> str:
+        # A pre-fix region-only key for a package-specific name may already
+        # contain a different package's lock. Never reuse it, even for a miss.
+        if forced or atom in scoped_atoms:
+            owner = pk if atom in package_terms.get(pk, ()) else ''
+            namespace = 'audit' if forced else 'scoped'
+            return text_sha16(f'{namespace}::{reg}::{owner}::{atom}')
+        return text_sha16(f'{reg}::{atom}')
+
     individual_queue: list[str] = []
     item_meta: dict[str, dict[str, Any]] = {}
     module_groups: dict[str, list[str]] = defaultdict(list)
@@ -415,6 +435,13 @@ def build_work_plan(
             return [(base_wid, base_tm_key, base_paks, scope_kind, '', hint_ctx)]
 
         owners = all_owners.get(sid) or set(paks)
+        svc = decompose_service(src)
+        loc = None if svc else decompose_location_track(src)
+        stations = (svc['origin'], svc['destination']) if svc else tuple((loc or {}).get('places', ()))
+
+        def _forced(pk: str) -> bool:
+            return force_all or (pk, sid) in force_set or pk.lower() in force_paks_low
+
         work_specs: list[tuple[str, str, list[str], str, str, dict[str, Any]]] = []
         if isolate_pak:
             isolated_sids.add(sid)
@@ -428,33 +455,34 @@ def build_work_plan(
             for pk in sorted(owners):
                 region_key = infer_pak_region_context([pk], ns, routes_countries)[0]
                 reg_groups[region_key].append(pk)
-            if len(reg_groups) == 1:
-                only_reg = next(iter(reg_groups))
-                l3_all = (tiered_dicts or {}).get('L3') or {}
-                if len(paks) > 1 and any(pk in l3_all for pk in paks):
-                    term_sigs = {pk: tuple(sorted(match_terms_for(src, only_reg, pk).items())) for pk in paks}
-                    if len(set(term_sigs.values())) > 1:
-                        isolated_sids.add(sid)
-                        for pk in paks:
-                            work_specs.append((f'{pk}::{sid}', f'{pk}::{sid}', [pk], 'pak', '', {}))
-                    else:
-                        work_specs.append((sid, sid, paks, 'global', '', {}))
+            # Determine identity from *all* owners before applying pilot,
+            # canary, exclusion or scope filters. Only scheduling is filtered.
+            for reg, members in sorted(reg_groups.items()):
+                selected = [pk for pk in members if pk in paks]
+                if not selected:
+                    continue
+                split = False
+                if len(members) > 1 and any(pk in package_terms for pk in members):
+                    signatures = {
+                        (tuple(sorted(match_terms_for(src, reg, pk).items())),
+                         pk if src in package_terms.get(pk, ()) else '',
+                         tuple(_station_key(atom, reg, pk, _forced(pk)) for atom in stations))
+                        for pk in members
+                    }
+                    split = len(signatures) > 1
+                elif stations:
+                    split = len({_forced(pk) for pk in members}) > 1
+                if split:
+                    isolated_sids.add(sid)
+                    for pk in selected:
+                        key = f'{pk}::{sid}'
+                        work_specs.append((key, key, [pk], 'pak', '', {}))
+                elif len(reg_groups) > 1:
+                    isolated_sids.add(sid)
+                    key = f'reg:{reg}::{sid}'
+                    work_specs.append((key, key, selected, 'region', '', {}))
                 else:
-                    work_specs.append((sid, sid, paks, 'global', '', {}))
-            else:
-                isolated_sids.add(sid)
-                for reg_k in sorted(reg_groups.keys()):
-                    reg_paks = sorted(set(reg_groups[reg_k]).intersection(paks))
-                    if not reg_paks:
-                        continue
-                    l3_all = (tiered_dicts or {}).get('L3') or {}
-                    if len(reg_paks) > 1 and any(pk in l3_all for pk in reg_paks):
-                        term_sigs = {pk: tuple(sorted(match_terms_for(src, reg_k, pk).items())) for pk in reg_paks}
-                        if len(set(term_sigs.values())) > 1:
-                            for pk in reg_paks:
-                                work_specs.append((f'{pk}::{sid}', f'{pk}::{sid}', [pk], 'pak', '', {}))
-                            continue
-                    work_specs.append((f'reg:{reg_k}::{sid}', f'reg:{reg_k}::{sid}', reg_paks, 'region', '', {}))
+                    work_specs.append((sid, sid, selected, 'global', '', {}))
 
         is_mod_item = 'mod' in (rec.get('scopes') or ())
         for wid, tm_key, target_paks, scope_kind, slot_stem_scope, extra_slot_ctx in work_specs:
@@ -463,7 +491,7 @@ def build_work_plan(
             mandatory_keys = sorted(
                 (f'{pk}@{slot_stem_scope}::{sid}' if slot_stem_scope else f'{pk}::{sid}')
                 for pk in target_paks
-                if force_all or (pk, sid) in force_set or pk.lower() in force_paks_low
+                if _forced(pk)
             )
             is_forced = bool(mandatory_keys)
             isolate_tm = scope_kind != 'global'
@@ -482,12 +510,9 @@ def build_work_plan(
             if meanings:
                 refs['rail_ref'] = meanings
             # Retain the endpoints even when an assembled service is read back from TM.
-            svc = decompose_service(src)
-            loc = None if svc else decompose_location_track(src)
-            stations = (svc['origin'], svc['destination']) if svc else tuple((loc or {}).get('places', ()))
+            station_keys = {atom: _station_key(atom, region, pak_name, is_forced) for atom in stations}
             low_station = False
-            for station in stations:
-                station_key = text_sha16(f'{region}::{station}')
+            for station, station_key in station_keys.items():
                 record = station_tm.get(station_key)
                 if record and record.get('run') != storage.run_tag:
                     zh = record.get('zh') or ''
@@ -503,7 +528,7 @@ def build_work_plan(
                 if record and assess_station_confidence(station, record.get('zh', ''))[0] == 'low':
                     low_station = True
             item_meta[wid] = {
-                'references': refs, 'stations': stations, 'low_station': low_station,
+                'references': refs, 'stations': stations, 'station_keys': station_keys, 'low_station': low_station,
                 'wid': wid,
                 'sid': sid,
                 'tm_key': tm_key,
@@ -560,6 +585,12 @@ def build_work_plan(
 
             # 2. Current-run AI TM (preserves critic/arbiter revisions across plan()/pack() restarts)
             tm_rec = ai_tm.get(tm_key) or (None if isolate_tm else ai_tm.get(sid))
+            if tm_rec and tm_rec.get('layer') in ('station_assembled', 'track_assembled'):
+                if (is_forced or scoped_atoms.intersection(stations)) and tm_rec.get('station_keys') != station_keys:
+                    tm_rec = None
+            if tm_rec and rules and tm_rec.get('zh') and not HAN.search(str(tm_rec['zh'])):
+                if rules.missing_han(src, str(tm_rec['zh']), match_terms_for(src, region, pak_name)):
+                    tm_rec = None
             is_historical_tm = bool(tm_rec and tm_rec.get('run') != storage.run_tag)
             if tm_rec and not is_historical_tm and tm_rec.get('zh') and tm_rec.get('s', src) == src:
                 zh_cached = str(tm_rec['zh'])
@@ -643,44 +674,23 @@ def build_work_plan(
                         'sid': sid, 'source': src,
                     }
             source_bytes += len(src.encode('utf-8'))
-            if svc:
-                for atom in (svc['origin'], svc['destination']):
-                    sk = text_sha16(f'{region}::{atom}')
+            if svc or loc:
+                item_meta[wid]['service_parts' if svc else 'track_parts'] = svc or loc
+                for atom, sk in station_keys.items():
+                    if sk in station_texts:
+                        continue
                     station_texts[sk] = atom
                     station_regions[sk] = region
-                    if sk not in station_tm and sk not in locked_stations:
-                        verified_zh = None if is_forced else _lookup_verified_station(
-                            atom, region, pak_name, tiered_dicts, curated_overrides, rules,
-                        )
-                        if verified_zh:
-                            locked_stations[sk] = verified_zh
-                            station_queue[:] = [x for x in station_queue if x != sk]
-                        elif sk not in station_queue:
-                            station_queue.append(sk)
-                item_meta[wid]['service_parts'] = svc
-                individual_queue.append(wid)
-                module_groups[f'{pak_name}::{mod_name}'].append(wid)
-                continue
-
-            if loc:
-                for pl in loc.get('places', ()):
-                    sk = text_sha16(f'{region}::{pl}')
-                    station_texts[sk] = pl
-                    station_regions[sk] = region
-                    if sk not in station_tm and sk not in locked_stations:
-                        verified_zh = None if is_forced else _lookup_verified_station(
-                            pl, region, pak_name, tiered_dicts, curated_overrides, rules,
-                        )
-                        if verified_zh:
-                            locked_stations[sk] = verified_zh
-                            station_queue[:] = [x for x in station_queue if x != sk]
-                        elif sk not in station_queue:
-                            station_queue.append(sk)
-                item_meta[wid]['track_parts'] = loc
-                individual_queue.append(wid)
-                module_groups[f'{pak_name}::{mod_name}'].append(wid)
-                continue
-
+                    if atom in package_terms.get(pak_name, ()):
+                        station_paks[sk] = pak_name
+                    verified = None if is_forced else _lookup_verified_station(
+                        atom, region, pak_name, tiered_dicts, curated_overrides, rules,
+                    )
+                    if verified:
+                        locked_stations[sk] = verified
+                        reused_stations.pop(sk, None)
+                    elif sk not in station_tm:
+                        station_queue.append(sk)
             individual_queue.append(wid)
             module_groups[f'{pak_name}::{mod_name}'].append(wid)
 
@@ -709,6 +719,7 @@ def build_work_plan(
         'locked_stations': locked_stations,
         'station_texts': station_texts,
         'station_regions': station_regions,
+        'station_paks': station_paks,
         'station_queue': station_queue,
         'individual_queue': individual_queue,
         'item_meta': item_meta,
