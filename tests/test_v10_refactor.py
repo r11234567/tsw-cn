@@ -1552,7 +1552,7 @@ class TestV10Round4ProductionHardening(unittest.TestCase):
             finally:
                 stop.set()
 
-    def test_r4_06_wave_rolling_context_and_module_reset(self):
+    def test_r4_06_serial_rolling_context_with_multiple_workers(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             wf, _ = self._make_wf(
@@ -1562,7 +1562,8 @@ class TestV10Round4ProductionHardening(unittest.TestCase):
                     ('UI/1', 'Close the passenger doors', 'objective', ''),
                     ('UI/2', 'Wait for passengers', 'objective', ''),
                 ],
-                batch_rows=1, max_workers=1,
+                batch_rows=1, max_workers=4,
+                mutate=lambda meta, *_: meta.update(audit_force_items=[]),
             )
             seen = []
             wf.main_client = self._mock_cli(lambda rs: (seen.append([r.get('recent_module_translations') for r in rs]), ['请操作车门' for _ in rs])[1])

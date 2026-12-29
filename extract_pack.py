@@ -742,15 +742,19 @@ def main(argv=None):
                 rec['scopes'].append(scope)
             if pak_name not in rec['paks']:
                 rec['paks'].append(pak_name)
-        if slot_tag and is_ambiguous_short_control(source):
+        if slot_tag:
             sc_key = f'{pak_name}::{slot_tag}'
             sc_map = rec.setdefault('slot_ctx', {})
             clean_de = german if german and german != source else ''
             existing_sc = sc_map.get(sc_key)
             if existing_sc is None:
-                sc_map[sc_key] = {'de': clean_de, 'neighbors': list(neighbors or ())}
+                sc_map[sc_key] = {'de': clean_de, 'role': role, 'seq': seq, 'ns': ns}
+                if neighbors:
+                    sc_map[sc_key]['neighbors'] = list(neighbors)
             else:
-                if not existing_sc.get('de') and clean_de:
+                if existing_sc.get('de') and clean_de and existing_sc['de'] != clean_de:
+                    existing_sc.update(de='', de_conflict=True)
+                elif not existing_sc.get('de') and clean_de and not existing_sc.get('de_conflict'):
                     existing_sc['de'] = clean_de
                 if not existing_sc.get('neighbors') and neighbors:
                     existing_sc['neighbors'] = list(neighbors)
@@ -1014,7 +1018,7 @@ def main(argv=None):
                 m_name, m_ord = (m_info[0], m_info[1]) if m_info else ('', None)
                 is_audit_ret = (pak_name, slot, key) in audit_retranslate_exact
                 fixed = exact_fixes.get((slot, key))
-                fix_tags = (rules_engine.fixed_review_tags(source, rules_engine.normalize_post(fixed, pak_name))
+                fix_tags = (rules_engine.fixed_review_tags(source, rules_engine.normalize_post(fixed, pak_name, source=source))
                             if fixed is not None else [])
                 if is_overhaul or is_audit_ret or fix_tags:
                     if not is_translatable(source):
@@ -1068,7 +1072,7 @@ def main(argv=None):
                             counts['official_untrusted'] += 1
                             counts['pending'] += 1
                     else:
-                        oz_norm = rules_engine.normalize_post(oz[1], pak_name)
+                        oz_norm = rules_engine.normalize_post(oz[1], pak_name, source=source)
                         p1_bad = (rules_engine.check_p1_tags(source, oz_norm, stage='extract_official')
                                   if is_trusted_ref or kick_official_p1 else [])
                         bad_tags = list(dict.fromkeys(p1_bad + rules_engine.fixed_review_tags(source, oz_norm)))
@@ -1390,7 +1394,7 @@ def main(argv=None):
                     matched = oz is not None and oz[0] == h
                     bad_tags = []
                     if matched:
-                        normalized = rules_engine.normalize_post(oz[1], mod_name)
+                        normalized = rules_engine.normalize_post(oz[1], mod_name, source=source)
                         for candidate in dict.fromkeys((oz[1], normalized)):
                             bad_tags.extend(rules_engine.fixed_review_tags(source, candidate))
                             bad_tags.extend(rules_engine.check_p1_tags(source, candidate, stage='extract_official'))

@@ -65,12 +65,14 @@ class WorkflowConfig:
     allow_partial: bool = False
     separate_overhaul_pak: bool | None = None
     release_prefix: str = 'v10-run'
-    batch_rows: int = 40
+    batch_rows: int = 24
     max_batch_chars: int = 3800
     review_batch_rows: int = 10
     arbiter_batch_rows: int = 4
     polish_batch_rows: int = 4
-    rolling_window: int = 6
+    rolling_window: int = 4
+    context_tokens: int = 8192
+    token_counter: Callable[[str], int] | None = None
     max_workers: int = 1
     review_max_workers: int | None = None
     stall_timeout_sec: float = 900.0
@@ -387,6 +389,7 @@ class TranslationWorkflow:
                 batch_rows=self.cfg.batch_rows,
                 max_batch_chars=self.cfg.max_batch_chars,
                 rolling_window=self.cfg.rolling_window,
+                context_tokens=self.cfg.context_tokens, token_counter=self.cfg.token_counter,
                 max_workers=self.active_max_workers,
                 watchdog=wd,
             )

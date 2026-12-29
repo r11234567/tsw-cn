@@ -151,6 +151,23 @@ _ZH_MISTRANSLATED_CLASS_RE = re.compile(
     r'|车型\s*(?P<model>\d{2,3}(?:/\d+)?)(?!\d)', re.I,
 )
 _NON_UK_CLASS_NUMS = {'750', '843', '043'}
+_STEAM_CONTROL = re.compile(r'\bregulator\b', re.I)
+_THROTTLE_CONTROL = re.compile(r'\bthrottle\b|^(?:T Max|ApplyMoreThrottle)$', re.I)
+_BRAKE_SERVICE = re.compile(r'\bservice\s*(?:\{(?:service|%)\}|30\s*%)', re.I)
+_SEMANTIC_SUBS = {
+    **{key: _THROTTLE_CONTROL for key in ('节流阀', '节流阀手柄', '动力阀', '已使用动力阀', '将动力阀调至',
+                                           '提高加速', '减小加速')},
+    **{key: _BRAKE_SERVICE for key in ('服务 {%}', '运输服务{Service}', '“Service 30%”',
+                                       '“运输服务 30%”', '”运输服务 30%"')},
+    '接线盒': re.compile(r'^junction$', re.I),
+    '更换目的地': re.compile(r'^change ends$', re.I),
+    '转轨': re.compile(r'^shunt$', re.I),
+    'ATP 转轨': re.compile(r'^ATP shunt$', re.I),
+    '使用': re.compile(r'^apply(?:ing)?$', re.I),
+    '跑步': re.compile(r'^running$', re.I),
+    '全面服务': re.compile(r'\bfull service\b', re.I),
+    '最大档位': re.compile(r'\b(?:full service|max(?:imum)? brake)\b', re.I),
+}
 
 
 def _class_number_mistranslated(source: str, zh: str) -> bool:
@@ -373,6 +390,11 @@ def _op_regex_pair(rule: dict[str, Any], ctx: dict[str, Any]) -> bool:
     # A line may contain two actions or labels. Restrict these matches to
     # the offending phrase, including during generation and final QA.
     rid = rule.get('id')
+    if (rid in ('domain_bad_074', 'policy_reject_010')
+            and re.search(r'\bregulator\b', src, re.I) and zh.count('节流阀') == 1
+            and re.search(r'牵引手柄|动力阀', zh)):
+        # A steam tutorial can explicitly contrast the two controls.
+        return False
     if rid == 'domain_bad_111' and re.search(r'\b(?:hand)?brakes?\b', src, re.I):
         return bool(re.search(r'缓解(?:了|所有|左侧|右侧|两侧|乘客|列车|的|本侧|\s)*车?门|车?门(?:已|被|的|\s)*缓解', zh))
     if rid == 'domain_bad_008' and re.search(r'[\[［]\s*(?:载客|满员)\s*[\]］]', zh):
@@ -489,7 +511,7 @@ def _op_legacy_sanitize(rule: dict[str, Any], ctx: dict[str, Any]) -> bool:
     old_zh, new_zh = ctx.get('old_zh', ''), ctx.get('new_zh', '')
     if not engine or not old_zh or not new_zh:
         return False
-    return engine.normalize_post(old_zh, ctx.get('pak_name', '')).strip() == new_zh.strip()
+    return engine.normalize_post(old_zh, ctx.get('pak_name', ''), source=ctx.get('source', '')).strip() == new_zh.strip()
 
 
 def _op_token_restore(rule: dict[str, Any], ctx: dict[str, Any]) -> bool:
@@ -971,6 +993,10 @@ class RulesEngine:
         issues: list[str] = []
         if not isinstance(target, str) or not target.strip() or target.strip() == 'TBT':
             return ['untranslated']
+        if _STEAM_CONTROL.search(source) and '牵引手柄' in target and not _THROTTLE_CONTROL.search(source):
+            issues.append('check_regulator_not_throttle')
+        if target.strip() == '转轨' and re.search(r'\bhead shunt\b', source, re.I):
+            issues.append('check_head_shunt')
         t_stripped, s_stripped = target.strip(), source.strip()
         unchanged = t_stripped == s_stripped
         has_han = bool(HAN.search(t_stripped))
@@ -1273,15 +1299,31 @@ class RulesEngine:
                 return 'allow_direct', rule['id']
         return ('stage_proposal', 'semantic_rewrite_staged') if stage_semantic else ('allow_direct', 'semantic_rewrite_direct')
 
-    def normalize_post(self, text: str, pak_name: str = '') -> str:
+    def normalize_post(self, text: str, pak_name: str = '', *, source: str | None = None,
+                       trace: list[str] | None = None) -> str:
         if not isinstance(text, str) or not text:
             return text
         s = text.replace('\u00a0', ' ')
         stripped = s.strip()
         lead = s[:len(s) - len(s.lstrip())]
         trail = s[len(s.rstrip()):] if len(s) != len(s.rstrip()) else ''
+
+        def apply_term(old: str, new: str) -> str:
+            # Source-less legacy callers retain the old behavior. In production
+            # an unavailable original is explicitly passed as an empty string.
+            if source is not None:
+                condition = _SEMANTIC_SUBS.get(old)
+                if condition and (not condition.search(source.strip()) or
+                                  ('节流阀' in old and _STEAM_CONTROL.search(source))):
+                    if trace is not None:
+                        trace.append('skipped:' + old)
+                    return old
+            if trace is not None and old != new:
+                trace.append(old)
+            return new
+
         if stripped in self._global_exact:
-            return f'{lead}{self._global_exact[stripped]}{trail}'
+            return lead + apply_term(stripped, self._global_exact[stripped]) + trail
         if not HAN.search(s):
             return text
         m_notch = _GWRHST_NOTCH_RE.match(stripped)
@@ -1289,14 +1331,14 @@ class RulesEngine:
             return f'{lead}{m_notch.group(1)}档位 {m_notch.group(2)}{trail}'
         if 'br204' in (pak_name or '').lower():
             if stripped in self._br204_exact:
-                return f'{lead}{self._br204_exact[stripped]}{trail}'
+                return lead + apply_term(stripped, self._br204_exact[stripped]) + trail
             if self._br204_re is not None:
-                s = self._br204_re.sub(lambda m: self._br204_map[m.group(0)], s)
+                s = self._br204_re.sub(lambda m: apply_term(m[0], self._br204_map[m[0]]), s)
                 stripped = s.strip()
         if stripped.startswith('入口 - '):
             s = f'{lead}地图边界 - {stripped[5:]}{trail}'
         if self._global_re is not None:
-            s = self._global_re.sub(lambda m: self._global_map[m.group(0)], s)
+            s = self._global_re.sub(lambda m: apply_term(m[0], self._global_map[m[0]]), s)
         if len(stripped) <= 55 and '。' not in stripped and '，' not in stripped:
             for old, new in self._route_title_subs:
                 if old in s:

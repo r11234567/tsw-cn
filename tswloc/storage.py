@@ -595,6 +595,11 @@ class RunStorage:
         with self._lock:
             _atomic_write_csv(self.fallback_csv_path, ['scope', 'pak', 'slot', 'key', 'hash', 'source', 'zh'], rows)
 
+    def write_normalization_report(self, rows: list[dict[str, Any]]) -> None:
+        with self._lock:
+            _atomic_write_csv(self.run_output_dir / 'normalization.csv',
+                              ['pak', 'slot', 'key', 'source', 'before', 'after', 'rules'], rows)
+
     def write_review_report_csv(self, rows: list[dict[str, Any]]) -> None:
         with self._lock:
             _atomic_write_csv(self.review_report_csv_path, ['pak', 'slot', 'key', 'issues', 'source', 'zh'], rows)

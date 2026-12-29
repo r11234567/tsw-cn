@@ -106,6 +106,7 @@ CFG = WorkflowConfig(
     max_recoveries=UNATTENDED_MAX_RECOVERIES,
     stubborn_fallback_max=UNATTENDED_STUBBORN_FALLBACK_MAX,
     max_workers=_FORCED_SLOTS,
+    context_tokens=GPU_PROFILE['ctx_per_slot'],
     review_max_workers=GPU_PROFILE['review_slots'],
     release_prefix=UNATTENDED_RELEASE_PREFIX,
 )

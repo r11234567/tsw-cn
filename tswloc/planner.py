@@ -7,6 +7,7 @@ from __future__ import annotations
 import csv
 import re
 from collections import Counter, defaultdict
+from pathlib import PurePosixPath
 from typing import Any
 
 from .rules_engine import RulesEngine
@@ -290,6 +291,50 @@ def _rail_hints(storage, references):
     return by_region
 
 
+def _occurrence_index(dlc_tables, mod_tables, selected):
+    """Recover local grouping/order even from older, SID-deduplicated ZIPs."""
+    index = defaultdict(dict)
+
+    def add(pak, slot, entries, modules):
+        stem = PurePosixPath(slot.replace('\\', '/')).stem
+        for pos, row in enumerate(entries):
+            if len(row) < 4 or row[3] not in selected:
+                continue
+            key, sid = row[0], row[3]
+            here = index[pak, sid].setdefault(stem, {'seq': pos, 'modules': {}})
+            info = modules.get(key)
+            if info and len(info) >= 2 and info[0]:
+                here['modules'].setdefault(info[0], info[1])
+
+    for slot, table in dlc_tables.items():
+        add(table.get('pak', ''), slot, table.get('entries', ()), table.get('key_modules') or {})
+    for pak, obj in (mod_tables.get('mods') or {}).items():
+        for slot, rows in (obj.get('native_tables') or {}).items():
+            add(pak, slot, rows, {})
+    return index
+
+
+def valid_station(source: str, record: dict, rules: RulesEngine | None) -> bool:
+    """Use identical admission criteria for checkpoints, imports and new stations."""
+    zh = record.get('zh')
+    if (not source or record.get('s') != source or not isinstance(zh, str)
+            or not HAN.search(zh) or not is_valid_translation(source, zh)):
+        return False
+    return not rules or not (
+        rules.hard_rejection_reasons(source, zh, mode='station')
+        or rules.fixed_review_tags(source, zh)
+        or rules.check_p1(source, zh, stage='translate_hard')
+        or rules.check_p1(source, zh, stage='pack_gate')
+    )
+
+
+def station_provenance(meta: dict) -> dict:
+    if 'station_dependencies' not in meta:
+        return {}
+    return {key: meta[key] for key in ('station_keys', 'station_dependencies', 'station_draft')
+            if key in meta}
+
+
 def model_context(meta: dict[str, Any], match_terms_for=None) -> dict[str, Any]:
     """Keep preview, translation and editorial passes on the same scoped evidence."""
     pak, region = meta['pak'], meta.get('region', '')
@@ -302,6 +347,13 @@ def model_context(meta: dict[str, Any], match_terms_for=None) -> dict[str, Any]:
         terms = match_terms_for(meta['source'], region, pak)
         if terms:
             context['terms'] = terms
+    if meta.get('station_dependencies'):
+        context['station_terms'] = {atom: meta['station_dependencies'][key]
+                                    for atom, key in meta['station_keys'].items()}
+    if meta.get('station_draft'):
+        context['station_draft'] = meta['station_draft']
+    if meta.get('module') and meta['module'] != 'default':
+        context['module'] = meta['module']
     return context
 
 
@@ -348,6 +400,7 @@ def build_work_plan(
     if scope != 'all' or canary_paks or pilot_paks or exclude_dlc_paks or exclude_mod_paks:
         _, all_owners, _ = _collect_selected_sids(strings, dlc_tables, mod_tables, scope='all')
     ai_tm = storage.load_ai_tm(reuse_all_runs=reuse_all_runs)
+    pending_edits = storage.pending_arbitrations()
     station_tm = storage.load_station_tm(reuse_all_runs=reuse_all_runs)
     # Recompute dictionary locks from the current input. A saved lock is
     # not an independent human/model translation and might now be out of scope.
@@ -377,6 +430,7 @@ def build_work_plan(
     reused = {}
     reused_stations = {}
     locked_stations: dict[str, str] = {}
+    checked_stations: set[str] = set()
     station_texts: dict[str, str] = {}
     station_regions: dict[str, str] = {}
     station_queue: list[str] = []
@@ -428,6 +482,7 @@ def build_work_plan(
             return True
         return bool(rules and rules.is_valid_non_han_override(source, val))
 
+    occurrences = _occurrence_index(dlc_tables, mod_tables, selected_sids)
     source_bytes = 0
     for sid in sorted(selected_sids):
         rec = strings[sid]
@@ -444,14 +499,27 @@ def build_work_plan(
         is_ambig_short = is_ambiguous_short_control(src, stopwords)
         isolate_pak = role == 'cab_ui' or is_ambig_short or needs_context_isolated_tm(src) or (is_polysemous_ctx_term(src) and len(src.split()) <= 2)
         slot_ctx_all = rec.get('slot_ctx') if isinstance(rec.get('slot_ctx'), dict) else {}
+        owners = all_owners.get(sid) or set(paks)
+        by_pak = defaultdict(dict)
+        for key, data in slot_ctx_all.items():
+            if isinstance(data, dict) and '::' in key:
+                pk, stem = key.split('::', 1)
+                by_pak[pk][stem] = data
+        if len({v.get('de') for slots in by_pak.values() for v in slots.values() if v.get('de')}) > 1:
+            isolate_pak = True
+        if len({v.get('role') for slots in by_pak.values() for v in slots.values() if v.get('role')}) > 1:
+            isolate_pak = True
+        vehicles = {mod for pk in owners for occ in occurrences.get((pk, sid), {}).values()
+                    for mod in occ['modules'] if mod.startswith('Vehicle:')}
+        if len(vehicles) > 1 and not isolate_pak:
+            isolate_pak = True
 
         def _expand_slot_specs(pk: str, base_wid: str, base_tm_key: str, base_paks: list[str], scope_kind: str) -> list[tuple[str, str, list[str], str, str, dict[str, Any]]]:
-            if not slot_ctx_all or not is_ambig_short:
+            if not slot_ctx_all:
                 return [(base_wid, base_tm_key, base_paks, scope_kind, '', {})]
-            prefix = f'{pk}::'
-            pk_slots = {k[len(prefix):]: v for k, v in slot_ctx_all.items() if k.startswith(prefix) and isinstance(v, dict)}
+            pk_slots = by_pak[pk]
             distinct_de = {str(v.get('de') or '').strip() for v in pk_slots.values() if str(v.get('de') or '').strip()}
-            if len(distinct_de) >= 2:
+            if len(distinct_de) >= 2 or len({v.get('role') for v in pk_slots.values()}) > 1:
                 out_specs = []
                 for s_stem in sorted(pk_slots):
                     out_specs.append((f'{pk}@{s_stem}::{sid}', f'{pk}@{s_stem}::{sid}', [pk], 'slot', s_stem, pk_slots[s_stem]))
@@ -460,11 +528,13 @@ def build_work_plan(
                 only_stem, only_ctx = next(iter(pk_slots.items()))
                 return [(base_wid, base_tm_key, base_paks, scope_kind, '', only_ctx)]
             # Prefer a single occurrence with both clues. Never splice slots.
-            hint_ctx = max(pk_slots.values(), default={},
-                           key=lambda v: (bool(v.get('de')), bool(v.get('neighbors'))))
+            indexed = occurrences.get((pk, sid), {})
+            best = max(pk_slots, key=lambda k: (bool(indexed.get(k, {}).get('modules')),
+                                                bool(pk_slots[k].get('de')), bool(pk_slots[k].get('neighbors'))),
+                       default='')
+            hint_ctx = pk_slots.get(best, {})
             return [(base_wid, base_tm_key, base_paks, scope_kind, '', hint_ctx)]
 
-        owners = all_owners.get(sid) or set(paks)
         svc = decompose_service(src)
         loc = None if svc else decompose_location_track(src)
         stations = (svc['origin'], svc['destination']) if svc else tuple((loc or {}).get('places', ()))
@@ -518,7 +588,22 @@ def build_work_plan(
         is_mod_item = 'mod' in (rec.get('scopes') or ())
         for wid, tm_key, target_paks, scope_kind, slot_stem_scope, extra_slot_ctx in work_specs:
             pak_name = target_paks[0]
-            region, ctx_domain, ctx_label = infer_pak_region_context(target_paks, ns, routes_countries)
+            slots = occurrences.get((pak_name, sid), {})
+            stem = slot_stem_scope or next((k for k, v in by_pak[pak_name].items()
+                                            if v is extra_slot_ctx and k in slots), '')
+            if not stem and slots:
+                stem = min(slots, key=lambda k: (not slots[k]['modules'], k))
+            occ = slots.get(stem, {})
+            local = extra_slot_ctx or by_pak[pak_name].get(stem, {})
+            modules = occ.get('modules', {})
+            fallback_mod = mod_name if len(owners) == 1 else 'default'
+            module = next(iter(modules), (stem if len(owners) > 1 and stem else fallback_mod))
+            order = modules.get(module, local.get('seq') if local.get('seq') is not None else occ.get('seq', seq))
+            local_ns = local.get('ns', ns if len(owners) == 1 else '')
+            role_here = local.get('role') or role
+            if role_here == 'lore' and role == 'objective':
+                role_here = 'objective'
+            region, ctx_domain, ctx_label = infer_pak_region_context(target_paks, local_ns, routes_countries)
             mandatory_keys = sorted(
                 (f'{pk}@{slot_stem_scope}::{sid}' if slot_stem_scope else f'{pk}::{sid}')
                 for pk in target_paks
@@ -531,12 +616,14 @@ def build_work_plan(
             if (pak_name, sid) in audit_hints:
                 # Keep extraction evidence distinct from a failed model retry's prev_bad.
                 refs['audit_force_meta'] = audit_hints[pak_name, sid]
-            german = str(extra_slot_ctx.get('de') or '').strip() if extra_slot_ctx else ''
-            if not german and not (is_ambig_short and slot_ctx_all):
+            german = str(local.get('de') or '').strip()
+            if not german and not slot_ctx_all:
                 german = str(rec.get('de') or '').strip()
+                if german and len(owners) > 1:
+                    refs['ref_scope'] = 'shared'
             if german and german != src.strip():
                 refs['ref'] = german
-            neighbors = extra_slot_ctx.get('neighbors')
+            neighbors = local.get('neighbors')
             if not slot_ctx_all and len(owners) == 1:
                 neighbors = rec.get('neighbors')
             if isinstance(neighbors, list):
@@ -554,16 +641,19 @@ def build_work_plan(
             low_station = False
             for station, station_key in station_keys.items():
                 record = station_tm.get(station_key)
-                if record and record.get('run') != storage.run_tag:
-                    zh = record.get('zh') or ''
-                    if (record.get('s') != station or not HAN.search(zh)
-                            or (rules and rules.hard_rejection_reasons(station, zh, mode='station'))
-                            or (rules and rules.check_p1(station, zh, stage='translate_hard'))):
-                        del station_tm[station_key]
+                if station_key not in checked_stations:
+                    checked_stations.add(station_key)
+                    verified = None if is_forced else _lookup_verified_station(
+                        station, region, pak_name, tiered_dicts, curated_overrides, rules,
+                    )
+                    if verified and valid_station(station, {'s': station, 'zh': verified}, rules):
+                        locked_stations[station_key] = verified
+                    if station_key in locked_stations or (record and not valid_station(station, record, rules)):
+                        station_tm.pop(station_key, None)
                         record = None
-                    else:
+                    elif record and record.get('run') != storage.run_tag:
                         reused_stations[station_key] = {
-                            'k': station_key, 's': station, 'zh': zh, 'region': region, 'reused_from': record['run'],
+                            'k': station_key, 's': station, 'zh': record['zh'], 'region': region, 'reused_from': record['run'],
                         }
                 if record and assess_station_confidence(station, record.get('zh', ''))[0] == 'low':
                     low_station = True
@@ -580,9 +670,12 @@ def build_work_plan(
                 'region': region,
                 'ctx_domain': ctx_domain,
                 'ctx_label': ctx_label,
-                'role': role,
-                'module': mod_name,
-                'seq': seq,
+                'role': role_here,
+                'module': module,
+                'context_ambiguous': (len(modules) > 1 or bool(local.get('de_conflict'))
+                                      or (not modules and bool(slot_stem_scope))
+                                      or (len(slots) > 1 and not slot_stem_scope)),
+                'seq': order,
                 'is_audit_force': is_forced,
                 'mandatory_keys': mandatory_keys,
                 'source': src,
@@ -593,7 +686,7 @@ def build_work_plan(
                 # Review the same final form the packer will emit, including
                 # cached translations with legacy half-width punctuation.
                 if is_forced and rules and layer_name not in ('literal', 'manual_override'):
-                    zh_val = rules.normalize_post(normalize_zh_punctuation(src, zh_val), pak_name)
+                    zh_val = rules.normalize_post(normalize_zh_punctuation(src, zh_val), pak_name, source=src)
                 resolved_layers[wid] = (layer_name, zh_val)
                 if slot_stem_scope:
                     resolved_slot_scoped[(pak_name, slot_stem_scope, sid)] = zh_val
@@ -625,9 +718,37 @@ def build_work_plan(
 
             # 2. Current-run AI TM (preserves critic/arbiter revisions across plan()/pack() restarts)
             tm_rec = ai_tm.get(tm_key) or (None if isolate_tm else ai_tm.get(sid))
-            if tm_rec and tm_rec.get('layer') in ('station_assembled', 'track_assembled'):
-                if (is_forced or scoped_atoms.intersection(stations)) and tm_rec.get('station_keys') != station_keys:
+            if (tm_rec and tm_rec.get('layer') == 'ai_llm'
+                    and (tm_rec.get('role', role_here) != role_here
+                         or (tm_rec.get('pak') == pak_name and tm_rec.get('mod', module) != module))):
+                # Old unreviewed completions may have been conditioned on another
+                # vehicle or role. Do not discard reviewed edits or manual overrides.
+                if tm_key not in pending_edits:
                     tm_rec = None
+            if tm_rec and (tm_rec.get('layer') in ('station_assembled', 'track_assembled')
+                           or 'station_dependencies' in tm_rec
+                           or (stations and tm_rec.get('layer') in ('ai_review_direct', 'ai_review_arbiter', 'long_prose_polish'))
+                           or (stations and tm_rec.get('layer') == 'ai_tm' and tm_rec.get('reused_from'))):
+                deps = {sk: locked_stations.get(sk) or station_tm.get(sk, {}).get('zh')
+                        for sk in station_keys.values()}
+                stale = (tm_rec.get('station_keys') != station_keys or not all(deps.values())
+                         or tm_rec.get('station_dependencies') != deps)
+                draft = tm_rec.get('station_draft')
+                if stale and tm_rec.get('layer') in ('ai_review_direct', 'ai_review_arbiter', 'long_prose_polish'):
+                    draft = tm_rec.get('zh')
+                if stale and tm_key in pending_edits:
+                    draft = pending_edits[tm_key].get('new_zh') or draft
+                if draft:
+                    # A human override already won above. Keep an editorial revision
+                    # as evidence and require review of the newly assembled candidate.
+                    is_forced = True
+                    mandatory_keys = [f'{pk}@{slot_stem_scope}::{sid}' if slot_stem_scope else f'{pk}::{sid}'
+                                      for pk in target_paks]
+                    item_meta[wid].update(station_draft=draft, is_audit_force=True, mandatory_keys=mandatory_keys)
+                if stale:
+                    tm_rec = None
+                else:
+                    item_meta[wid]['station_dependencies'] = deps
             is_historical_tm = bool(tm_rec and tm_rec.get('run') != storage.run_tag)
             if tm_rec:
                 zh_cached = tm_rec.get('zh')
@@ -638,7 +759,7 @@ def build_work_plan(
                 elif rules:
                     # Reject stale data before normalization can hide a bad
                     # mapping. Check the emitted form as well, just as pack does.
-                    final = rules.normalize_post(normalize_zh_punctuation(src, zh_cached), pak_name)
+                    final = rules.normalize_post(normalize_zh_punctuation(src, zh_cached), pak_name, source=src)
                     terms = match_terms_for(src, region, pak_name) if not HAN.search(zh_cached) else None
                     if any(rules.translation_blockers(src, candidate, terms)
                            or rules.check_p1(src, candidate, stage='translate_hard')
@@ -662,7 +783,7 @@ def build_work_plan(
                 and (not is_ambig_short or cur_scope in ('by_pak', 'flat_l3'))
                 and (not (is_forced and refs.get('ref')) or cur_scope in ('by_pak', 'flat_l3'))
             )
-            if cur_allowed:
+            if cur_allowed and not item_meta[wid].get('station_draft'):
                 _record_resolved('curated_override', cur_hit)
                 continue
 
@@ -670,7 +791,8 @@ def build_work_plan(
             if tm_rec and is_historical_tm:
                 cache_hits['reused'] += 1
                 reused[tm_key] = {'k': tm_key, 'sid': sid, 'wid': wid, 's': src, 'zh': zh_cached,
-                                  'pak': pak_name, 'layer': 'ai_tm', 'reused_from': tm_rec['run']}
+                                  'pak': pak_name, 'layer': tm_rec.get('layer') or 'ai_tm',
+                                  **station_provenance(item_meta[wid]), 'reused_from': tm_rec['run']}
                 _record_resolved('ai_tm', zh_cached)
                 continue
 
@@ -683,7 +805,7 @@ def build_work_plan(
                 and (in_l3 or not is_ambig_short)
                 and (in_l3 or not (is_forced and refs.get('ref')))
             )
-            if dict_allowed:
+            if dict_allowed and not item_meta[wid].get('station_draft'):
                 _record_resolved('dict_exact', dict_hit)
                 continue
 
@@ -730,23 +852,17 @@ def build_work_plan(
                     station_regions[sk] = region
                     if atom in package_terms.get(pak_name, ()):
                         station_paks[sk] = pak_name
-                    verified = None if is_forced else _lookup_verified_station(
-                        atom, region, pak_name, tiered_dicts, curated_overrides, rules,
-                    )
-                    if verified:
-                        locked_stations[sk] = verified
-                        reused_stations.pop(sk, None)
-                    elif sk not in station_tm:
+                    if sk not in locked_stations and sk not in station_tm:
                         station_queue.append(sk)
             individual_queue.append(wid)
-            module_groups[f'{pak_name}::{mod_name}'].append(wid)
+            module_groups[f'{pak_name}::{module}'].append(wid)
 
     for gkey in module_groups:
         module_groups[gkey].sort(key=lambda s: (item_meta[s].get('seq') or 0, s))
 
     source_bytes += sum(len(station_texts[k].encode('utf-8')) for k in station_queue)
 
-    merged_station_tm = {k: str(v['zh']) for k, v in station_tm.items() if v.get('zh')}
+    merged_station_tm = {k: v['zh'] for k, v in station_tm.items() if k in checked_stations}
     merged_station_tm.update(locked_stations)
 
     return {
@@ -763,6 +879,7 @@ def build_work_plan(
         'key_edits': key_edits,
         'manual_map': manual_map,
         'station_tm': merged_station_tm,
+        'reuse_all_runs': reuse_all_runs,
         'locked_stations': locked_stations,
         'station_texts': station_texts,
         'station_regions': station_regions,

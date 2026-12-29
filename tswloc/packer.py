@@ -20,6 +20,7 @@ from typing import Any, Callable
 import requests
 
 from .locres import build_locmeta_bytes, read as read_locres, save as save_locres
+from .planner import valid_station
 from .rules_engine import RulesEngine
 from .storage import RunStorage, can_prune_stale
 from .text_utils import HAN, check_table_term_consistency, is_translatable, normalize_zh_punctuation, text_sha16
@@ -220,6 +221,26 @@ def pack_and_archive(
     # The plan already applied scope and slot filters. Partial fallback can
     # cover ordinary text only. Diagnostics never enter the release tree.
     if not diagnostic_only:
+        # An in-memory plan may predate a station correction or a damaged
+        # checkpoint. Never ship assemblies that no longer match the library.
+        stations = storage.load_station_tm(reuse_all_runs=plan.get('reuse_all_runs', False))
+        locks = plan.get('locked_stations', {})
+        checked = {}
+        for wid, meta in plan['item_meta'].items():
+            if wid not in resolved:
+                continue
+            if 'station_dependencies' not in meta:
+                if resolved[wid][0] in ('station_assembled', 'track_assembled') and meta.get('station_keys'):
+                    raise RuntimeError(f'Missing station dependencies: {wid}')
+                continue
+            for name, sk in meta['station_keys'].items():
+                if sk not in checked:
+                    rec = stations.get(sk, {})
+                    checked[sk] = locks.get(sk) or (
+                        rec['zh'] if rec.get('source') != 'locked_dict' and valid_station(name, rec, rules) else None
+                    )
+                if not checked[sk] or meta['station_dependencies'].get(sk) != checked[sk]:
+                    raise RuntimeError(f'Stale station dependency: {wid} / {name}，请重新运行翻译以更新拼装结果')
         pending = storage.pending_arbitrations()
         waiting = [wid for wid, meta in plan['item_meta'].items() if meta['tm_key'] in pending]
         if waiting:
@@ -234,6 +255,15 @@ def pack_and_archive(
     p1_blockers: list[dict[str, Any]] = []
     release_blocked = False
     review_rows: list[dict[str, Any]] = []
+    normalization_rows = []
+
+    def normalize(value, source, pak, slot, key):
+        trace = []
+        result = rules.normalize_post(value, pak, source=source, trace=trace)
+        if trace:
+            normalization_rows.append({'pak': pak, 'slot': slot, 'key': key, 'source': source,
+                                       'before': value, 'after': result, 'rules': '|'.join(trace)})
+        return result
     missing_rows: list[dict[str, Any]] = []
     qa_counts: Counter[str] = Counter()
     table_qa_rows: dict[tuple[str, str], list[tuple[str, str, str]]] = defaultdict(list)
@@ -284,7 +314,7 @@ def pack_and_archive(
         key, h, literal_zh, sid = entry[0], int(entry[1]), entry[2], entry[3]
         fixed_src = str(entry[4]) if len(entry) >= 5 and entry[4] else ''
         if sid is None:
-            zh = rules.normalize_post(str(literal_zh if literal_zh is not None else fixed_src), pak_name)
+            zh = normalize(str(literal_zh if literal_zh is not None else fixed_src), fixed_src, pak_name, slot, key)
             _record_p1(pak_name, slot, key, fixed_src, zh, fixed=True)
             return key, h, fixed_src, zh
         src = str(strings[sid]['s'])
@@ -304,7 +334,7 @@ def pack_and_archive(
             if cand is None and sid not in isolated_sids and sid in resolved:
                 cand = resolved[sid][1]
             raw = None if cand is None else str(cand)
-            zh = None if raw is None else rules.normalize_post(normalize_zh_punctuation(src, raw), pak_name)
+            zh = None if raw is None else normalize(normalize_zh_punctuation(src, raw), src, pak_name, slot, key)
         if expected and not diagnostic_only and (zh is None or text_sha16(zh.strip(' ')) != expected['zh_hash']):
             raise RuntimeError(f'Final translation differs from reviewed text: {pak_name}/{slot}/{key}')
         if zh is not None:
@@ -427,7 +457,7 @@ def pack_and_archive(
             host_entries = dict(mod_zh_entries)
             host_pak = str(host_dlc.get('pak') or '')
             for item in host_dlc.get('base_entries') or ():
-                host_entries[item[0]] = (int(item[1]), rules.normalize_post(str(item[2]), host_pak))
+                host_entries[item[0]] = (int(item[1]), normalize(str(item[2]), '', host_pak, '', item[0]))
             mod_resources[host_slot] = host_entries
         elif mod_zh_entries:
             mod_resources[MOD_LOCRES_ZH] = mod_zh_entries
@@ -454,6 +484,7 @@ def pack_and_archive(
             if len(review_rows) < 5000:
                 review_rows.append({'pak': t_pak, **warn})
     storage.write_review_report_csv(review_rows)
+    storage.write_normalization_report(normalization_rows)
 
     if p1_blockers:
         storage.write_p1_blockers_csv(p1_blockers)

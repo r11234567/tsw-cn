@@ -4,12 +4,13 @@ Layer 4 (L4): may import only L1-L3 (`kb_loader`, `text_utils`, `rules_engine`, 
 """
 from __future__ import annotations
 
+import json
 from collections import deque
-from typing import Any
+from typing import Any, Callable
 
 from .dossier import format_dossier_block, load_dossier
 from .kb_loader import KnowledgeBase
-from .planner import model_context
+from .planner import model_context, station_provenance, valid_station
 from .llm_client import OpenAICompatClient, StallWatchdog, run_parallel_batches, translate_with_bisect
 from .rules_engine import RulesEngine
 from .storage import RunStorage
@@ -51,7 +52,7 @@ def run_stage1_stations(
     rules: RulesEngine,
     storage: RunStorage,
     client: OpenAICompatClient,
-    batch_rows: int = 20,
+    batch_rows: int = 16,
     max_workers: int = 1,
     watchdog: StallWatchdog | None = None,
     reuse_all_runs: bool = False,
@@ -59,13 +60,17 @@ def run_stage1_stations(
     """Translate unique station atoms (with optional concurrency & watchdog), audit confidence, persist CSV."""
     station_zh: dict[str, str] = {k: str(v) for k, v in (plan.get('station_tm') or {}).items() if v}
     locked_stations: dict[str, str] = {k: str(v) for k, v in (plan.get('locked_stations') or {}).items() if v}
-    # The planner already screened historical stations. Only refresh new
-    # current-run checkpoints here when repeating a previously built plan.
-    existing = storage.load_station_tm(reuse_all_runs=reuse_all_runs and 'station_tm' not in plan)
-    for k, v in existing.items():
-        if v.get('zh') and k not in locked_stations and v.get('source') != 'locked_dict':
-            station_zh[k] = str(v['zh'])
     station_texts: dict[str, str] = plan.get('station_texts') or {}
+    existing = storage.load_station_tm(reuse_all_runs=reuse_all_runs and 'station_tm' not in plan)
+    for k, src in station_texts.items():
+        if k in locked_stations:
+            station_zh[k] = locked_stations[k]
+            continue
+        rec = existing.get(k, {'s': src, 'zh': station_zh.get(k)})
+        if rec.get('source') != 'locked_dict' and valid_station(src, rec, rules):
+            station_zh[k] = rec['zh']
+        else:
+            station_zh.pop(k, None)
     station_regions: dict[str, str] = plan.get('station_regions') or {}
     station_paks: dict[str, str] = plan.get('station_paks') or {}
     station_owners = plan.get('station_owners') or {}
@@ -77,7 +82,8 @@ def run_stage1_stations(
     ]
     if locked_to_save:
         storage.append_station_tm(locked_to_save)
-    queue: list[str] = [sk for sk in plan.get('station_queue', ()) if sk not in station_zh]
+    queue = [sk for sk in dict.fromkeys([*plan.get('station_queue', ()), *station_texts])
+             if sk not in station_zh]
     audit_rows: list[dict[str, Any]] = []
 
     if queue:
@@ -85,11 +91,11 @@ def run_stage1_stations(
         chunks = [queue[i:i + max(1, batch_rows)] for i in range(0, len(queue), max(1, batch_rows))]
 
         def _val(row: dict[str, Any], zh: str) -> list[str]:
-            if not zh or not HAN.search(zh):
-                return ['missing_han']
-            bad = rules.hard_rejection_reasons(row['src'], zh, mode='station')
-            p1 = [h.rule_id for h in rules.check_p1(row['src'], zh, stage='translate_hard')]
-            return list(dict.fromkeys(bad + p1))
+            src = row['src']
+            for candidate in (zh, rules.normalize_post(zh.strip(), source=src)):
+                if not valid_station(src, {'s': src, 'zh': candidate}, rules):
+                    return rules.hard_rejection_reasons(src, candidate, mode='station') or ['invalid_station']
+            return []
 
         def _work(chunk: list[str]):
             rows = []
@@ -115,7 +121,7 @@ def run_stage1_stations(
             accepted, failed = result
             to_save = []
             for sk, zh in accepted.items():
-                zh_clean = rules.normalize_post(zh.strip())
+                zh_clean = rules.normalize_post(zh.strip(), source=station_texts[sk])
                 station_zh[sk] = zh_clean
                 to_save.append({'k': sk, 's': station_texts[sk], 'zh': zh_clean, 'region': station_regions.get(sk, 'global')})
             for f in failed:
@@ -188,7 +194,7 @@ def run_preview(
         src = item_meta[sid]['source']
         raw = merged_acc.get(sid, '')
         zh = _restore_candidate(src, raw, saved_maps.get(sid, [])) or raw
-        zh = rules.normalize_post(restore_line_endings(src, normalize_zh_punctuation(src, zh)), item_meta[sid]['pak'])
+        zh = rules.normalize_post(restore_line_endings(src, normalize_zh_punctuation(src, zh)), item_meta[sid]['pak'], source=src)
         out.append({'sid': sid, 'pak': item_meta[sid]['pak'], 'role': item_meta[sid]['role'], 'source': src, 'zh': zh})
     return out
 
@@ -203,194 +209,250 @@ def run_stage2_translate(
     station_zh: dict[str, str] | None = None,
     dossiers: dict[str, dict[str, Any]] | None = None,
     dossier_enabled: bool = False,
-    batch_rows: int = 40,
+    batch_rows: int = 24,
     max_batch_chars: int = 3800,
-    rolling_window: int = 6,
+    rolling_window: int = 4,
+    context_tokens: int = 8192,
+    token_counter: Callable[[str], int] | None = None,
     max_workers: int = 1,
     watchdog: StallWatchdog | None = None,
 ) -> dict[str, Any]:
-    """Context-first per-module translation with wave-based rolling context, isolated work IDs & watchdog."""
-    st_map = station_zh or {}
+    """Context-first per-module translation with serial role context, isolated work IDs & watchdog."""
+    st_map = station_zh if station_zh is not None else plan.get('station_tm', {})
     dossiers_map = dict(dossiers or {})
     use_dossiers = dossier_enabled
     resolved = dict(plan.get('resolved_layers') or {})
     resolved_scoped: dict[tuple[str, str], str] = dict(plan.get('resolved_scoped') or {})
     resolved_slot_scoped: dict[tuple[str, str, str], str] = dict(plan.get('resolved_slot_scoped') or {})
     item_meta: dict[str, dict[str, Any]] = plan.get('item_meta') or {}
-    module_groups: dict[str, list[str]] = plan.get('module_groups') or {}
+    module_groups = {k: list(ids) for k, ids in (plan.get('module_groups') or {}).items()}
     match_terms_for = plan.get('match_terms_for')
 
     translated_count = 0
     failed_items: list[dict[str, Any]] = []
     assembled_count = 0
-    last_pak = ''
+    # One serial stream per module. Advance it only after persisting the
+    # previous reply. Independent modules occupy the other GPU slots.
+    streams = []
+    accepted_context = set()
+    reviewed = storage.load_review_done() if rolling_window else {}
+    # Restarts omit resolved work from module_groups. Restore only reviewed,
+    # matching predecessors, in their original sequence, as read-only evidence.
+    if reviewed:
+        for wid, (layer, _) in resolved.items():
+            m = item_meta.get(wid)
+            if not m or layer != 'ai_tm' or m['tm_key'] not in reviewed or m.get('stations'):
+                continue
+            group = module_groups.get(f"{m['pak']}::{m['module']}")
+            if group is not None and wid not in group:
+                group.append(wid)
+        for ids in module_groups.values():
+            ids.sort(key=lambda w: (item_meta[w].get('seq') or 0, w))
+    caps = {'cab_ui': 24, 'timetable': 24, 'objective': 12, 'dialogue': 10, 'lore': 6, 'general': 16}
 
-    for gkey in sorted(module_groups.keys()):
-        wids = [w for w in module_groups[gkey] if w not in resolved]
-        if not wids:
-            continue
+    def _safe_history(wid, zh, terms):
+        m = item_meta[wid]
+        return (not m.get('low_station') and not m.get('context_ambiguous')
+                and not rules.audit_translation(m['source'], zh)
+                and not rules.find_glossary_violations(m['source'], zh, terms)
+                and not rules.is_high_risk_review_item(m['source']))
 
-        cur_pak = item_meta[wids[0]]['pak']
-        if use_dossiers and cur_pak != last_pak:
-            last_pak = cur_pak
-            if cur_pak not in dossiers_map:
-                disk_dossier = load_dossier(storage.dossiers_dir, cur_pak)
-                if disk_dossier:
-                    dossiers_map[cur_pak] = disk_dossier
-
-        recent_ctx: deque[dict[str, str]] = deque(maxlen=max(0, rolling_window))
-        pending_llm: list[str] = []
-        assembled_to_save: list[dict[str, Any]] = []
-
-        for wid in wids:
-            meta = item_meta[wid]
-            raw_sid = meta.get('sid', wid)
-            target_paks = meta.get('paks') or [meta['pak']]
-            src = meta['source']
-            svc = meta.get('service_parts')
-            loc = meta.get('track_parts')
-            keys = meta.get('station_keys')
-            if keys is None:  # Older in-memory plans only carried region and names.
-                names = (svc['origin'], svc['destination']) if svc else (loc or {}).get('places', ())
-                keys = {name: text_sha16(f'{meta["region"]}::{name}') for name in names}
-            if svc:
-                ok, dk = keys[svc['origin']], keys[svc['destination']]
-                if ok in st_map and dk in st_map:
-                    zh_raw = assemble_service(src, svc, st_map[ok], st_map[dk])
-                    if zh_raw:
-                        zh = rules.normalize_post(zh_raw, meta['pak'])
-                        if not rules.check_p1(src, zh, stage='translate_hard') and not rules.translation_blockers(src, zh):
-                            resolved[wid] = ('station_assembled', zh)
-                            for pk in target_paks:
-                                resolved_scoped[(pk, raw_sid)] = zh
-                            assembled_to_save.append({'k': meta['tm_key'], 'sid': raw_sid, 'wid': wid, 's': src, 'zh': zh, 'layer': 'station_assembled', 'pak': meta['pak'], 'station_keys': keys})
-                            assembled_count += 1
-                            continue
-            elif loc:
-                places = loc.get('places', ())
-                pmap = {pl: st_map[keys[pl]] for pl in places if keys[pl] in st_map}
-                if len(pmap) == len(places):
-                    zh_raw = assemble_location_track(src, loc, pmap)
-                    if zh_raw:
-                        zh = rules.normalize_post(zh_raw, meta['pak'])
-                        if not rules.check_p1(src, zh, stage='translate_hard') and not rules.translation_blockers(src, zh):
-                            resolved[wid] = ('track_assembled', zh)
-                            for pk in target_paks:
-                                resolved_scoped[(pk, raw_sid)] = zh
-                            assembled_to_save.append({'k': meta['tm_key'], 'sid': raw_sid, 'wid': wid, 's': src, 'zh': zh, 'layer': 'track_assembled', 'pak': meta['pak'], 'station_keys': keys})
-                            assembled_count += 1
-                            continue
-            pending_llm.append(wid)
-
-        if assembled_to_save:
-            storage.append_ai_tm(assembled_to_save)
-        if not pending_llm:
-            continue
-
-        by_role: dict[str, list[str]] = {}
-        for wid in pending_llm:
-            by_role.setdefault(item_meta[wid]['role'], []).append(wid)
-
-        dossier = dossiers_map.get(cur_pak) if use_dossiers else None
-        dossier_block = format_dossier_block(dossier) if dossier and dossier.get('pak') == cur_pak else ''
-        for role, role_wids in by_role.items():
-            sys_prompt = kb.render_role_system_prompt(role, dossier_block=dossier_block)
-
-            batches: list[list[str]] = []
-            cur: list[str] = []
-            cur_chars = 0
-            for wid in role_wids:
-                meta = item_meta[wid]
-                refs = meta.get('references', {})
-                s_len = (len(meta['source']) + sum(map(len, refs.get('neighbors', ())))
-                         + sum(map(len, refs.get('audit_force_meta', {}).values())))
-                if cur and (len(cur) >= batch_rows or cur_chars + s_len > max_batch_chars):
-                    batches.append(cur)
-                    cur = []
-                    cur_chars = 0
-                cur.append(wid)
-                cur_chars += s_len
-            if cur:
-                batches.append(cur)
-
-            def _run_batch(batch_wids: list[str]):
-                token_maps: dict[str, list[tuple[str, str]]] = {}
-                rows: list[dict[str, Any]] = []
-                recent_snapshot = list(recent_ctx) if rolling_window > 0 else []
-                for wid in batch_wids:
+    def _stream(groups, dossier_block):
+        for role, ids in groups.items():
+            prompt = kb.render_role_system_prompt(role, dossier_block=dossier_block)
+            history = deque(maxlen=max(0, rolling_window))
+            cap = min(max(1, batch_rows), caps.get(role, 16))
+            pos = 0
+            while pos < len(ids):
+                batch, maps = [], {}
+                limit = cap
+                while pos < len(ids):
+                    wid = ids[pos]
                     meta = item_meta[wid]
                     src = meta['source']
-                    masked, saved = mask_protected(src)
-                    token_maps[wid] = saved
-                    row_obj = {'id': wid, 'src': masked, **model_context(meta, match_terms_for)}
-                    if recent_snapshot and wid == batch_wids[0]:
-                        row_obj['recent_module_translations'] = recent_snapshot
-                    rows.append(row_obj)
-
-                def _validate(row: dict[str, Any], raw_zh: str) -> list[str]:
-                    wid = str(row['id'])
-                    src = item_meta[wid]['source']
-                    zh = _restore_candidate(src, raw_zh, token_maps.get(wid, []))
-                    if zh is None:
-                        return ['marker_restore']
-                    zh = restore_line_endings(src, normalize_zh_punctuation(src, zh))
-                    zh = rules.normalize_post(zh, item_meta[wid]['pak'])
-                    if not zh or not zh.strip():
-                        return ['empty']
-                    bad = rules.translation_blockers(src, zh, row.get('terms'))
-                    p1 = [h.rule_id for h in rules.check_p1(src, zh, stage='translate_hard')]
-                    return list(dict.fromkeys(bad + p1))
-
-                accepted, failed = translate_with_bisect(client, sys_prompt, rows, validator=_validate)
-                to_save = []
-                for wid, raw_zh in accepted.items():
-                    meta = item_meta[wid]
-                    raw_sid = meta.get('sid', wid)
-                    src = meta['source']
-                    zh = _restore_candidate(src, raw_zh, token_maps.get(wid, []))
-                    if zh is None:
+                    if wid in resolved:
+                        if batch:
+                            break
+                        pos += 1
+                        zh = resolved[wid][1]
+                        done = reviewed.get(meta['tm_key'], {})
+                        if (rolling_window and done.get('status') in ('OK', 'direct')
+                                and done.get('zh_hash') == text_sha16(zh.strip(' '))
+                                and _safe_history(wid, zh, model_context(meta, match_terms_for).get('terms'))):
+                            history.append({'src': src[:120], 'zh': zh[:120]})
                         continue
-                    zh = restore_line_endings(src, normalize_zh_punctuation(src, zh))
-                    zh = rules.normalize_post(zh, meta['pak'])
-                    to_save.append({
-                        'k': meta['tm_key'],
-                        'sid': raw_sid,
-                        'wid': wid,
-                        's': src,
-                        'zh': zh,
-                        'layer': 'ai_llm',
-                        'pak': meta['pak'],
-                        'role': role,
-                        'mod': meta['module'],
-                    })
-                return to_save, failed
+                    if meta.get('is_audit_force'):
+                        limit = min(limit, 8)
+                    if len(batch) >= limit:
+                        break
+                    masked, saved = mask_protected(src)
+                    row = {'id': wid, 'src': masked, **model_context(meta, match_terms_for)}
+                    if history and not batch and not meta.get('context_ambiguous'):
+                        row['recent_module_translations'] = list(history)
+                    if not fits_request(prompt, batch + [row]):
+                        if batch:
+                            break
+                        row.pop('recent_module_translations', None)
+                        # A single indivisible source may exceed the soft character
+                        # cap. Never truncate protected text to make it fit.
+                        if not fits_request(prompt, [row], single=True):
+                            raise ValueError(f'Stage 2 context budget exceeded for {wid}')
+                    maps[wid] = saved
+                    batch.append(row)
+                    pos += 1
+                if batch:
+                    yield prompt, batch, maps
+                    for row in batch:
+                        wid = row['id']
+                        if wid in accepted_context:
+                            history.append({'src': item_meta[wid]['source'][:120], 'zh': resolved[wid][1][:120]})
 
-            def _persist(result):
-                storage.append_ai_tm(result[0])
+    def fits_request(prompt, rows, single=False):
+        body = json.dumps(rows, ensure_ascii=False)
+        if not single and max_batch_chars > 0 and len(body) > max_batch_chars:
+            return False
+        # UTF-8 bytes are a conservative fallback for byte-level tokenizers.
+        count = token_counter or (lambda s: len(s.encode('utf-8')))
+        reserve = 2048
+        if not single:
+            estimate = sum(32 + len(str(r['id'])) + len(r['src']) for r in rows)
+            if estimate > reserve:
+                return False
+        return count(prompt) + count(body) + reserve + 256 <= context_tokens
 
-            # Wave-based execution: concurrent inside each wave, rolling context updated between waves
-            wave_size = max(1, int(max_workers or 1))
-            for wave_start in range(0, len(batches), wave_size):
-                wave = batches[wave_start:wave_start + wave_size]
-                batch_results = run_parallel_batches(
-                    wave, _run_batch, max_workers=wave_size, watchdog=watchdog, on_result=_persist,
-                )
-                # Update context in request order, regardless of completion order.
-                for saved, failed in batch_results:
-                    for row in saved:
-                        wid, raw_sid, src, zh = row['wid'], row['sid'], row['s'], row['zh']
-                        meta = item_meta[wid]
-                        resolved[wid] = ('ai_llm', zh)
-                        if meta.get('slot_stem'):
-                            resolved_slot_scoped[(meta['pak'], meta['slot_stem'], raw_sid)] = zh
-                        else:
-                            for pk in meta.get('paks') or [meta['pak']]:
-                                resolved_scoped[(pk, raw_sid)] = zh
-                        recent_ctx.append({'src': src[:120], 'zh': zh[:120]})
-                        translated_count += 1
-                    for f in failed:
-                        failed_items.append(f)
-                        storage.append_failure_event('stage2_translate', str(f.get('error') or f.get('defect') or 'failed'), {'id': f.get('id'), 'pak': cur_pak})
+    def _commit(wid, layer, zh):
+        meta = item_meta[wid]
+        sid = meta.get('sid', wid)
+        resolved[wid] = (layer, zh)
+        if meta.get('slot_stem'):
+            resolved_slot_scoped[(meta['pak'], meta['slot_stem'], sid)] = zh
+        else:
+            for pk in meta.get('paks') or [meta['pak']]:
+                resolved_scoped[(pk, sid)] = zh
+
+    for gkey, ids in sorted(module_groups.items()):
+        if not any(wid not in resolved for wid in ids):
+            continue
+        cur_pak = item_meta[ids[0]]['pak']
+        groups = {}
+        assembled = []
+        for wid in ids:
+            meta = item_meta[wid]
+            src = meta['source']
+            svc, loc = meta.get('service_parts'), meta.get('track_parts')
+            if wid not in resolved and (svc or loc):
+                keys = meta.get('station_keys')
+                if keys is None:
+                    places = (svc['origin'], svc['destination']) if svc else loc.get('places', ())
+                    keys = {name: text_sha16(f'{meta["region"]}::{name}') for name in places}
+                    meta['station_keys'] = keys
+                if not all(st_map.get(sk) for sk in keys.values()):
+                    # A failed station must remain retryable. A free-form LLM
+                    # translation would otherwise detach it from its endpoints.
+                    failed_items.append({'id': wid, 'defect': 'missing_station'})
+                    continue
+                meta['station_dependencies'] = {sk: st_map[sk] for sk in keys.values()}
+                places = {name: st_map[sk] for name, sk in keys.items()}
+                raw = (assemble_service(src, svc, places[svc['origin']], places[svc['destination']])
+                       if svc else assemble_location_track(src, loc, places))
+                if raw:
+                    zh = rules.normalize_post(raw, meta['pak'], source=src)
+                    if not rules.check_p1(src, zh, stage='translate_hard') and not rules.translation_blockers(src, zh):
+                        layer = 'station_assembled' if svc else 'track_assembled'
+                        _commit(wid, layer, zh)
+                        assembled.append({'k': meta['tm_key'], 'sid': meta.get('sid', wid), 'wid': wid,
+                                          's': src, 'zh': zh, 'layer': layer, 'pak': meta['pak'],
+                                          **station_provenance(meta)})
+                        assembled_count += 1
+                        continue
+            groups.setdefault(meta['role'], []).append(wid)
+        if assembled:
+            storage.append_ai_tm(assembled)
+        if not groups:
+            continue
+        if use_dossiers and cur_pak not in dossiers_map:
+            dossiers_map[cur_pak] = load_dossier(storage.dossiers_dir, cur_pak)
+        dossier = dossiers_map.get(cur_pak) if use_dossiers else None
+        block = format_dossier_block(dossier) if dossier and dossier.get('pak') == cur_pak else ''
+        streams.append(_stream(groups, block))
+
+    def _run_batch(job):
+        stream, (prompt, batch, maps) = job
+        retried = set()
+        final = {}
+
+        def validate(row, raw):
+            wid = row['id']
+            m = item_meta[wid]
+            src = m['source']
+            if 'retry_hint' in row or 'defect' in row:
+                retried.add(wid)
+            zh = _restore_candidate(src, raw, maps[wid])
+            if zh is None:
+                return ['marker_restore']
+            before = restore_line_endings(src, normalize_zh_punctuation(src, zh))
+            zh = rules.normalize_post(before, m['pak'], source=src)
+            if not zh or not zh.strip():
+                return ['empty']
+            final[wid] = (zh, before)
+            bad = rules.translation_blockers(src, zh, row.get('terms'))
+            bad.extend(h.rule_id for h in rules.check_p1(src, zh, stage='translate_hard'))
+            return list(dict.fromkeys(bad))
+
+        accepted, failed = translate_with_bisect(client, prompt, batch, validator=validate)
+        saved, trusted = [], []
+        for row in batch:
+            wid = row['id']
+            if wid not in accepted:
+                continue
+            m = item_meta[wid]
+            zh, before = final[wid]
+            record = {'k': m['tm_key'], 'sid': m.get('sid', wid), 'wid': wid, 's': m['source'],
+                      'zh': zh, 'layer': 'ai_llm', 'pak': m['pak'], 'role': m['role'], 'mod': m['module'],
+                      **station_provenance(m)}
+            if before != zh:
+                record['before_normalize'] = before
+            saved.append(record)
+            if (rolling_window and wid not in retried and not m.get('is_audit_force')
+                    and _safe_history(wid, zh, row.get('terms'))):
+                trusted.append(wid)
+        return stream, saved, failed, trusted
+
+    def _persist(result):
+        nonlocal translated_count
+        stream, saved, failed, trusted = result
+        if saved:
+            storage.append_ai_tm(saved)
+        for row in saved:
+            _commit(row['wid'], row['layer'], row['zh'])
+        translated_count += len(saved)
+        accepted_context.update(trusted)
+        for failure in failed:
+            failed_items.append(failure)
+            storage.append_failure_event('stage2_translate', str(failure.get('error') or failure.get('defect') or 'failed'),
+                                         {'id': failure.get('id'), 'pak': failure.get('pak')})
+        schedule(stream)
+
+    pending_streams = iter(streams)
+    ready = []
+
+    def schedule(stream=None):
+        # run_parallel_batches consumes a live work list. Only its coordinator
+        # calls this function, so a timed-out worker cannot advance or write TM.
+        while True:
+            if stream is None:
+                stream = next(pending_streams, None)
+            if stream is None:
+                return
+            job = next(stream, None)
+            if job is not None:
+                ready.append((stream, job))
+                return
+            stream = None
+
+    for _ in range(max(1, max_workers)):
+        schedule()
+    run_parallel_batches(ready, _run_batch, max_workers=max_workers, watchdog=watchdog, on_result=_persist)
 
     plan['resolved_layers'] = resolved
     plan['resolved_scoped'] = resolved_scoped

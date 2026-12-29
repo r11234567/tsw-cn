@@ -14,7 +14,7 @@ from .llm_client import (
     OpenAICompatClient, ResponseProtocolError, StallWatchdog, aligned_response,
     run_parallel_batches,
 )
-from .planner import model_context
+from .planner import model_context, station_provenance
 from .rules_engine import RulesEngine
 from .storage import RunStorage
 from .text_utils import (
@@ -200,6 +200,9 @@ def select_review_candidates(
             reasons = [h.rule_id for h in hits]
         if scope == 'prose' and low_station:
             reasons.append('sel_low_confidence_station')
+        hints = rules.audit_translation(src, zh)
+        if scope == 'risky' and any(h in ('check_regulator_not_throttle', 'check_head_shunt') for h in hints):
+            reasons.append('context_sensitive_term')
         if is_forced and 'audit_force' not in reasons:
             reasons.append('audit_force')
         if reasons:
@@ -216,7 +219,7 @@ def select_review_candidates(
                 'source': src,
                 'zh': zh,
                 'context': context, 'terms': terms, 'references': meta.get('references', {}),
-                'hint': rules.audit_translation(src, zh),
+                'hint': hints,
                 'reasons': reasons,
                 'is_mandatory': is_forced,
             })
@@ -259,6 +262,19 @@ def run_review_stage(
     max_workers: int = 1,
     watchdog: StallWatchdog | None = None,
 ) -> dict[str, Any]:
+    # An interrupted proposal for an old station spelling is now preserved
+    # in the rebuilt candidate as station_draft. Re-review against the new names.
+    pending = storage.pending_arbitrations()
+    if pending:
+        obsolete = []
+        for wid, meta in plan['item_meta'].items():
+            proposal = pending.get(meta['tm_key'])
+            if (proposal and meta.get('station_draft') and meta.get('station_dependencies')
+                    and wid in plan['resolved_layers'] and proposal.get('new_zh') == meta['station_draft']
+                    and proposal.get('old_zh') != plan['resolved_layers'][wid][1]):
+                obsolete.append(meta['tm_key'])
+        if obsolete:
+            storage.update_arbitrations(completed=obsolete)
     candidates = select_review_candidates(
         plan, rules=rules, storage=storage, scope=scope, low_conf_stations=low_conf_stations,
     )
@@ -338,7 +354,7 @@ def run_review_stage(
                     stage_semantic=stage_proposals,
                 )
                 if decision == 'allow_direct':
-                    zh_final = rules.normalize_post(normalize_zh_punctuation(c['source'], new_zh.strip(' ')), c['pak'])
+                    zh_final = rules.normalize_post(normalize_zh_punctuation(c['source'], new_zh.strip(' ')), c['pak'], source=c['source'])
                     if not zh_final.strip() or not is_valid_translation(c['source'], zh_final):
                         raise ResponseProtocolError('empty normalized review translation')
                     p1_bad = rules.check_p1(c['source'], zh_final, stage='pack_gate')
@@ -404,6 +420,8 @@ def run_review_stage(
                         resolved_scoped[(pk, f['sid'])] = f['old_zh']
 
     if tm_updates:
+        for row in tm_updates:
+            row.update(station_provenance(plan['item_meta'][row['wid']]))
         storage.append_ai_tm(tm_updates)
     if proposal_rows:
         storage.append_proposals(proposal_rows)
@@ -524,7 +542,7 @@ def run_arbiter_stage(
                     pak_name=ctx, stage_semantic=stage_proposals and not f['mandatory_keys'],
                 )
                 if dec == 'allow_direct' and not rules.check_p1(f['source'], target_zh, stage='pack_gate'):
-                    final_zh = rules.normalize_post(normalize_zh_punctuation(f['source'], target_zh.strip(' ')), ctx)
+                    final_zh = rules.normalize_post(normalize_zh_punctuation(f['source'], target_zh.strip(' ')), ctx, source=f['source'])
                     if not final_zh.strip() or not is_valid_translation(f['source'], final_zh):
                         raise ResponseProtocolError('empty normalized arbiter translation')
                     resolved[wid] = ('ai_review_arbiter', final_zh)
@@ -565,6 +583,8 @@ def run_arbiter_stage(
     # completion writes can replay it without asking the model a second time.
     storage.update_arbitrations(pending=flagged)
     if tm_updates:
+        for row in tm_updates:
+            row.update(station_provenance(plan['item_meta'][row['wid']]))
         storage.append_ai_tm(tm_updates)
     if proposal_rows:
         storage.append_proposals(proposal_rows)
@@ -689,7 +709,7 @@ def run_polish_stage(
                 pak_name=c['pak'], stage_semantic=stage_proposals,
             )
             if dec == 'allow_direct' and not rules.check_p1(c['source'], new_zh, stage='pack_gate'):
-                zh_final = rules.normalize_post(normalize_zh_punctuation(c['source'], new_zh.strip(' ')), c['pak'])
+                zh_final = rules.normalize_post(normalize_zh_punctuation(c['source'], new_zh.strip(' ')), c['pak'], source=c['source'])
                 if not zh_final.strip() or not is_valid_translation(c['source'], zh_final):
                     raise ResponseProtocolError('empty normalized polish translation')
                 wid = c['wid']
@@ -716,6 +736,8 @@ def run_polish_stage(
                 staged += 1
 
     if tm_updates:
+        for row in tm_updates:
+            row.update(station_provenance(plan['item_meta'][row['wid']]))
         storage.append_ai_tm(tm_updates)
     if proposal_rows:
         storage.append_proposals(proposal_rows)

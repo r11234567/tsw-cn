@@ -1,4 +1,5 @@
 """Exercise the same workflow on a fresh instance after interrupted model calls."""
+import json
 import os
 import tempfile
 import unittest
@@ -136,11 +137,18 @@ class CacheResume(unittest.TestCase):
                 self.assertEqual(len(calls), 3)
 
     def test_parallel_translation_saves_success_before_sibling_fails(self):
+        def separate_modules(meta, raw, ids):
+            tables = json.loads(raw['dlc_tables.json'])
+            table, = tables.values()
+            table['key_modules'] = {'UI/1': ['Training:A', 0], 'UI/2': ['Training:B', 0]}
+            raw['dlc_tables.json'] = json.dumps(tables)
+
         wf, _ = self.make(self.root, 'parallel', [
             ('UI/1', 'Proceed to the station', 'objective', 's'),
             ('UI/2', 'Wait on the platform', 'objective', 's'),
-        ], batch_rows=1, max_workers=2)
+        ], batch_rows=1, max_workers=2, mutate=separate_modules)
         saved = Event()
+        sibling = Event()
         append = wf.storage.append_ai_tm
 
         def commit(rows):
@@ -150,8 +158,10 @@ class CacheResume(unittest.TestCase):
 
         def translate(rows):
             if 'Wait' in rows[0]['src']:
+                sibling.set()
                 self.assertTrue(saved.wait(3))
                 raise TimeoutError('disconnected')
+            self.assertTrue(sibling.wait(3))
             return ['前往车站']
 
         with patch.object(wf.storage, 'append_ai_tm', side_effect=commit):
