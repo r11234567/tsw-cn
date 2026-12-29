@@ -1384,16 +1384,32 @@ def main(argv=None):
                 pending_here = 0
                 for key, (h, source) in en.items():
                     oz = zh.get(key)
-                    if oz and oz[0] == h and (HAN.search(oz[1]) or not is_translatable(source, is_mod=True)):
+                    translatable = is_translatable(source, is_mod=True)
+                    matched = oz is not None and oz[0] == h
+                    bad_tags = []
+                    if matched:
+                        normalized = rules_engine.normalize_post(oz[1], mod_name)
+                        for candidate in dict.fromkeys((oz[1], normalized)):
+                            bad_tags.extend(rules_engine.fixed_review_tags(source, candidate))
+                            bad_tags.extend(rules_engine.check_p1_tags(source, candidate, stage='extract_official'))
+                            bad_tags.extend(rules_engine.check_p1_tags(source, candidate, stage='pack_gate'))
+                    if matched and not bad_tags and (HAN.search(oz[1]) or not translatable):
                         rows.append([key, h, oz[1], None, source])
                         counts['native_zh'] += 1
-                    elif not is_translatable(source, is_mod=True):
+                    elif not translatable:
                         rows.append([key, h, source, None])
                         counts['literal'] += 1
                     else:
                         german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
-                        sid = register_string(source, 'mod', mod_name, german, key)
+                        sid = register_string(source, 'mod', mod_name, german, key, slot=slot)
                         rows.append([key, h, None, sid])
+                        if bad_tags:
+                            audit_force_pairs.add((mod_name, sid))
+                            audit_force_meta.setdefault(f'{mod_name}::{sid}', {
+                                'reason': f'Mod 原生中文需要复核: {"|".join(dict.fromkeys(bad_tags))}',
+                                'prev_bad': oz[1],
+                            })
+                            counts['native_review'] += 1
                         pending_here += 1
                         counts['native_pending'] += 1
                 for key, (h, text) in zh.items():
@@ -1429,6 +1445,7 @@ def main(argv=None):
                 'shared_official': counts['shared_official'],
                 'ambiguous': counts['ambiguous'],
                 'literal': counts['literal'],
+                'native_review': counts['native_review'],
             })
 
     # 7. Write reports and content-addressed ZIP

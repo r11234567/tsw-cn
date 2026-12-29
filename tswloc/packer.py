@@ -238,7 +238,8 @@ def pack_and_archive(
     qa_counts: Counter[str] = Counter()
     table_qa_rows: dict[tuple[str, str], list[tuple[str, str, str]]] = defaultdict(list)
 
-    def _record_p1(pak_name: str, slot: str, key: str, src: str, zh: str, *, fixed: bool = False) -> None:
+    def _record_p1(pak_name: str, slot: str, key: str, src: str, zh: str, *,
+                   fixed: bool = False, raw: str | None = None) -> list[str]:
         nonlocal release_blocked
         if src and is_translatable(src) and not zh.strip():
             raise RuntimeError(f'Empty translation: {pak_name}/{slot}/{key}')
@@ -249,28 +250,30 @@ def pack_and_archive(
             # that current extraction would route to mandatory review.
             extra = rules.fixed_review_tags(src, zh)
         elif src:
-            extra = [hit.rule_id for hit in rules.check_fixed_text_domain_issues(src, zh) if hit.action == 'block']
-            if not HAN.search(zh) and src.strip() != zh.strip():
-                matcher = plan.get('match_terms_for')
-                region = regions.get(pak_name, '')
-                terms = matcher(src, region, pak_name) if matcher and region else {}
-                if rules.missing_han(src, zh, terms):
-                    extra.append('missing_han')
+            for candidate in dict.fromkeys((raw if raw is not None else zh, zh)):
+                terms = None
+                if not HAN.search(candidate):
+                    matcher = plan.get('match_terms_for')
+                    region = regions.get(pak_name, '')
+                    terms = matcher(src, region, pak_name) if matcher and region else None
+                extra.extend(rules.translation_blockers(src, candidate, terms))
+            extra = list(dict.fromkeys(extra))
         if extra:
             release_blocked = True
             hits = list(dict.fromkeys(hits + extra))
             if len(review_rows) < 5000:
-                review_rows.append({'pak': pak_name, 'slot': slot, 'key': key, 'issues': '|'.join(extra), 'source': src, 'zh': zh})
+                review_rows.append({'pak': pak_name, 'slot': slot, 'key': key, 'issues': '|'.join(extra), 'source': src, 'zh': raw if raw is not None else zh})
         if hits:
             for tag in hits:
                 qa_counts[tag] += 1
-            p1_blockers.append({'pak': pak_name, 'slot': slot, 'key': key, 'issues': '|'.join(hits), 'source': src, 'zh': zh})
+            p1_blockers.append({'pak': pak_name, 'slot': slot, 'key': key, 'issues': '|'.join(hits), 'source': src, 'zh': raw if raw is not None else zh})
         if src and is_translatable(src):
             table_qa_rows[(pak_name, slot)].append((key, src, zh))
+        return hits
 
-    def _record_qa(pak_name: str, slot: str, key: str, src: str, zh: str) -> None:
-        _record_p1(pak_name, slot, key, src, zh)
-        issues = rules.audit_translation(src, zh)
+    def _record_qa(pak_name: str, slot: str, key: str, src: str, zh: str, raw: str | None) -> None:
+        recorded = _record_p1(pak_name, slot, key, src, zh, raw=raw)
+        issues = [tag for tag in rules.audit_translation(src, zh) if tag not in recorded]
         if issues:
             for tag in issues:
                 qa_counts[tag] += 1
@@ -289,19 +292,26 @@ def pack_and_archive(
         expected = (expected_mandatory.get(f'{pak_name}@{slot_stem}::{sid}') if slot_stem else None) or expected_mandatory.get(f'{pak_name}::{sid}')
         # Per-key label decision lock
         ke = key_edits.get((slot, key))
+        raw = None
+        preserve = False
         if ke and isinstance(ke.get('edit'), list) and len(ke['edit']) >= 4 and int(ke['edit'][0]) == h and ke['edit'][1] == src:
             zh = str(ke['edit'][2] or '')
+            preserve = ke['edit'][3] == 'preserve' and zh == src
         else:
             cand = resolved_slot_scoped.get((pak_name, slot_stem, sid)) if slot_stem else None
             if cand is None:
                 cand = resolved_scoped.get((pak_name, sid))
             if cand is None and sid not in isolated_sids and sid in resolved:
                 cand = resolved[sid][1]
-            zh = None if cand is None else rules.normalize_post(normalize_zh_punctuation(src, str(cand)), pak_name)
+            raw = None if cand is None else str(cand)
+            zh = None if raw is None else rules.normalize_post(normalize_zh_punctuation(src, raw), pak_name)
         if expected and not diagnostic_only and (zh is None or text_sha16(zh.strip(' ')) != expected['zh_hash']):
             raise RuntimeError(f'Final translation differs from reviewed text: {pak_name}/{slot}/{key}')
         if zh is not None:
-            _record_qa(pak_name, slot, key, src, zh)
+            if preserve:
+                _record_p1(pak_name, slot, key, src, zh, fixed=True)
+            else:
+                _record_qa(pak_name, slot, key, src, zh, raw)
             return key, h, src, zh
         missing_rows.append({'scope': kind, 'pak': pak_name, 'slot': slot, 'key': key, 'hash': h, 'source': src, 'zh': ''})
         qa_counts['untranslated'] += 1
@@ -449,7 +459,7 @@ def pack_and_archive(
         storage.write_p1_blockers_csv(p1_blockers)
         if strict_p1_gate or (release_blocked and not diagnostic_only):
             raise RuntimeError(f'P1 硬 QA 门禁拦截：检出 {len(p1_blockers)} 条待处理项（详见 p1_blockers.csv）。'
-                               '旧输入中的固定译文需重新提取并完成复核。')
+                               '请修订被拦译文。旧输入中的固定译文需重新提取并完成复核。')
 
     # 5. Build & round-trip verify .pak artifacts
     ts = datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S-%f')

@@ -146,8 +146,24 @@ _TAG_LIGHT_SRC_RE = re.compile(r'\[\s*Light\s*\]', re.I)
 _TAG_LIGHT_TGT_RE = re.compile(r'单机|轻机|Light', re.I)
 _UK_CLASS_NUM_RE = re.compile(r"\bClass\s+(\d{2,3}(?:/\d+)?)(?:['’]?s)?\b", re.I)
 _UK_CLASS_ZH_RE = re.compile(r'(?<![A-Za-z0-9])Class\s*(\d{2,3}(?:/\d+)?)(?![A-Za-z0-9])', re.I)
-_ZH_MISTRANSLATED_CLASS_RE = re.compile(r'(?:(?<!\d)(\d{2,3}(?:/\d+)?)\s*(?:型|级|系列)|车型\s*(\d{2,3}(?:/\d+)?)(?!\d))')
+_ZH_MISTRANSLATED_CLASS_RE = re.compile(
+    r'(?P<kept>(?<![A-Za-z0-9])Class\s*)?(?<!\d)(?P<number>\d{2,3}(?:/\d+)?)\s*(?:型|级|系列)'
+    r'|车型\s*(?P<model>\d{2,3}(?:/\d+)?)(?!\d)', re.I,
+)
 _NON_UK_CLASS_NUMS = {'750', '843', '043'}
+
+
+def _class_number_mistranslated(source: str, zh: str) -> bool:
+    if 'class' not in source.lower():
+        return False
+    # Ignore only the occurrence that retained Class. Another vehicle
+    # (even with the same number) can still be wrong on this line.
+    stripped = {m['number'] or m['model'] for m in _ZH_MISTRANSLATED_CLASS_RE.finditer(zh)
+                if not m['kept']}
+    return any(m[1] in stripped and m[1].split('/', 1)[0] not in _NON_UK_CLASS_NUMS
+               for m in _UK_CLASS_NUM_RE.finditer(source))
+
+
 _WS_HYPHEN_RE = re.compile(r'[\s-]+')
 _TEMP_SRC_RE = re.compile(r'(-?\d+(?:\.\d+)?)\s*°?[Cc]')
 _TEMP_TGT_RE = re.compile(r'(-?\d+(?:\.\d+)?)\s*(?:℃|°C)')
@@ -775,6 +791,8 @@ class RulesEngine:
                 and re.search(r'(?<!\w)' + re.escape(zh.strip()) + r'(?!\w)', source, re.I)
                 and self.missing_han(source, zh)):
             tags.append('missing_han')
+        if _class_number_mistranslated(source, zh):
+            tags.append('class_xx_mistranslated')
         return tags
 
     def missing_han(self, source: str, target: str, terms: dict[str, str] | None = None) -> bool:
@@ -823,6 +841,14 @@ class RulesEngine:
             return True
         return False
 
+    def translation_blockers(self, source: str, zh: str, terms: dict[str, str] | None = None) -> list[str]:
+        """Non-optional checks shared by generated text, TM reuse and release."""
+        tags = self.fixed_review_tags(source, zh)
+        tags.extend(self.hard_rejection_reasons(source, zh))
+        if self.missing_han(source, zh, terms):
+            tags.append('missing_han')
+        return list(dict.fromkeys(tags))
+
     def hard_rejection_reasons(self, source: str, target: str, *, mode: str = 'general') -> list[str]:
         if not is_valid_translation(source, target):
             return ['invalid_basic']
@@ -859,7 +885,8 @@ class RulesEngine:
                 reasons.append('truncated_dangling')
             elif zs.endswith(('：', ':')) and not ss.endswith(':'):
                 reasons.append('truncated_dangling')
-            elif _DANGLING_WEAK_RE.search(zs) and (ratio < 0.25 or (len(words) >= 6 and ss[-1] in '.!?')):
+            elif (_DANGLING_WEAK_RE.search(zs) and (ratio < 0.25 or (len(words) >= 6 and ss[-1] in '.!?'))
+                  and not (ss.endswith((',', ';')) and zs.endswith(('，', '、', '；')))):
                 reasons.append('truncated_dangling')
             elif zs.endswith(('型', '号')) and len(words) >= 6 and ss[-1] in '.!?' and ratio < 0.25:
                 reasons.append('truncated_dangling')
@@ -910,13 +937,8 @@ class RulesEngine:
             if self._eval_rule(rule, ctx):
                 reasons.append('domain_mistranslation')
                 break
-        if 'class' in ss.lower():
-            bad_cls = {m.group(1) or m.group(2) for m in _ZH_MISTRANSLATED_CLASS_RE.finditer(zs)}
-            for m_cls in _UK_CLASS_NUM_RE.finditer(ss):
-                cls_num = m_cls.group(1)
-                if cls_num.split('/', 1)[0] not in _NON_UK_CLASS_NUMS and cls_num in bad_cls:
-                    reasons.append('class_xx_mistranslated')
-                    break
+        if _class_number_mistranslated(ss, zs):
+            reasons.append('class_xx_mistranslated')
         if check_sentence_drop(ss, zs, max_ratio=0.22):
             reasons.append('sentence_dropped')
         return reasons
@@ -1239,8 +1261,9 @@ class RulesEngine:
             return 'reject', 'empty_translation'
         if old_zh and old_zh.strip() == new_zh.strip():
             return 'allow_direct', 'no_change'
-        if self.missing_han(source, new_zh, row_terms):
-            return 'reject', 'missing_han'
+        blockers = self.translation_blockers(source, new_zh, row_terms)
+        if blockers:
+            return 'reject', '|'.join(blockers)
         ctx = {'source': source or '', 'old_zh': old_zh, 'new_zh': new_zh, 'terms': row_terms or {}, 'pak_name': pak_name, 'engine': self}
         for rule in self._writeback_rules:
             if rule.get('action') == 'stage_proposal' and self._eval_rule(rule, ctx):

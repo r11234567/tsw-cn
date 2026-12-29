@@ -255,7 +255,7 @@ def run_stage2_translate(
                     zh_raw = assemble_service(src, svc, st_map[ok], st_map[dk])
                     if zh_raw:
                         zh = rules.normalize_post(zh_raw, meta['pak'])
-                        if not rules.check_p1(src, zh, stage='translate_hard'):
+                        if not rules.check_p1(src, zh, stage='translate_hard') and not rules.translation_blockers(src, zh):
                             resolved[wid] = ('station_assembled', zh)
                             for pk in target_paks:
                                 resolved_scoped[(pk, raw_sid)] = zh
@@ -269,7 +269,7 @@ def run_stage2_translate(
                     zh_raw = assemble_location_track(src, loc, pmap)
                     if zh_raw:
                         zh = rules.normalize_post(zh_raw, meta['pak'])
-                        if not rules.check_p1(src, zh, stage='translate_hard'):
+                        if not rules.check_p1(src, zh, stage='translate_hard') and not rules.translation_blockers(src, zh):
                             resolved[wid] = ('track_assembled', zh)
                             for pk in target_paks:
                                 resolved_scoped[(pk, raw_sid)] = zh
@@ -333,9 +333,7 @@ def run_stage2_translate(
                     zh = rules.normalize_post(zh, item_meta[wid]['pak'])
                     if not zh or not zh.strip():
                         return ['empty']
-                    if rules.missing_han(src, zh, row.get('terms')):
-                        return ['missing_han']
-                    bad = rules.hard_rejection_reasons(src, zh, mode='general')
+                    bad = rules.translation_blockers(src, zh, row.get('terms'))
                     p1 = [h.rule_id for h in rules.check_p1(src, zh, stage='translate_hard')]
                     return list(dict.fromkeys(bad + p1))
 

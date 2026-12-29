@@ -588,16 +588,27 @@ def build_work_plan(
             if tm_rec and tm_rec.get('layer') in ('station_assembled', 'track_assembled'):
                 if (is_forced or scoped_atoms.intersection(stations)) and tm_rec.get('station_keys') != station_keys:
                     tm_rec = None
-            if tm_rec and rules and tm_rec.get('zh') and not HAN.search(str(tm_rec['zh'])):
-                if rules.missing_han(src, str(tm_rec['zh']), match_terms_for(src, region, pak_name)):
-                    tm_rec = None
             is_historical_tm = bool(tm_rec and tm_rec.get('run') != storage.run_tag)
-            if tm_rec and not is_historical_tm and tm_rec.get('zh') and tm_rec.get('s', src) == src:
-                zh_cached = str(tm_rec['zh'])
-                if rules is None or not rules.check_p1(src, zh_cached, stage='translate_hard'):
-                    cache_hits['resumed'] += 1
-                    _record_resolved('ai_tm', zh_cached)
-                    continue
+            if tm_rec:
+                zh_cached = tm_rec.get('zh')
+                if (tm_rec.get('s', None if is_historical_tm else src) != src
+                        or not is_valid_translation(src, zh_cached)
+                        or (is_historical_tm and (force_all or any(pk.lower() in force_paks_low for pk in target_paks)))):
+                    tm_rec = None
+                elif rules:
+                    # Reject stale data before normalization can hide a bad
+                    # mapping. Check the emitted form as well, just as pack does.
+                    final = rules.normalize_post(normalize_zh_punctuation(src, zh_cached), pak_name)
+                    terms = match_terms_for(src, region, pak_name) if not HAN.search(zh_cached) else None
+                    if any(rules.translation_blockers(src, candidate, terms)
+                           or rules.check_p1(src, candidate, stage='translate_hard')
+                           or rules.check_p1(src, candidate, stage='pack_gate')
+                           for candidate in dict.fromkeys((zh_cached, final))):
+                        tm_rec = None
+            if tm_rec and not is_historical_tm:
+                cache_hits['resumed'] += 1
+                _record_resolved('ai_tm', zh_cached)
+                continue
 
             # 3. Scoped curated overrides (by_pak > by_region > flat L3/L2 > L1)
             _ensure_dict_cache(region, pak_name)
@@ -617,16 +628,11 @@ def build_work_plan(
 
             # 4. Explicitly enabled historical reused AI TM
             if tm_rec and is_historical_tm:
-                if (force_all or any(pk.lower() in force_paks_low for pk in target_paks)
-                        or tm_rec.get('s') != src or not is_valid_translation(src, tm_rec.get('zh') or '')):
-                    tm_rec = None
-                elif tm_rec.get('zh') and (rules is None or not rules.check_p1(src, str(tm_rec['zh']), stage='translate_hard')):
-                    zh_cached = str(tm_rec['zh'])
-                    cache_hits['reused'] += 1
-                    reused[tm_key] = {'k': tm_key, 'sid': sid, 'wid': wid, 's': src, 'zh': zh_cached,
-                                      'pak': pak_name, 'layer': 'ai_tm', 'reused_from': tm_rec['run']}
-                    _record_resolved('ai_tm', zh_cached)
-                    continue
+                cache_hits['reused'] += 1
+                reused[tm_key] = {'k': tm_key, 'sid': sid, 'wid': wid, 's': src, 'zh': zh_cached,
+                                  'pak': pak_name, 'layer': 'ai_tm', 'reused_from': tm_rec['run']}
+                _record_resolved('ai_tm', zh_cached)
+                continue
 
             # 5. Exact tiered dictionary lookup (L3 > L2 > L1; ambiguous short controls only allow L3)
             dict_hit = dict_cache[(region, pak_name)].get(src)
