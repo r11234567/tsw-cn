@@ -57,7 +57,9 @@ def run_stage1_stations(
 ) -> tuple[dict[str, str], list[dict[str, Any]]]:
     """Translate unique station atoms (with optional concurrency & watchdog), audit confidence, persist CSV."""
     station_zh: dict[str, str] = {k: str(v) for k, v in (plan.get('station_tm') or {}).items() if v}
-    existing = storage.load_station_tm(reuse_all_runs=reuse_all_runs)
+    # The planner already screened historical stations. Only refresh new
+    # current-run checkpoints here when repeating a previously built plan.
+    existing = storage.load_station_tm(reuse_all_runs=reuse_all_runs and 'station_tm' not in plan)
     for k, v in existing.items():
         if v.get('zh'):
             station_zh[k] = str(v['zh'])
@@ -81,17 +83,18 @@ def run_stage1_stations(
             rows = [{'id': sk, 'src': station_texts[sk], 'region': station_regions.get(sk, 'global')} for sk in chunk]
             return translate_with_bisect(client, sys_prompt, rows, validator=_val)
 
-        results = run_parallel_batches(chunks, _work, max_workers=max_workers, watchdog=watchdog)
-        to_save: list[dict[str, Any]] = []
-        for accepted, failed in results:
+        def _persist(result):
+            accepted, failed = result
+            to_save = []
             for sk, zh in accepted.items():
                 zh_clean = rules.normalize_post(zh.strip())
                 station_zh[sk] = zh_clean
                 to_save.append({'k': sk, 's': station_texts[sk], 'zh': zh_clean, 'region': station_regions.get(sk, 'global')})
             for f in failed:
                 storage.append_failure_event('stage1_station', str(f.get('error') or f.get('defect') or 'failed'), {'id': f.get('id')})
-        if to_save:
             storage.append_station_tm(to_save)
+
+        run_parallel_batches(chunks, _work, max_workers=max_workers, watchdog=watchdog, on_result=_persist)
 
     for sk, src in sorted(station_texts.items()):
         zh = station_zh.get(sk, '')
@@ -306,46 +309,52 @@ def run_stage2_translate(
                     return list(dict.fromkeys(bad + p1))
 
                 accepted, failed = translate_with_bisect(client, sys_prompt, rows, validator=_validate)
-                return token_maps, accepted, failed
+                to_save = []
+                for wid, raw_zh in accepted.items():
+                    meta = item_meta[wid]
+                    raw_sid = meta.get('sid', wid)
+                    src = meta['source']
+                    zh = _restore_candidate(src, raw_zh, token_maps.get(wid, []))
+                    if zh is None:
+                        continue
+                    zh = restore_line_endings(src, normalize_zh_punctuation(src, zh))
+                    zh = rules.normalize_post(zh, meta['pak'])
+                    to_save.append({
+                        'k': meta['tm_key'],
+                        'sid': raw_sid,
+                        'wid': wid,
+                        's': src,
+                        'zh': zh,
+                        'layer': 'ai_llm',
+                        'pak': meta['pak'],
+                        'role': role,
+                        'mod': meta['module'],
+                    })
+                return to_save, failed
+
+            def _persist(result):
+                storage.append_ai_tm(result[0])
 
             # Wave-based execution: concurrent inside each wave, rolling context updated between waves
             wave_size = max(1, int(max_workers or 1))
             for wave_start in range(0, len(batches), wave_size):
                 wave = batches[wave_start:wave_start + wave_size]
-                batch_results = run_parallel_batches(wave, _run_batch, max_workers=wave_size, watchdog=watchdog)
-                to_save: list[dict[str, Any]] = []
-                for token_maps, accepted, failed in batch_results:
-                    for wid, raw_zh in accepted.items():
+                batch_results = run_parallel_batches(
+                    wave, _run_batch, max_workers=wave_size, watchdog=watchdog, on_result=_persist,
+                )
+                # Update context in request order, regardless of completion order.
+                for saved, failed in batch_results:
+                    for row in saved:
+                        wid, raw_sid, src, zh = row['wid'], row['sid'], row['s'], row['zh']
                         meta = item_meta[wid]
-                        raw_sid = meta.get('sid', wid)
-                        target_paks = meta.get('paks') or [meta['pak']]
-                        src = meta['source']
-                        zh = _restore_candidate(src, raw_zh, token_maps.get(wid, []))
-                        if zh is None:
-                            continue
-                        zh = restore_line_endings(src, normalize_zh_punctuation(src, zh))
-                        zh = rules.normalize_post(zh, meta['pak'])
                         resolved[wid] = ('ai_llm', zh)
-                        for pk in target_paks:
+                        for pk in meta.get('paks') or [meta['pak']]:
                             resolved_scoped[(pk, raw_sid)] = zh
-                        to_save.append({
-                            'k': meta['tm_key'],
-                            'sid': raw_sid,
-                            'wid': wid,
-                            's': src,
-                            'zh': zh,
-                            'layer': 'ai_llm',
-                            'pak': meta['pak'],
-                            'role': role,
-                            'mod': meta['module'],
-                        })
                         recent_ctx.append({'src': src[:120], 'zh': zh[:120]})
                         translated_count += 1
                     for f in failed:
                         failed_items.append(f)
                         storage.append_failure_event('stage2_translate', str(f.get('error') or f.get('defect') or 'failed'), {'id': f.get('id'), 'pak': cur_pak})
-                if to_save:
-                    storage.append_ai_tm(to_save)
 
     plan['resolved_layers'] = resolved
     plan['resolved_scoped'] = resolved_scoped

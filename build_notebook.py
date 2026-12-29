@@ -81,7 +81,7 @@ def bundle_tswloc_modules() -> str:
         ensure_python_dep,
     )
     from tswloc.packer import ensure_repak
-    from tswloc.workflow import TranslationWorkflow, WorkflowConfig
+    from tswloc.workflow import TranslationWorkflow, WorkflowConfig, resolve_input_zip
     print('已加载自包含 tswloc v10 核心包（12 模块 / 5 层 DAG）')
     ''').strip()
     compile(code, 'tswloc_bundle.py', 'exec')
@@ -97,7 +97,9 @@ INPUT_ZIP = 'AUTO_LATEST'      # 'AUTO_LATEST' 或具体文件名，如 'TSW7-Fu
 RUN_TAG = 'studio-v10-clean-Q5_K_M'
 
 # --- 缓存隔离与策略（None 表示严格继承输入包内嵌 kb/policies/dlc_selection.json） ---
-REUSE_DRIVE_TM = None
+# 同一 RUN_TAG 和输入包自动续跑。跨批次复用默认关闭，取消下面两行注释即可开启。
+# import os
+# os.environ['TSW_CN_REUSE_TM'] = '1'
 REUSE_OFFICIAL_TM = None
 USE_GLOSSARY_EXACT = True
 FORCE_RETRANSLATE_PAKS = []    # 可填 ['ALL'] 或包名列表
@@ -132,7 +134,7 @@ PREVIEW_ROWS = 12
 MAX_HEAL_ROUNDS = 4
 
 SAVE_TO_DRIVE = True
-LOCAL_WORK_DIR = '.'
+LOCAL_WORK_DIR = 'tsw-cn'
 LLAMA_SERVER_BIN = 'llama-server'
 REPAK_BIN = 'repak'
 ''').strip()
@@ -149,29 +151,16 @@ except ImportError:
 IN_COLAB = files is not None and Path('/content').is_dir()
 if IN_COLAB and SAVE_TO_DRIVE:
     drive.mount('/content/drive')
-    WORK_ROOT = Path('/content/drive/MyDrive/TSW7-LocStudio')
+    WORK_ROOT = Path('/content/drive/MyDrive/tsw-cn')
 else:
     WORK_ROOT = Path(LOCAL_WORK_DIR).expanduser().resolve()
 
 INPUT_DIR = WORK_ROOT / 'inputs'
 INPUT_DIR.mkdir(parents=True, exist_ok=True)
-LOCAL_CACHE = (Path('/content') if IN_COLAB else Path.home() / '.cache') / 'tsw7-studio'
+LOCAL_CACHE = (Path('/content') if IN_COLAB else Path.home() / '.cache') / 'tsw-cn'
 LOCAL_CACHE.mkdir(parents=True, exist_ok=True)
 
-def _resolve_input_zip():
-    if INPUT_ZIP and INPUT_ZIP != 'AUTO_LATEST':
-        cand = Path(INPUT_ZIP)
-        if not cand.is_file():
-            cand = INPUT_DIR / INPUT_ZIP
-        if cand.is_file():
-            return cand
-        raise FileNotFoundError(f'未找到指定输入包: {INPUT_ZIP}')
-    zips = sorted(INPUT_DIR.glob('*.zip'), key=lambda p: p.stat().st_mtime, reverse=True)
-    if zips:
-        return zips[0]
-    raise FileNotFoundError(f'请先将输入 ZIP 上传到 {INPUT_DIR}')
-
-INPUT_FILE = _resolve_input_zip()
+INPUT_FILE = resolve_input_zip(WORK_ROOT, INPUT_ZIP)
 GPU_NAME, GPU_PROFILE = detect_gpu_tier(GPU_TIER)
 EFFECTIVE_MAIN_MODEL = MAIN_MODEL or GPU_PROFILE['main_model']
 EFFECTIVE_REVIEW_MODEL = REVIEW_MODEL or GPU_PROFILE['review_model']
@@ -193,7 +182,6 @@ CFG = WorkflowConfig(
     exclude_dlc_paks=EXCLUDE_DLC_PAKS,
     exclude_mod_paks=EXCLUDE_MOD_PAKS,
     force_retranslate_paks=FORCE_RETRANSLATE_PAKS,
-    reuse_drive_tm=REUSE_DRIVE_TM,
     reuse_official_tm=REUSE_OFFICIAL_TM,
     use_glossary_exact=USE_GLOSSARY_EXACT,
     review_enabled=AI_REVIEW_ENABLED,

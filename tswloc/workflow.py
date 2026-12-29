@@ -13,12 +13,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import traceback
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 from .dossier import build_dossier
 from .kb_loader import KnowledgeBase, load_kb
@@ -93,6 +94,33 @@ def _resolve_setting(
     return {'value': default_val, 'source': 'default'}
 
 
+def resolve_input_zip(work_root: Path, name: str = 'AUTO_LATEST') -> Path:
+    inputs = Path(work_root) / 'inputs'
+    if name and name != 'AUTO_LATEST':
+        path = inputs / name
+        if path.is_file():
+            return path
+        raise FileNotFoundError(f'找不到指定输入包 {path}')
+    required = {'meta.json', 'strings.json', 'dlc_tables.json', 'mod_tables.json'}
+    for path in sorted(inputs.glob('*.zip'), key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True):
+        try:
+            with ZipFile(path) as archive:
+                if required.issubset(archive.namelist()):
+                    return path
+        except BadZipFile:
+            continue
+    raise FileNotFoundError(f'请将翻译输入 ZIP 放在 {inputs}')
+
+
+def _resolve_tm_reuse(user_val: bool | None, zip_val: Any, kb_val: Any) -> dict[str, Any]:
+    value = os.getenv('TSW_CN_REUSE_TM', '').strip().lower()
+    if user_val is None and value:
+        if value not in ('1', 'true', 'on', 'yes', '0', 'false', 'off', 'no'):
+            raise ValueError('TSW_CN_REUSE_TM 取值无效，请用 1 开启跨批次复用，或用 0 关闭')
+        return {'value': value in ('1', 'true', 'on', 'yes'), 'source': 'env:TSW_CN_REUSE_TM'}
+    return _resolve_setting(user_val, zip_val, kb_val, False)
+
+
 class TranslationWorkflow:
     """Single canonical workflow shared by Ordinary Notebook, Unattended Notebook, and Studio CLI."""
 
@@ -119,7 +147,8 @@ class TranslationWorkflow:
         self.active_review_max_workers = int(cfg.review_max_workers or cfg.max_workers or 1)
 
         # Compute deterministic input ZIP digest for strict run/input isolation
-        self.input_sha = hashlib.sha256(Path(cfg.input_zip).read_bytes()).hexdigest()[:16]
+        with Path(cfg.input_zip).open('rb') as stream:
+            self.input_sha = hashlib.file_digest(stream, 'sha256').hexdigest()[:16]
         self.storage = RunStorage(cfg.work_root, run_tag=cfg.run_tag, input_sha=self.input_sha)
         self.kb: KnowledgeBase = self._load_kb_from_input_or_dir()
         self.rules = RulesEngine(self.kb)
@@ -174,8 +203,8 @@ class TranslationWorkflow:
 
         self.effective_config: dict[str, dict[str, Any]] = {
             'input_compatibility': {'value': self.input_compatibility, 'source': 'zip_meta'},
-            'reuse_drive_tm': _resolve_setting(
-                cfg.reuse_drive_tm, zip_sel.get('reuse_previous_drive_tm'), kb_sel.get('reuse_previous_drive_tm'), False,
+            'reuse_drive_tm': _resolve_tm_reuse(
+                cfg.reuse_drive_tm, zip_sel.get('reuse_previous_drive_tm'), kb_sel.get('reuse_previous_drive_tm'),
             ),
             'reuse_official_tm': _resolve_setting(
                 cfg.reuse_official_tm, zip_sel.get('reuse_official_as_tm'), kb_sel.get('reuse_official_as_tm'), False,
@@ -258,6 +287,11 @@ class TranslationWorkflow:
             'individual': len(p['individual_queue']),
             'source_bytes': p['source_bytes'],
             'layers': dict(p['layer_counts']),
+            'work_root': str(self.cfg.work_root),
+            'run_tag': self.cfg.run_tag,
+            'resume': True,
+            'reuse_tm': self.effective_config['reuse_drive_tm'],
+            'cache_hits': p.get('cache_hits', {}),
             'input_compatibility': self.input_compatibility,
             'input_sha': self.input_sha,
         }
@@ -299,11 +333,22 @@ class TranslationWorkflow:
             max_rows=max_rows, max_workers=self.active_max_workers, watchdog=self._make_watchdog(),
         )
 
+    def _adopt_reused(self, plan: dict[str, Any]) -> None:
+        # Freeze adopted texts even if a different batch is edited or the
+        # environment switch changes before the next restart.
+        if plan.get('reused_tm'):
+            self.storage.append_ai_tm(plan['reused_tm'])
+            plan['reused_tm'] = []
+        if plan.get('reused_stations'):
+            self.storage.append_station_tm(plan['reused_stations'])
+            plan['reused_stations'] = []
+
     def run_translate(self, *, client: OpenAICompatClient | None = None) -> dict[str, Any]:
         cli = client or self.main_client
         if cli is None:
             raise RuntimeError('run_translate 需要提供 main_client')
         plan = self.plan()
+        self._adopt_reused(plan)
         self.confirmed_stubborn = False
         stall_rounds = 0
         wd = self._make_watchdog()
@@ -364,6 +409,7 @@ class TranslationWorkflow:
         cli = client or self.review_client or self.main_client
         if cli is None:
             raise RuntimeError('run_review 需要提供 review_client 或 main_client')
+        self._adopt_reused(plan)
         rev_workers = int(self.active_review_max_workers or self.active_max_workers or 1)
         stats = run_review_and_arbiter(
             plan, kb=self.kb, rules=self.rules, storage=self.storage,

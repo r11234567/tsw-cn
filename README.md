@@ -9,8 +9,8 @@
 ~~~powershell
 python -m pip install requests tqdm
 python check_kb.py --audit-dicts
-python extract_pack.py --mode dlc --out output/TSW7-DLC-Input.zip
-$job = @('--input', 'output/TSW7-DLC-Input.zip', '--work', 'output/v10/work', '--run-tag', 'v10-dlc-01')
+python extract_pack.py --mode dlc --out tsw-cn/inputs/TSW7-DLC-Input.zip
+$job = @('--input', 'tsw-cn/inputs/TSW7-DLC-Input.zip', '--run-tag', 'v10-dlc-01')
 python studio.py plan @job
 ~~~
 
@@ -18,11 +18,27 @@ python studio.py plan @job
 
 ## 运行翻译
 
+### 断点续跑和跨批次复用
+
+工作目录默认是本机仓库下的 `tsw-cn/` 或 Colab 的 `MyDrive/tsw-cn/`。旧工作目录不读取、不迁移。输入包放在 `inputs/`，翻译记忆在 `library/`，每批的断点和报告在 `outputs/runs/`。本机提取缓存写在 `tsw-cn/cache/extract/`。Colab 跨会话续跑要保持 `SAVE_TO_DRIVE=True`。
+
+| 想做什么 | 怎么设置 |
+| --- | --- |
+| 断线后续跑 | 工作目录、`RUN_TAG` 和 ZIP 内容保持不变。文件改名不影响进度。 |
+| 开新批次，沿用译文 | 换一个 `RUN_TAG`，设 `TSW_CN_REUSE_TM=1`。同一输入的历史译文和站名可复用，本批次已保存的版本优先。 |
+| 开新批次，重新翻译 | 换一个 `RUN_TAG`，设 `TSW_CN_REUSE_TM=0`。只关闭跨批次复用会保留本批次进度。 |
+
+在创建工作流前设置环境变量。PowerShell 用 `$env:TSW_CN_REUSE_TM = '1'`，Notebook 在配置格用 `import os` 和 `os.environ['TSW_CN_REUSE_TM'] = '1'`。改成 `'0'` 可明确关闭。命令行 `--reuse-drive-tm`、`--no-reuse-drive-tm` 或 Python 显式设置优先于环境变量。未设置时沿用输入包、文库的策略，仓库默认关闭。官中记忆另行控制。
+
+查看启动摘要中的 `run_tag`、`input_sha`、`reuse_tm` 和 `cache_hits`。`resumed` 表示本批次命中的译文数，`reused` 表示采用其他批次的译文数。切换入口时请显式使用相同的 `--run-tag` 或 `RUN_TAG`。有多个 ZIP 时建议明确指定 `--input` 或 `INPUT_ZIP`。
+
+站名和初译按成功的小批次落盘。二审和润色中断后，完全相同的模型请求可重用已校验的响应，仍须执行写回检查。仲裁的待办和裁决单独保存。正在请求、尚未写盘的部分会重试。更换批次或 ZIP 后不会继承审核通过记录。未决必审项继续阻止正式打包。
+
 ### Colab
 
 1. 上传 [交互版](TSW7-Colab-L4-Studio.ipynb) 或 [无人值守版](TSW7-Colab-Unattended-Full.ipynb)。选择 GPU 运行时。
-2. 使用 Google Drive 时，把输入 ZIP 放到 `MyDrive/TSW7-LocStudio/inputs/`。如果有多个 ZIP，建议显式填写 `INPUT_ZIP`。默认 `AUTO_LATEST` 取最后修改的 ZIP。
-3. 新一轮全量翻译使用新的 `RUN_TAG`，关闭历史记忆复用。中断续跑保持输入 ZIP 和标签不变。仅二审模式 `REVIEW_ONLY` 跳过初译，不会补齐漏译。
+2. 使用 Google Drive 时，把输入 ZIP 放到 `MyDrive/tsw-cn/inputs/`。如果有多个 ZIP，建议显式填写 `INPUT_ZIP`。默认 `AUTO_LATEST` 取最后修改的翻译输入包，跳过损坏的 ZIP 和无关文件。
+3. 在配置格核对 `RUN_TAG` 和复用开关。仅二审模式 `REVIEW_ONLY` 跳过初译，不会补齐漏译。
 4. 在交互版按顺序执行，或用无人值守版全部运行。核对 `releases/` 下的成品及 `RUN_SUMMARY.md`。
 
 Notebook 已内嵌核心模块。改动 Python 核心后须重新生成两本。只改文库时，重新提取 ZIP 才会带入新的快照。
@@ -56,7 +72,7 @@ python studio.py pack @job
 辅助工具从仓库根目录用 `python -m tools.模块名` 调用。离线核对会解包并检查文本、哈希和结构。
 
 ~~~powershell
-python -m tools.audit_paks --input output/TSW7-DLC-Input.zip --dlc-pak output/v10/work/outputs/TSW7-ZH-DLC.pak --out output/audit_report.csv
+python -m tools.audit_paks --input tsw-cn/inputs/TSW7-DLC-Input.zip --dlc-pak tsw-cn/outputs/TSW7-ZH-DLC.pak --out output/audit_report.csv
 python -m tools.qa_check --help
 python -m tools.glossary_workbench --help
 ~~~

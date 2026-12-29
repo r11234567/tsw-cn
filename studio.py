@@ -18,7 +18,7 @@ from tools.benchmark import l4_profiles, sweep
 from commercial_api import BudgetStop, CommercialClient
 from tools.setup_4060 import BINARY, WEIGHTS
 from tswloc.llm_client import LlamaServerManager, OpenAICompatClient, detect_gpu_tier
-from tswloc.workflow import TranslationWorkflow, WorkflowConfig
+from tswloc.workflow import TranslationWorkflow, WorkflowConfig, resolve_input_zip
 
 ROOT = Path(__file__).resolve().parent
 REPAK = ROOT / 'tools' / 'repak.exe'
@@ -33,8 +33,8 @@ def arguments(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('action', nargs='?', choices=('plan', 'bench', 'run', 'pack'), default='plan')
     p.add_argument('--mode', choices=PRESETS, default='4060')
-    p.add_argument('--input', type=Path, default=ROOT / 'output/v8/TSW7-V8-Input.zip')
-    p.add_argument('--work', type=Path, default=ROOT / 'output/v8/work')
+    p.add_argument('--input', type=Path, help='默认选取工作目录 inputs 下最新的翻译输入 ZIP')
+    p.add_argument('--work', type=Path, default=ROOT / 'tsw-cn')
     p.add_argument('--pak', action='append', help='Exact DLC or Mod name, repeatable')
     p.add_argument('--scope', choices=('all', 'dlc', 'mods'), default='all')
     p.add_argument('--run-tag')
@@ -56,9 +56,9 @@ def arguments(argv=None):
     p.add_argument('--budget', type=float)
     p.add_argument('--prices', nargs=2, type=float, metavar=('INPUT', 'OUTPUT'), help='Per million tokens, same unit as budget')
     p.add_argument('--reuse-drive-tm', dest='reuse_drive_tm', action='store_true', default=None,
-                   help='Explicitly reuse historical Drive TM across runs (overrides ZIP/KB policy)')
+                   help='Explicitly reuse historical translations across runs (overrides TSW_CN_REUSE_TM)')
     p.add_argument('--no-reuse-drive-tm', dest='reuse_drive_tm', action='store_false',
-                   help='Explicitly disable cross-run Drive TM reuse (overrides ZIP/KB policy)')
+                   help='Explicitly disable cross-run reuse (overrides TSW_CN_REUSE_TM)')
     p.add_argument('--max-calls', type=int, default=20)
     args = p.parse_args(argv)
 
@@ -106,7 +106,7 @@ def _build_workflow(args) -> TranslationWorkflow:
     review_on = (args.mode == 'l4') and not (args.no_review or args.endpoint)
     cfg = WorkflowConfig(
         work_root=args.work,
-        input_zip=args.input,
+        input_zip=args.input or resolve_input_zip(args.work),
         run_tag=args.run_tag,
         repak_bin=repak_bin,
         scope=args.scope,

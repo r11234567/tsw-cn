@@ -27,11 +27,11 @@ REPAK = ROOT / 'tools' / 'repak.exe'
 GLOSSARY_CSV = ROOT / 'kb/dictionaries/glossary.csv'
 CURATED_OVERRIDES_PATH = ROOT / 'kb/dictionaries/curated_overrides.json'
 DICTIONARIES_DIR = ROOT / 'kb/dictionaries'
-CACHE_DIR = ROOT / 'cache'
+CACHE_DIR = ROOT / 'tsw-cn' / 'cache' / 'extract'
 INDEX_CACHE_PATH = CACHE_DIR / 'pak_index_cache.json'
 MOD_SNAPSHOT_PATH = CACHE_DIR / 'last_mod_snapshot.json'
 MOD_KEY_REGISTRY_PATH = CACHE_DIR / 'mod_key_registry.json'
-OUTPUT_DIR = ROOT / 'output'
+OUTPUT_DIR = ROOT / 'tsw-cn' / 'inputs'
 
 DEFAULT_DLC_DIR = Path(r'E:\SteamLibrary\steamapps\common\Train Sim World 7\WindowsNoEditor\TS2Prototype\Content\DLC')
 DEFAULT_CORE_DIR = Path(r'E:\SteamLibrary\steamapps\common\Train Sim World 7\WindowsNoEditor\TS2Prototype\Content\Paks')

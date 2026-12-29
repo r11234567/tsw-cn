@@ -23,10 +23,12 @@ from pathlib import Path
 GPU_TIER = 'auto'
 L4_QUANT = 'Q5_K_M'
 SCOPE = 'all'
-INPUT_ZIP = 'TSW7-Full-Input.zip'
+INPUT_ZIP = 'AUTO_LATEST'
 RUN_TAG = 'studio-v10-clean-Q5_K_M'
 
-REUSE_DRIVE_TM = None
+# 同一 RUN_TAG 和输入包自动续跑。跨批次复用默认关闭，取消下面两行注释即可开启。
+# import os
+# os.environ['TSW_CN_REUSE_TM'] = '1'
 REUSE_OFFICIAL_TM = None
 USE_GLOSSARY_EXACT = True
 DOSSIER_ENABLED = False
@@ -48,7 +50,7 @@ UNATTENDED_AUTO_UNASSIGN = True
 UNATTENDED_UNASSIGN_FLUSH_SEC = 15
 UNATTENDED_RELEASE_PREFIX = 'v10-clean-auto'
 SAVE_TO_DRIVE = True
-LOCAL_WORK_DIR = '.'
+LOCAL_WORK_DIR = 'tsw-cn'
 LLAMA_SERVER_BIN = 'llama-server'
 REPAK_BIN = 'repak'
 
@@ -60,19 +62,16 @@ except ImportError:
 IN_COLAB = files is not None and Path('/content').is_dir()
 if IN_COLAB and SAVE_TO_DRIVE:
     drive.mount('/content/drive')
-    WORK_ROOT = Path('/content/drive/MyDrive/TSW7-LocStudio')
+    WORK_ROOT = Path('/content/drive/MyDrive/tsw-cn')
 else:
     WORK_ROOT = Path(LOCAL_WORK_DIR).expanduser().resolve()
 
 INPUT_DIR = WORK_ROOT / 'inputs'
 INPUT_DIR.mkdir(parents=True, exist_ok=True)
-LOCAL_CACHE = (Path('/content') if IN_COLAB else Path.home() / '.cache') / 'tsw7-studio'
+LOCAL_CACHE = (Path('/content') if IN_COLAB else Path.home() / '.cache') / 'tsw-cn'
 LOCAL_CACHE.mkdir(parents=True, exist_ok=True)
 
-INPUT_FILE = Path(INPUT_ZIP) if Path(INPUT_ZIP).is_file() else (INPUT_DIR / INPUT_ZIP)
-if not INPUT_FILE.is_file():
-    raise FileNotFoundError(f'未找到输入包: {INPUT_FILE}')
-
+INPUT_FILE = resolve_input_zip(WORK_ROOT, INPUT_ZIP)
 GPU_NAME, GPU_PROFILE = detect_gpu_tier(GPU_TIER)
 EFFECTIVE_MAIN_MODEL = GPU_PROFILE['main_model']
 EFFECTIVE_REVIEW_MODEL = GPU_PROFILE['review_model']
@@ -90,7 +89,6 @@ CFG = WorkflowConfig(
     run_tag=RUN_TAG,
     repak_bin=_repak_path,
     scope=SCOPE,
-    reuse_drive_tm=REUSE_DRIVE_TM,
     reuse_official_tm=REUSE_OFFICIAL_TM,
     use_glossary_exact=USE_GLOSSARY_EXACT,
     dossier_enabled=DOSSIER_ENABLED,

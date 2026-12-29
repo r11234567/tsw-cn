@@ -20,6 +20,7 @@ from .text_utils import (
     infer_text_role,
     is_polysemous_ctx_term,
     is_translatable,
+    is_valid_translation,
     load_routes_countries_from_dict,
     needs_context_isolated_tm,
     normalize_zh_punctuation,
@@ -220,6 +221,9 @@ def build_work_plan(
     resolved_layers: dict[str, tuple[str, str]] = {}
     resolved_scoped: dict[tuple[str, str], str] = {}
     layer_counts: Counter[str] = Counter()
+    cache_hits = {'resumed': 0, 'reused': 0}
+    reused = {}
+    reused_stations = {}
     station_texts: dict[str, str] = {}
     station_regions: dict[str, str] = {}
     station_queue: list[str] = []
@@ -307,7 +311,19 @@ def build_work_plan(
             stations = (svc['origin'], svc['destination']) if svc else tuple((loc or {}).get('places', ()))
             low_station = False
             for station in stations:
-                record = station_tm.get(text_sha16(f'{region}::{station}'))
+                station_key = text_sha16(f'{region}::{station}')
+                record = station_tm.get(station_key)
+                if record and record.get('run') != storage.run_tag:
+                    zh = record.get('zh') or ''
+                    if (record.get('s') != station or not HAN.search(zh)
+                            or (rules and rules.hard_rejection_reasons(station, zh, mode='station'))
+                            or (rules and rules.check_p1(station, zh, stage='translate_hard'))):
+                        del station_tm[station_key]
+                        record = None
+                    else:
+                        reused_stations[station_key] = {
+                            'k': station_key, 's': station, 'zh': zh, 'region': region, 'reused_from': record['run'],
+                        }
                 if record and assess_station_confidence(station, record.get('zh', ''))[0] == 'low':
                     low_station = True
             item_meta[wid] = {
@@ -366,11 +382,19 @@ def build_work_plan(
                 _record_resolved('curated_override', cur_hit)
                 continue
 
-            # 3. Current-run AI TM (scoped key first, global fallback ONLY when not isolated)
+            # 3. Current-run or explicitly enabled historical AI TM (scoped key first, global fallback ONLY when not isolated)
             tm_rec = ai_tm.get(tm_key) or (None if isolate_tm else ai_tm.get(sid))
-            if tm_rec and tm_rec.get('zh'):
+            historical = tm_rec and tm_rec.get('run') != storage.run_tag
+            if historical and (force_all or any(pk.lower() in force_paks_low for pk in target_paks)
+                               or tm_rec.get('s') != src or not is_valid_translation(src, tm_rec.get('zh') or '')):
+                tm_rec = None
+            if tm_rec and tm_rec.get('zh') and tm_rec.get('s', src) == src:
                 zh_cached = str(tm_rec['zh'])
                 if rules is None or not rules.check_p1(src, zh_cached, stage='translate_hard'):
+                    cache_hits['reused' if historical else 'resumed'] += 1
+                    if historical:
+                        reused[tm_key] = {'k': tm_key, 'sid': sid, 'wid': wid, 's': src, 'zh': zh_cached,
+                                          'pak': pak_name, 'layer': 'ai_tm', 'reused_from': tm_rec['run']}
                     _record_resolved('ai_tm', zh_cached)
                     continue
 
@@ -446,6 +470,9 @@ def build_work_plan(
         'resolved_layers': resolved_layers,
         'resolved_scoped': resolved_scoped,
         'layer_counts': dict(layer_counts),
+        'cache_hits': cache_hits,
+        'reused_tm': list(reused.values()),
+        'reused_stations': list(reused_stations.values()),
         'key_edits': key_edits,
         'manual_map': manual_map,
         'station_tm': {k: str(v['zh']) for k, v in station_tm.items() if v.get('zh')},

@@ -166,23 +166,31 @@ class RunStorage:
         if not rows:
             return
         payload = ''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rows).encode('utf-8')
-        with self._lock:
-            existing = path.read_bytes() if path.is_file() else b''
-            _atomic_write_bytes(path, existing + payload)
+        # A failed write may leave a torn final line. Separate the next batch
+        # so repair can quarantine that line without losing the next record.
+        with self._lock, path.open('a+b') as stream:
+            if stream.tell():
+                stream.seek(-1, os.SEEK_END)
+                if stream.read(1) != b'\n':
+                    stream.write(b'\n')
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
 
     def _matches_input_sha(self, rec: dict[str, Any]) -> bool:
-        if not self.input_sha:
-            return True
-        rec_sha = str(rec.get('input_sha') or '')
-        return rec_sha in ('', self.input_sha)
+        return str(rec.get('input_sha') or '') == self.input_sha
 
-    def _filter_run(self, rows: list[dict[str, Any]], *, reuse_all_runs: bool = False) -> list[dict[str, Any]]:
-        if reuse_all_runs:
-            return rows
-        return [
-            r for r in rows
-            if r.get('run') == self.run_tag and self._matches_input_sha(r)
-        ]
+    def _filter_run(self, rows: list[dict[str, Any]], *, reuse_all_runs: bool = False,
+                    station: bool = False) -> list[dict[str, Any]]:
+        current, history = [], []
+        for row in rows:
+            if self._matches_input_sha(row) and row.get('run') == self.run_tag:
+                current.append(row)
+            elif reuse_all_runs and row.get('run') and row.get('run') != self.run_tag:
+                if self._matches_input_sha(row) or (station and not row.get('input_sha') and row.get('s')):
+                    history.append(row)
+        # Last write wins within a batch. Current edits always outrank imports.
+        return history + current
 
     def _filter_done(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return [
@@ -191,6 +199,28 @@ class RunStorage:
             and r.get('audit_ver') == self.audit_rule_version
             and self._matches_input_sha(r)
         ]
+
+    def load_replies(self, stage: str) -> dict[str, str]:
+        path = self.run_output_dir / f'{stage}_checkpoint.jsonl'
+        return {r['key']: r['raw'] for r in self._filter_done(self._read_jsonl_safe(path))
+                if isinstance(r.get('key'), str) and isinstance(r.get('raw'), str)}
+
+    def save_reply(self, stage: str, key: str, raw: str) -> None:
+        self._append_jsonl(self.run_output_dir / f'{stage}_checkpoint.jsonl', [{
+            'run': self.run_tag, 'input_sha': self.input_sha, 'audit_ver': self.audit_rule_version,
+            'key': key, 'raw': raw,
+        }])
+
+    def clear_replies(self, stage: str, completed: set[str]) -> None:
+        # A pilot may finish while other packages still have interrupted work.
+        path = self.run_output_dir / f'{stage}_checkpoint.jsonl'
+        with self._lock:
+            remaining = [r for r in self._read_jsonl_safe(path) if r.get('key') not in completed]
+            if remaining:
+                data = ''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in remaining)
+                _atomic_write_text(path, data)
+            else:
+                path.unlink(missing_ok=True)
 
     def _validate_ledger_identity(self, loaded: dict[str, Any], path_name: str) -> None:
         rec_run = loaded.get('run')
@@ -249,7 +279,7 @@ class RunStorage:
     # --- Station Cache ---
     def load_station_tm(self, *, reuse_all_runs: bool = False) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
-        for rec in self._filter_run(self._read_jsonl_safe(self.station_tm_path), reuse_all_runs=reuse_all_runs):
+        for rec in self._filter_run(self._read_jsonl_safe(self.station_tm_path), reuse_all_runs=reuse_all_runs, station=True):
             k = str(rec.get('k') or '')
             if k:
                 out[k] = rec

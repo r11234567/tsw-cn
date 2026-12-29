@@ -4,6 +4,7 @@ Layer 4 (L4): may import only L1-L3 (`kb_loader`, `text_utils`, `rules_engine`, 
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from typing import Any
@@ -23,6 +24,37 @@ from .text_utils import (
     is_valid_translation,
     text_sha16,
 )
+
+
+class _ReviewCheckpoint:
+    """Replay only identical model requests. A reply never grants audit approval."""
+
+    def __init__(self, storage: RunStorage, stage: str, client: OpenAICompatClient):
+        self.storage, self.stage, self.client = storage, stage, client
+        self.cached = storage.load_replies(stage)
+        self.completed: set[str] = set()
+
+    def request(self, prompt: str, payload: list[dict], temperature: float):
+        body = json.dumps(payload, ensure_ascii=False)
+        identity = json.dumps([getattr(self.client, 'model', ''), temperature, prompt, body], ensure_ascii=False)
+        key = hashlib.sha256(identity.encode('utf-8')).hexdigest()
+        if key in self.cached:
+            return self.cached[key], (key, None)
+        raw = self.client.complete(prompt, body, temperature=temperature)
+        return raw, (key, raw)
+
+    def persist(self, result):
+        # Called by the coordinator only after the parser validated the batch.
+        checkpoint = result[-1]
+        if checkpoint is not None:
+            key, raw = checkpoint
+            if raw is not None:
+                self.storage.save_reply(self.stage, key, raw)
+            self.completed.add(key)
+
+    def finish(self):
+        if self.completed:
+            self.storage.clear_replies(self.stage, self.completed)
 
 
 def _parse_single_review_item(item: Any) -> tuple[str, str, str]:
@@ -225,6 +257,7 @@ def run_review_stage(
     done_rows: list[dict[str, Any]] = []
     tm_updates: list[dict[str, Any]] = []
 
+    replies = _ReviewCheckpoint(storage, 'critic', client)
     for tier_name, prompt_name, tier_items in batches_by_tier:
         if not tier_items:
             continue
@@ -233,18 +266,20 @@ def run_review_stage(
 
         def _work(chunk: list[dict[str, Any]]):
             req_payload = [{'id': c['wid'], 'src': c['source'], 'zh': c['zh'], 'reasons': c['reasons'], 'terms': c.get('terms') or {}, **c['references']} for c in chunk]
-            raw = client.complete(sys_prompt, json.dumps(req_payload, ensure_ascii=False), temperature=0.2)
+            raw, checkpoint = replies.request(sys_prompt, req_payload, 0.2)
             try:
-                return chunk, _parse_review_response(raw, chunk), None
+                return chunk, _parse_review_response(raw, chunk), None, checkpoint
             except ResponseProtocolError:
                 raise
             except ValueError as exc:
                 # Keep invalid mandatory verdicts visible in the unresolved ledger.
                 if not any(c['is_mandatory'] for c in chunk):
                     raise ResponseProtocolError(str(exc)) from exc
-                return chunk, None, exc
+                return chunk, None, exc, None
 
-        for chunk, parsed_map, exc in run_parallel_batches(chunks, _work, max_workers=max_workers, watchdog=watchdog):
+        for chunk, parsed_map, exc, _ in run_parallel_batches(
+            chunks, _work, max_workers=max_workers, watchdog=watchdog, on_result=replies.persist,
+        ):
             if exc is not None:
                 for c in chunk:
                     if c['is_mandatory']:
@@ -341,6 +376,7 @@ def run_review_stage(
     if done_rows:
         storage.append_review_done(done_rows)
     storage.merge_mandatory_audit_state(upserts=upserts, resolved_keys=resolved_keys)
+    replies.finish()
     plan['resolved_layers'] = resolved
     plan['resolved_scoped'] = resolved_scoped
 
@@ -419,7 +455,10 @@ def run_arbiter_stage(
             decisions.append((f, _arbiter_verdict(ans, f['old_zh'], f['new_zh'])))
         return decisions
 
-    batches = run_parallel_batches(chunks, _work, max_workers=max_workers, watchdog=watchdog)
+    def _persist(decisions):
+        storage.update_arbitrations(pending=[{**f, 'decision': list(d)} for f, d in decisions])
+
+    batches = run_parallel_batches(chunks, _work, max_workers=max_workers, watchdog=watchdog, on_result=_persist)
     replay = []
     for f in flagged:
         if 'decision' in f:
@@ -521,7 +560,8 @@ def select_long_prose_polish_candidates(
         layer, zh = pair
         if layer in ('literal', 'manual_override', 'curated_override', 'track_assembled', 'formation_composed'):
             continue
-        if meta['tm_key'] in pending or (skip_done and meta['tm_key'] in done):
+        prior = done.get(meta['tm_key'])
+        if meta['tm_key'] in pending or (prior and prior.get('zh_hash') == text_sha16(zh.strip(' '))):
             continue
         role = meta.get('role', 'general')
         if role in ('cab_ui', 'timetable'):
@@ -575,19 +615,22 @@ def run_polish_stage(
     direct = 0
     staged = 0
 
+    replies = _ReviewCheckpoint(storage, 'polish', client)
     chunks = [candidates[i:i + max(1, batch_rows)] for i in range(0, len(candidates), max(1, batch_rows))]
 
     def _work(chunk: list[dict[str, Any]]):
         payload = [{'id': c['wid'], 'role': c['role'], 'src': c['source'], 'zh': c['zh'], **c['references']} for c in chunk]
-        raw = client.complete(sys_prompt, json.dumps(payload, ensure_ascii=False), temperature=0.35)
+        raw, checkpoint = replies.request(sys_prompt, payload, 0.35)
         items = aligned_response(raw, [c['wid'] for c in chunk])
-        return [(c, _parse_single_review_item(item)) for c, item in zip(chunk, items)]
+        return [(c, _parse_single_review_item(item)) for c, item in zip(chunk, items)], checkpoint
 
-    for batch in run_parallel_batches(chunks, _work, max_workers=max_workers, watchdog=watchdog):
+    for batch, _ in run_parallel_batches(
+        chunks, _work, max_workers=max_workers, watchdog=watchdog, on_result=replies.persist,
+    ):
         for c, (kind, new_zh, note) in batch:
             new_zh = restore_edge_tabs(c['source'], new_zh)
             if kind == 'OK' or new_zh.strip(' ') == c['zh'].strip(' '):
-                done_rows.append({'k': c['tm_key'], 'status': 'OK'})
+                done_rows.append({'k': c['tm_key'], 'status': 'OK', 'zh_hash': text_sha16(c['zh'].strip(' '))})
                 continue
             dec, reason = rules.evaluate_writeback(c['source'], c['zh'], new_zh, pak_name=c['pak'], stage_semantic=stage_proposals)
             if dec == 'allow_direct' and not rules.check_p1(c['source'], new_zh, stage='pack_gate'):
@@ -602,7 +645,7 @@ def run_polish_stage(
                 tm_updates.append({'k': c['tm_key'], 'sid': raw_sid, 'wid': wid, 's': c['source'], 'zh': zh_final, 'layer': 'long_prose_polish', 'pak': c['pak']})
                 review_done_sync.append({'k': c['tm_key'], 'wid': wid, 'sid': raw_sid, 'pak': c['pak'], 'tier': 'polish', 'status': 'direct', 'zh_hash': text_sha16(zh_final.strip(' '))})
                 records.append({'sid': raw_sid, 'ctx': c['pak'], 'status': 'direct', 'source': c['source'], 'old_zh': c['zh'], 'new_zh': zh_final, 'note': note})
-                done_rows.append({'k': c['tm_key'], 'status': 'direct'})
+                done_rows.append({'k': c['tm_key'], 'status': 'direct', 'zh_hash': text_sha16(zh_final.strip(' '))})
                 direct += 1
             else:
                 proposal_rows.append({
@@ -610,7 +653,7 @@ def run_polish_stage(
                     'reason': reason, 'source': c['source'], 'old_zh': c['zh'], 'proposed_zh': new_zh.strip(' '), 'note': note,
                 })
                 records.append({'sid': c['sid'], 'ctx': c['pak'], 'status': 'staged', 'source': c['source'], 'old_zh': c['zh'], 'new_zh': new_zh.strip(' '), 'note': note})
-                done_rows.append({'k': c['tm_key'], 'status': 'staged'})
+                done_rows.append({'k': c['tm_key'], 'status': 'staged', 'zh_hash': text_sha16(c['zh'].strip(' '))})
                 staged += 1
 
     if tm_updates:
@@ -620,9 +663,10 @@ def run_polish_stage(
     if records:
         storage.write_polish_changes_csv(records)
     if done_rows:
+        if review_done_sync:
+            storage.append_review_done(review_done_sync)
         storage.append_polish_done(done_rows)
-    if review_done_sync:
-        storage.append_review_done(review_done_sync)
+    replies.finish()
     plan['resolved_layers'] = resolved
     plan['resolved_scoped'] = resolved_scoped
     return {'polished': len(records), 'direct': direct, 'staged': staged}

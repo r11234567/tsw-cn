@@ -29,7 +29,7 @@ CELL_MD_HEADER = """
 - **`batch_replace`（仅需批量替换）**：句子通顺，仅个别烂词/术语错误（附带精确 `find -> replace`）
 - **`retranslate`（不合格需重翻）**：硬伤/漏翻/语序崩坏/语义错误（附带原因）
 
-**备份与下载**：进度每 30 秒实时备份至 `MyDrive/TSW7-LocStudio/official_audit/`（断线续审），第 5 节完成后自动打包 **`TSW7-Official-Audit-Results-*.zip`** 备份到 Drive 并弹出浏览器直接下载。
+**备份与下载**：进度每 30 秒实时备份至 `MyDrive/tsw-cn/official_audit/`（断线续审），第 5 节完成后自动打包 **`TSW7-Official-Audit-Results-*.zip`** 备份到 Drive 并弹出浏览器直接下载。
 """
 
 
@@ -37,8 +37,8 @@ CELL_1_CONFIG = """
 # ==============================================================================
 # 1. 配置区（V2 极速版：默认已针对 L4 / A100 / G4 优化）
 # ==============================================================================
-INPUT_ZIP = 'TSW7-All-DLC-EN-DE-ZH.zip'  # 放在 MyDrive/TSW7-LocStudio/inputs/，找不到会自动弹出上传框
-DRIVE_BASE_DIR = '/content/drive/MyDrive/TSW7-LocStudio'
+INPUT_ZIP = 'TSW7-All-DLC-EN-DE-ZH.zip'  # 放在 MyDrive/tsw-cn/inputs/，找不到会自动弹出上传框
+DRIVE_BASE_DIR = '/content/drive/MyDrive/tsw-cn'
 AUDIT_RUN_TAG = 'official-audit-v2'      # 独立进度批次名，同名断线自动续审
 
 # 模型选择：
@@ -101,7 +101,7 @@ except ImportError:
     drive = files = None
 
 IN_COLAB = files is not None and Path('/content').is_dir()
-LOCAL_CACHE = Path('/content/tsw7-studio') if IN_COLAB else (Path.home() / '.cache' / 'tsw7-studio')
+LOCAL_CACHE = Path('/content/tsw-cn') if IN_COLAB else (Path.home() / '.cache' / 'tsw-cn')
 LOCAL_WORK = Path('/content/tsw7-official-audit') if IN_COLAB else (Path.cwd() / 'official_audit_work')
 LOCAL_CACHE.mkdir(parents=True, exist_ok=True)
 LOCAL_WORK.mkdir(parents=True, exist_ok=True)

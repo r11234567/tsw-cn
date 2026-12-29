@@ -14,6 +14,7 @@ import shutil
 import socket
 import subprocess
 import tarfile
+import tempfile
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
@@ -203,6 +204,7 @@ def run_parallel_batches(
     max_workers: int = 1,
     watchdog: StallWatchdog | None = None,
     poll_interval_sec: float = 0.05,
+    on_result: Callable[[Any], None] | None = None,
 ) -> list[Any]:
     """Execute independent batches sequentially or concurrently while enforcing StallWatchdog."""
     if not batches:
@@ -212,6 +214,8 @@ def run_parallel_batches(
         results: list[Any] = []
         for batch in batches:
             res = worker_fn(batch)
+            if on_result:
+                on_result(res)
             results.append(res)
         return results
 
@@ -232,9 +236,12 @@ def run_parallel_batches(
                 if watchdog is not None:
                     watchdog.check()
                 continue
-            for fut in done:
+            # Persist successful siblings before propagating a simultaneous failure.
+            for fut in sorted(done, key=lambda f: f.cancelled() or f.exception() is not None):
                 idx = pending.pop(fut)
                 results_by_idx[idx] = fut.result()
+                if on_result:
+                    on_result(results_by_idx[idx])
                 if watchdog is not None:
                     watchdog.heartbeat()
     except BaseException:
@@ -395,6 +402,19 @@ class OpenAICompatClient:
         return translations
 
 
+def _copy_model(source: Path, destination: Path) -> None:
+    # A disconnected Drive must never leave a partial GGUF at the cache hit path.
+    with tempfile.NamedTemporaryFile(dir=destination.parent, suffix='.part', delete=False) as tmp:
+        partial = Path(tmp.name)
+    try:
+        shutil.copy2(source, partial)
+        if partial.stat().st_size != source.stat().st_size:
+            raise OSError(f'Incomplete model copy: {destination.name}')
+        partial.replace(destination)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
 class LlamaServerManager:
     """Manages local or Colab llama-server lifecycle with optional auto-bootstrap, OOM backoff & Drive GGUF caching."""
 
@@ -409,7 +429,7 @@ class LlamaServerManager:
         auto_bootstrap: bool = False,
     ):
         self.binary = Path(binary)
-        self.cache_dir = Path(cache_dir) if cache_dir else (Path.home() / '.cache' / 'tsw7-studio')
+        self.cache_dir = Path(cache_dir) if cache_dir else (Path.home() / '.cache' / 'tsw-cn')
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.drive_models_dir = Path(drive_models_dir) if drive_models_dir else None
         self.port = port
@@ -457,7 +477,7 @@ class LlamaServerManager:
         if self.drive_models_dir and self.drive_models_dir.is_dir():
             mirror = self.drive_models_dir / filename
             if mirror.is_file() and mirror.stat().st_size > 1_000_000:
-                shutil.copy2(mirror, local_path)
+                _copy_model(mirror, local_path)
                 return local_path
         ensure_python_dep('huggingface_hub')
         from huggingface_hub import hf_hub_download
@@ -465,7 +485,7 @@ class LlamaServerManager:
         if self.drive_models_dir:
             try:
                 self.drive_models_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(downloaded, self.drive_models_dir / filename)
+                _copy_model(downloaded, self.drive_models_dir / filename)
             except OSError:
                 pass
         return downloaded

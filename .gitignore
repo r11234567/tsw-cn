@@ -45,3 +45,4 @@ secrets.json
 *.exe
 *.dll
 Microsoft/
+/tsw-cn/
