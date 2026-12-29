@@ -8,6 +8,8 @@ import hashlib
 import json
 import re
 import unicodedata
+from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
@@ -140,7 +142,7 @@ _REPEAT_CHAR_RE = re.compile(r'(.)\1{7,}')
 _ARTIFACT_RE = re.compile(r'[⟦⟧]|```|\{"zh"|对不起|作为\s*AI|无法翻译|翻译如下|译文：', re.I)
 _DECADE_OR_CURRENCY_RE = re.compile(r'\b(?:1[789]\d0s|20[012]0s)\b|[£$€]\s*\d+(?:\.\d+)?\s*[mMbBkK]\b')
 _MULTI_NUM_RE = re.compile(r'(?<![A-Za-z0-9])\d{2,}(?![A-Za-z0-9])')
-_THOUSANDS_RE = re.compile(r'\b\d{1,3}(?:,\d{3})+\b')
+_THOUSANDS_RE = re.compile(r'(?<!\d)\d{1,3}(?:,\d{3})+(?!\d)')
 _DECIMAL_TOKEN_RE = re.compile(r'(?<![A-Za-z0-9.])\d+\.\d+(?![A-Za-z0-9]|\.\d)')
 _ZH_NUM_RUN_RE = re.compile(r'[零〇一二两三四五六七八九十百千万]+')
 _ZH_DIGITS = {'零': 0, '〇': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
@@ -1130,8 +1132,13 @@ def try_compose_formation(source: str, term_lookup: dict[str, str]) -> str | Non
             base, number, sub, cars = variant.groups()
             known = low_lookup.get(base.lower(), '')
             pattern = rf'(?<!\d){number}(?=\s*型)'
+            cls_pattern = rf'(?<=\bClass\s){number}(?![0-9/])'
             if len(re.findall(pattern, known)) == 1:
                 unit_zh = re.sub(pattern, number + (sub or ''), known)
+                if cars:
+                    unit_zh += f' {cars} 节编组'
+            elif len(re.findall(cls_pattern, known, re.I)) == 1:
+                unit_zh = re.sub(cls_pattern, number + (sub or ''), known, flags=re.I)
                 if cars:
                     unit_zh += f' {cars} 节编组'
         if unit_zh is None:
@@ -1165,8 +1172,8 @@ _REGION_JP_RE = re.compile(r'(?:tadami|shinkansen|kiha\s*\d+|aizu|wakamatsu|(?<!
 _REGION_CA_RE = re.compile(r'(?:oakville|canadian\s*national|canadian\s*pacific|via\s*rail|(?<![A-Za-z])cn_?gp)', re.I)
 _REGION_CA_CS_RE = re.compile(r'(?:^|[-_\s])(?:CN|CP)_(?=(?:GP|SD|ES|AC|C44|MP|F40|F59|Dash|Oakville|Rail|Freight|Loco|Route))')
 _REGION_US_RE = re.compile(r'(?:santafe|cajon|socal|bnsf|sandpatch|horseshoe|clinchfield|sherman|harlem|peninsula|norfolk|ns_heritage|dash8|dash9|sd70|sd40|gp38|gp40|es44|c40|ac4400|amtrak|csx|metrolink|caltrain|lirr|mbta|njt)', re.I)
-_REGION_DE_RE = re.compile(r'(?:neckartal|nek_dbb|nurnberg|nuremberg|kassel|koln|aachen|spessart|almtal|austria|semmering|vorarlberg|frankfurt|munich|münchen|hamburg|bremen|stuttgart|leipzig|ruhr|oebb|öbb|eurofima|westbahn|(?<![A-Za-z])dbb?(?![A-Za-z])|(?<![A-Za-z])br(?:23|101|110|111|112|114|140|143|145|146|155|182|185|187|193|194|204|218|363|401|403|406|411|412|422|423|425|442|612|628|642|766)(?![0-9])|(?<![A-Za-z])e94(?![0-9])|sbn|srm|vbrg|dresden)', re.I)
-_REGION_UK_RE = re.compile(r'(?:wcml|ecml|gwml|lner|crewe|preston|manchester|birmingham|cross.?city|medway|faversham|paddington|thames|ecw|london|southeastern|great.?western|greater.?anglia|south.?yorkshire|severn.?valley|ukgb|branded.?fca|bcc_regional|newjourneys1972|airedale|wharfedale|gwr|tpe|tfw|emr|colas|freightliner|class[\s_-]*\d{2,3}|(?<![A-Za-z])cl-|(?<![A-Za-z])hst(?![A-Za-z]))', re.I)
+_REGION_DE_RE = re.compile(r'(?:neckartal|nek_dbb|nurnberg|nuremberg|kassel|koln|aachen|spessart|almtal|austria|semmering|vorarlberg|frankfurt|munich|münchen|hamburg|bremen|stuttgart|leipzig|ruhr|oebb|öbb|eurofima|westbahn|taschenwagen|(?<![A-Za-z])dbb?(?![A-Za-z])|(?<![A-Za-z])br(?:23|101|110|111|112|114|140|143|145|146|155|182|185|187|193|194|204|218|363|401|403|406|411|412|422|423|425|442|612|628|642|766)(?![0-9])|(?<![A-Za-z])e94(?![0-9])|sbn|srm|vbrg|dresden)', re.I)
+_REGION_UK_RE = re.compile(r'(?:wcml|ecml|gwml|lner|crewe|preston|manchester|birmingham|cross.?city|medway|faversham|paddington|thames|ecw|london|southeastern|great.?western|greater.?anglia|south.?yorkshire|severn.?valley|ukgb|branded.?fca|bcc_regional|newjourneys1972|airedale|wharfedale|gwr|tpe|tfw|emr|colas|freightliner|class[\s_-]*\d{2,3}|(?<![A-Za-z])cl-(?:aggregates|petroleum|intermodal|military|nuclear|vans)|(?<![A-Za-z])hst(?![A-Za-z]))', re.I)
 _REGION_STAGE2_CODES: tuple[tuple[str, re.Pattern], ...] = (
     ('cz', re.compile(r'(?:^|[-_\s])CZ(?:[-_\s]|$)')),
     ('ch', re.compile(r'(?:^|[-_\s])CH(?:[-_\s]|$)')),
@@ -1468,6 +1475,116 @@ def check_table_term_consistency(slot: str, rows: list[tuple[str, str, str]]) ->
             sample_key, sample_src, sample_zh, _ = items[0]
             warnings.append({'slot': slot, 'key': sample_key, 'issues': f'table_term_split:{phrase}:{" vs ".join(cores[:3])}', 'source': sample_src, 'zh': sample_zh})
     return warnings
+
+
+_AMBIGUOUS_SHORT_CONTROL_WORDS = frozenset({
+    'normal', 'on', 'off', 'set', 'high', 'low', 'hold', 'fast', 'slow',
+    'active', 'both', 'blind', 'forward', 'reverse', 'couple', 'released',
+    'isolated', 'bright', 'junction', 'cabin', 'approach', 'proceed',
+    'clearance', 'release', 'neutral', 'lap', 'open', 'close',
+})
+_AMBIGUOUS_WORD_RE = re.compile(r"[A-Za-z0-9'\-]+")
+_WORD_BOUND_LEFT = r'(?<![0-9A-Za-zÀ-ÖØ-öø-ÿĀ-ž_])'
+_WORD_BOUND_RIGHT = r'(?![0-9A-Za-zÀ-ÖØ-öø-ÿĀ-ž_])'
+_THREE_LETTER_UPPER_RE = re.compile(r'^[A-Z]{3}$')
+
+
+@dataclass(frozen=True)
+class TermSpan:
+    term: str
+    zh: str
+    start: int
+    end: int
+    tier: int = 1
+
+
+def is_ambiguous_short_control(source: str, stopwords: set[str] | None = None) -> bool:
+    s = (source or '').strip()
+    if not s or len(s) > 20 or '\n' in s or '\r' in s:
+        return False
+    words = _AMBIGUOUS_WORD_RE.findall(s)
+    if not (1 <= len(words) <= 2):
+        return False
+    low = s.lower()
+    if stopwords and low in stopwords:
+        return True
+    if low in _AMBIGUOUS_SHORT_CONTROL_WORDS:
+        return True
+    return len(words) == 1 and bool(is_polysemous_ctx_term(s))
+
+
+def _build_term_pattern(term: str) -> re.Pattern[str]:
+    esc = re.escape(term)
+    has_alpha = any(c.isalpha() for c in term)
+    is_short_upper = 2 <= len(term) <= 5 and has_alpha and term.isupper()
+    flags = 0 if is_short_upper else re.I
+    if term.endswith('.'):
+        right = r'(?![0-9A-Za-z_])(?!\s*\.[A-Za-z])'
+    elif term[-1].isdigit():
+        right = _WORD_BOUND_RIGHT + r'(?![/.\-]\d)'
+    elif RAIL_CODE_RE.fullmatch(term) or _THREE_LETTER_UPPER_RE.fullmatch(term.split()[-1]):
+        right = r'(?=(?:[x×]\d+\b)|(?![0-9A-Za-zÀ-ÖØ-öø-ÿĀ-ž_]))'
+    elif len(term) >= 4 and not term.isupper() and term[-1].isalpha():
+        low = term.lower()
+        if low.endswith(('sh', 'ch', 'x', 'z', 'ss')):
+            right = r'(?:es)?' + _WORD_BOUND_RIGHT
+        else:
+            right = r's?' + _WORD_BOUND_RIGHT
+    else:
+        right = _WORD_BOUND_RIGHT
+    return re.compile(_WORD_BOUND_LEFT + esc + right, flags)
+
+
+def compile_term_matcher(
+    term_entries: dict[str, str] | list[tuple[str, str, int]],
+    stopwords: set[str] | None = None,
+) -> list[tuple[re.Pattern[str], str, str, int]]:
+    sw = {w.lower() for w in (stopwords or ())}
+    if isinstance(term_entries, dict):
+        raw_items = [(str(k).strip(), str(v).strip(), 1) for k, v in term_entries.items() if k and v]
+    else:
+        raw_items = [(str(k).strip(), str(v).strip(), int(t)) for k, v, t in term_entries if k and v]
+    compiled: list[tuple[re.Pattern[str], str, str, int]] = []
+    for term, zh, tier in raw_items:
+        if len(term) < 3 or term.lower() in sw:
+            continue
+        compiled.append((_build_term_pattern(term), term, zh, tier))
+    return compiled
+
+
+def match_compiled_term_spans(
+    source: str,
+    compiled: list[tuple[re.Pattern[str], str, str, int]],
+) -> list[TermSpan]:
+    if not source or not compiled:
+        return []
+    candidates: list[TermSpan] = []
+    for pat, term, zh, tier in compiled:
+        for m in pat.finditer(source):
+            candidates.append(TermSpan(term=term, zh=zh, start=m.start(), end=m.end(), tier=tier))
+    if not candidates:
+        return []
+    candidates.sort(key=lambda sp: (-(sp.end - sp.start), -sp.tier, sp.start, -len(sp.term)))
+    accepted: list[TermSpan] = []
+    used: list[tuple[int, int]] = []
+    for sp in candidates:
+        if any(not (sp.end <= us or sp.start >= ue) for us, ue in used):
+            continue
+        accepted.append(sp)
+        used.append((sp.start, sp.end))
+    accepted.sort(key=lambda sp: (sp.start, -(sp.end - sp.start)))
+    return accepted
+
+
+def match_term_spans(
+    source: str,
+    term_entries: dict[str, str] | list[tuple[str, str, int]],
+    stopwords: set[str] | None = None,
+) -> list[TermSpan]:
+    """Unified word-boundary, case-aware, longest-span non-overlapping term matcher."""
+    if not source or not term_entries:
+        return []
+    return match_compiled_term_spans(source, compile_term_matcher(term_entries, stopwords=stopwords))
 
 
 def safe_json_loads(text: str):

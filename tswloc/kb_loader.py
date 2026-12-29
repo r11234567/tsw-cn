@@ -8,7 +8,9 @@ Dictionary files live under kb/dictionaries/ and are included in input snapshots
 """
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import json
 import re
 from dataclasses import dataclass, field
@@ -39,6 +41,7 @@ class KnowledgeBase:
     examples: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     rules: dict[str, Any] = field(default_factory=dict)
     policies: dict[str, Any] = field(default_factory=dict)
+    dictionary_files: dict[str, bytes] = field(default_factory=dict)
     sha256: str = ''
 
     def load_examples(self, role: str, *, only_enabled: bool = True) -> list[dict[str, Any]]:
@@ -147,7 +150,23 @@ class KnowledgeBase:
         return entries
 
     def load_raw_dictionaries(self, repo_root: Path | None = None) -> dict[str, Any]:
-        """Read regional dictionaries relative to the selected knowledge base."""
+        """Read regional dictionaries relative to the selected knowledge base (disk or ZIP snapshot)."""
+        if self.root is None and self.dictionary_files:
+            def _read_json(rel: str) -> dict[str, Any]:
+                raw = self.dictionary_files.get(rel)
+                return json.loads(raw.decode('utf-8-sig')) if raw else {}
+
+            l1 = _read_json('dictionaries/L1_global.json')
+            l2: dict[str, Any] = {}
+            l3: dict[str, Any] = {}
+            for rel in sorted(self.dictionary_files):
+                if rel.startswith('dictionaries/L2_region/') and rel.endswith('.json'):
+                    l2[Path(rel).stem] = _read_json(rel)
+                elif rel.startswith('dictionaries/L3_dlc/') and rel.endswith('.json'):
+                    l3[Path(rel).stem] = _read_json(rel)
+            routes = _read_json('dictionaries/routes.json')
+            return {'source': 'zip:kb/dictionaries', 'L1': l1, 'L2': l2, 'L3': l3, 'routes': routes}
+
         ddir = (self.root or (repo_root or DEFAULT_REPO_ROOT) / 'kb') / 'dictionaries'
         l1_path = ddir / 'L1_global.json'
         l1 = json.loads(l1_path.read_text(encoding='utf-8-sig')) if l1_path.is_file() else {}
@@ -164,6 +183,90 @@ class KnowledgeBase:
         routes_path = ddir / 'routes.json'
         routes = json.loads(routes_path.read_text(encoding='utf-8-sig')) if routes_path.is_file() else {}
         return {'source': str(ddir), 'L1': l1, 'L2': l2, 'L3': l3, 'routes': routes}
+
+    def _read_dict_bytes(self, rel: str, repo_root: Path | None = None) -> bytes | None:
+        if rel in self.dictionary_files:
+            return self.dictionary_files[rel]
+        if self.root is not None:
+            p = self.root / rel
+            if p.is_file():
+                return p.read_bytes()
+        elif repo_root is not None:
+            p = Path(repo_root) / 'kb' / rel
+            if p.is_file():
+                return p.read_bytes()
+        return None
+
+    def load_effective_dictionaries(self, repo_root: Path | None = None) -> dict[str, Any]:
+        """Build deterministic effective dictionaries (tiered_dicts + glossary + curated_overrides + routes)."""
+        def _clean_kv(raw: Any) -> dict[str, str]:
+            if not isinstance(raw, dict):
+                return {}
+            return {
+                str(k).strip(): str(v).strip()
+                for k, v in raw.items()
+                if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
+            }
+
+        raw_d = self.load_raw_dictionaries(repo_root)
+        l1 = _clean_kv(raw_d.get('L1'))
+        l2 = {reg: _clean_kv(mp) for reg, mp in (raw_d.get('L2') or {}).items()}
+        l3 = {pak: _clean_kv(mp) for pak, mp in (raw_d.get('L3') or {}).items()}
+        routes = raw_d.get('routes') if isinstance(raw_d.get('routes'), dict) else {}
+        stations: dict[str, str] = {}
+
+        rt_bytes = self._read_dict_bytes('dictionaries/rail_terms.tsv', repo_root)
+        if rt_bytes:
+            reader = csv.DictReader(io.StringIO(rt_bytes.decode('utf-8-sig')), delimiter='\t')
+            for row in reader:
+                dom = str(row.get('domain') or '').strip()
+                en = str(row.get('en') or '').strip()
+                zh = str(row.get('zh') or '').strip()
+                if not en or not zh:
+                    continue
+                if dom == 'station':
+                    stations[en] = zh
+                elif dom in {'operation', 'cab', 'traction', 'brake'}:
+                    l1.setdefault(en, zh)
+
+        glossary: dict[str, str] = {}
+        g_bytes = self._read_dict_bytes('dictionaries/glossary.csv', repo_root)
+        if g_bytes:
+            for row in csv.reader(io.StringIO(g_bytes.decode('utf-8-sig'))):
+                if len(row) >= 2 and row[0].strip() and row[1].strip():
+                    glossary[row[0].strip()] = row[1].strip()
+
+        curated: dict[str, Any] = {}
+        c_bytes = self._read_dict_bytes('dictionaries/curated_overrides.json', repo_root)
+        if c_bytes:
+            parsed = json.loads(c_bytes.decode('utf-8-sig'))
+            if isinstance(parsed, dict):
+                for k, v in parsed.items():
+                    if k in ('by_pak', 'by_region') and isinstance(v, dict):
+                        scoped_out = {}
+                        for sk, smap in v.items():
+                            cleaned = _clean_kv(smap)
+                            if cleaned:
+                                scoped_out[str(sk).strip()] = cleaned
+                        if scoped_out:
+                            curated[k] = scoped_out
+                    elif isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                        curated[k.strip()] = v.strip()
+
+        tiered = {
+            'L1': l1,
+            'L2': l2,
+            'L3': l3,
+            'stations': stations,
+            'station_countries': dict(routes.get('stations') or {}),
+        }
+        return {
+            'source': raw_d.get('source', ''),
+            'tiered_dicts': tiered,
+            'glossary': glossary,
+            'curated_overrides': curated,
+            'routes': routes,
+        }
 
 
 def _digest_items(items: list[tuple[str, bytes]]) -> str:
@@ -190,6 +293,8 @@ def _ingest_entry(kb: KnowledgeBase, rel: str, raw: bytes) -> None:
     elif rel_norm.startswith('policies/') and rel_norm.endswith('.json'):
         name = rel_norm[len('policies/'):-5]
         kb.policies[name] = json.loads(raw.decode('utf-8-sig'))
+    elif rel_norm.startswith('dictionaries/'):
+        kb.dictionary_files[rel_norm] = raw
 
 
 def load_kb(

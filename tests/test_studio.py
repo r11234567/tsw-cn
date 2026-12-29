@@ -3617,7 +3617,8 @@ class StudioTests(unittest.TestCase):
         # 2) Confirmed P0/P1 deterministic fixes + safe boundary preservation
         self.assertEqual(text_ops.sanitize_legacy_zh('接线盒', 'Liberec_StaraPaka'), '道岔')
         self.assertEqual(text_ops.sanitize_legacy_zh('服务 {%}', 'AABS_Class70'), '常用制动 {%}')
-        self.assertEqual(text_ops.sanitize_legacy_zh('服务 {Service}', 'JT_BR_Class47'), '常用制动 {Service}')
+        # Service {Service} is polysemous (timetable service vs brake notch) and must NOT be globally forced
+        self.assertEqual(text_ops.sanitize_legacy_zh('服务 {Service}', 'JT_BR_Class47'), '服务 {Service}')
         self.assertEqual(text_ops.sanitize_legacy_zh('威尔士登机车维修车库', 'TSW2PaddingtonReading'), '威尔斯登机务检修段')
         self.assertEqual(text_ops.sanitize_legacy_zh('10.节点 2', 'GWRHST'), '10.档位 2')
         self.assertEqual(text_ops.sanitize_legacy_zh('23.节点 5', 'GWRHST'), '23.档位 5')

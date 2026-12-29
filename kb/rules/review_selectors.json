@@ -92,6 +92,16 @@
       "action": "warn",
       "operator": "low_confidence_station",
       "message": "涉及 Stage 1 低置信站名"
+    },
+    {
+      "id": "sel_ambiguous_short_control",
+      "enabled": true,
+      "stages": [
+        "review_selector"
+      ],
+      "action": "warn",
+      "operator": "ambiguous_short_control",
+      "message": "缺少德文参考的歧义控件短词，需结合语境二审"
     }
   ]
 }

@@ -57,15 +57,24 @@ def run_stage1_stations(
 ) -> tuple[dict[str, str], list[dict[str, Any]]]:
     """Translate unique station atoms (with optional concurrency & watchdog), audit confidence, persist CSV."""
     station_zh: dict[str, str] = {k: str(v) for k, v in (plan.get('station_tm') or {}).items() if v}
+    locked_stations: dict[str, str] = {k: str(v) for k, v in (plan.get('locked_stations') or {}).items() if v}
     # The planner already screened historical stations. Only refresh new
     # current-run checkpoints here when repeating a previously built plan.
     existing = storage.load_station_tm(reuse_all_runs=reuse_all_runs and 'station_tm' not in plan)
     for k, v in existing.items():
         if v.get('zh'):
             station_zh[k] = str(v['zh'])
-    queue: list[str] = [sk for sk in plan.get('station_queue', ()) if sk not in station_zh]
     station_texts: dict[str, str] = plan.get('station_texts') or {}
     station_regions: dict[str, str] = plan.get('station_regions') or {}
+    match_terms_for = plan.get('match_terms_for')
+    locked_to_save = [
+        {'k': sk, 's': station_texts[sk], 'zh': zh, 'region': station_regions.get(sk, 'global'), 'source': 'locked_dict'}
+        for sk, zh in locked_stations.items()
+        if sk in station_texts and sk not in existing
+    ]
+    if locked_to_save:
+        storage.append_station_tm(locked_to_save)
+    queue: list[str] = [sk for sk in plan.get('station_queue', ()) if sk not in station_zh]
     audit_rows: list[dict[str, Any]] = []
 
     if queue:
@@ -80,7 +89,15 @@ def run_stage1_stations(
             return list(dict.fromkeys(bad + p1))
 
         def _work(chunk: list[str]):
-            rows = [{'id': sk, 'src': station_texts[sk], 'region': station_regions.get(sk, 'global')} for sk in chunk]
+            rows = []
+            for sk in chunk:
+                reg = station_regions.get(sk, 'global')
+                row_obj: dict[str, Any] = {'id': sk, 'src': station_texts[sk], 'region': reg}
+                if callable(match_terms_for):
+                    terms = match_terms_for(station_texts[sk], reg, '')
+                    if terms:
+                        row_obj['terms'] = terms
+                rows.append(row_obj)
             return translate_with_bisect(client, sys_prompt, rows, validator=_val)
 
         def _persist(result):
@@ -98,7 +115,7 @@ def run_stage1_stations(
 
     for sk, src in sorted(station_texts.items()):
         zh = station_zh.get(sk, '')
-        conf, reasons = assess_station_confidence(src, zh)
+        conf, reasons = assess_station_confidence(src, zh, in_locked_dict=(sk in locked_stations))
         audit_rows.append({
             'key': sk,
             'source': src,
@@ -133,6 +150,7 @@ def run_preview(
 
     batches = list(by_role.items())
     saved_maps: dict[str, list[tuple[str, str]]] = {}
+    match_terms_for = plan.get('match_terms_for')
 
     def _work(role_pair: tuple[str, list[str]]) -> dict[str, str]:
         role, sids = role_pair
@@ -140,10 +158,16 @@ def run_preview(
         rows = []
         local_maps: dict[str, list[tuple[str, str]]] = {}
         for sid in sids:
-            src = item_meta[sid]['source']
+            meta = item_meta[sid]
+            src = meta['source']
             masked, saved = mask_protected(src)
             local_maps[sid] = saved
-            rows.append({'id': sid, 'src': masked, 'pak': item_meta[sid]['pak'], **item_meta[sid].get('references', {})})
+            row_obj: dict[str, Any] = {'id': sid, 'src': masked, 'pak': meta['pak'], 'ctx': meta['ctx_label'], **meta.get('references', {})}
+            if callable(match_terms_for):
+                terms = match_terms_for(src, meta['region'], meta['pak'])
+                if terms:
+                    row_obj['terms'] = terms
+            rows.append(row_obj)
         accepted, _failed = translate_with_bisect(client, sys_prompt, rows, max_depth=1)
         saved_maps.update(local_maps)
         return accepted
@@ -184,6 +208,7 @@ def run_stage2_translate(
     use_dossiers = dossier_enabled
     resolved = dict(plan.get('resolved_layers') or {})
     resolved_scoped: dict[tuple[str, str], str] = dict(plan.get('resolved_scoped') or {})
+    resolved_slot_scoped: dict[tuple[str, str, str], str] = dict(plan.get('resolved_slot_scoped') or {})
     item_meta: dict[str, dict[str, Any]] = plan.get('item_meta') or {}
     module_groups: dict[str, list[str]] = plan.get('module_groups') or {}
     match_terms_for = plan.get('match_terms_for')
@@ -303,7 +328,9 @@ def run_stage2_translate(
                     if not zh or not zh.strip():
                         return ['empty']
                     if not HAN.search(zh) and len(src.strip()) >= 6:
-                        return ['missing_han']
+                        allowed_non_han = {str(v).strip() for v in (row.get('terms') or {}).values() if v}
+                        if zh.strip() not in allowed_non_han and rules.audit_translation(src, zh):
+                            return ['missing_han']
                     bad = rules.hard_rejection_reasons(src, zh, mode='general')
                     p1 = [h.rule_id for h in rules.check_p1(src, zh, stage='translate_hard')]
                     return list(dict.fromkeys(bad + p1))
@@ -348,8 +375,11 @@ def run_stage2_translate(
                         wid, raw_sid, src, zh = row['wid'], row['sid'], row['s'], row['zh']
                         meta = item_meta[wid]
                         resolved[wid] = ('ai_llm', zh)
-                        for pk in meta.get('paks') or [meta['pak']]:
-                            resolved_scoped[(pk, raw_sid)] = zh
+                        if meta.get('slot_stem'):
+                            resolved_slot_scoped[(meta['pak'], meta['slot_stem'], raw_sid)] = zh
+                        else:
+                            for pk in meta.get('paks') or [meta['pak']]:
+                                resolved_scoped[(pk, raw_sid)] = zh
                         recent_ctx.append({'src': src[:120], 'zh': zh[:120]})
                         translated_count += 1
                     for f in failed:
@@ -358,6 +388,7 @@ def run_stage2_translate(
 
     plan['resolved_layers'] = resolved
     plan['resolved_scoped'] = resolved_scoped
+    plan['resolved_slot_scoped'] = resolved_slot_scoped
     return {
         'translated': translated_count,
         'assembled': assembled_count,

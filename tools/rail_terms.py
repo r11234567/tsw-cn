@@ -58,6 +58,7 @@ def build_terms(folder, strings, dictionaries, with_db):
     with_db = bool(with_db and (folder / 'official_evidence.sqlite').is_file())
     if with_db:
         words = defaultdict(list)
+        station_keys = {k for k, (dom, _en, _zh) in selected.items() if dom == 'station'}
         for key in selected:
             words[ALIASES.get(selected[key][1],key).casefold()].append(key)
         pattern = re.compile(r'(?<!\w)(?:'+'|'.join(re.escape(k) for k in sorted(words,key=len,reverse=True))+r')(?!\w)',re.I)
@@ -66,16 +67,23 @@ def build_terms(folder, strings, dictionaries, with_db):
                 if en in holdout:
                     continue
                 for m in pattern.finditer(en):
-                    for term in words.get(m[0].casefold(),()):
+                    matched_text = m[0]
+                    for term in words.get(matched_text.casefold(),()):
+                        if term in station_keys:
+                            canonical = ALIASES.get(selected[term][1], selected[term][1])
+                            if matched_text != canonical:
+                                continue
+                            # Skip ordinary English phrase like "Reading Light"
+                            if canonical == 'Reading' and re.search(r'\bReading\s+(?:Light|Lamp|Gauge|Indicator)\b', en):
+                                continue
                         records[term].append((en,zh,de,pak,slot,key))
 
     evidence = []
     active = defaultdict(dict)
     for token,(domain,en,zh) in selected.items():
         examples = records.get(token,[])
-        # In mod-only mode no persistent DB exists. Use the curated list, not historical translations.
-        if examples or not with_db:
-            active[domain][en] = zh
+        # Always include curated rail_terms deterministically across DLC & Mod extraction modes.
+        active[domain][en] = zh
         ex = min(examples,key=lambda r:(zh not in r[1],r[0].casefold()!=token,len(r[0]))) if examples else ('',)*6
         state = ('reference' if zh in ex[1] else 'editorial') if examples else ('pending' if with_db else 'curated')
         alt = next((r[1] for r in examples if r[0].casefold()==token and r[1]!=zh),'')

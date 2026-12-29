@@ -197,6 +197,7 @@ def pack_and_archive(
     """Enforce dual gates (completeness + mandatory audit coverage + unified P1 across DLC & Mods), pack & archive."""
     resolved: dict[str, tuple[str, str]] = plan.get('resolved_layers') or {}
     resolved_scoped: dict[tuple[str, str], str] = plan.get('resolved_scoped') or {}
+    resolved_slot_scoped: dict[tuple[str, str, str], str] = plan.get('resolved_slot_scoped') or {}
     isolated_sids: set[str] = set(plan.get('isolated_sids') or ())
     key_edits: dict[tuple[str, str], dict[str, Any]] = plan.get('key_edits') or {}
     excl_dlc = {p.strip().lower() for p in (exclude_dlc_paks or ()) if str(p).strip()}
@@ -207,7 +208,10 @@ def pack_and_archive(
     expected_mandatory: dict[str, dict[str, str]] = {}
     for lkey, info in (plan.get('required_mandatory') or {}).items():
         pk = str(info.get('pak') or '')
-        zh_cur = resolved_scoped.get((pk, info['sid']))
+        slot_stem_req = str(info.get('slot_stem') or '')
+        zh_cur = resolved_slot_scoped.get((pk, slot_stem_req, info['sid'])) if slot_stem_req else None
+        if zh_cur is None:
+            zh_cur = resolved_scoped.get((pk, info['sid']))
         if zh_cur is None and info['wid'] in resolved:
             zh_cur = resolved[info['wid']][1]
         zh_hash = text_sha16(str(zh_cur).strip(' ')) if zh_cur is not None else '__UNTRANSLATED__'
@@ -259,15 +263,25 @@ def pack_and_archive(
         if sid is None:
             zh = rules.normalize_post(str(literal_zh if literal_zh is not None else fixed_src), pak_name)
             _record_p1(pak_name, slot, key, fixed_src, zh)
+            if fixed_src:
+                dom_hits = [hit.rule_id for hit in rules.check_fixed_text_domain_issues(fixed_src, zh, stage='extract_official')]
+                if dom_hits:
+                    for tag in dom_hits:
+                        qa_counts[tag] += 1
+                    if len(review_rows) < 5000:
+                        review_rows.append({'pak': pak_name, 'slot': slot, 'key': key, 'issues': '|'.join(dom_hits), 'source': fixed_src, 'zh': zh})
             return key, h, fixed_src, zh
         src = str(strings[sid]['s'])
-        expected = expected_mandatory.get(f'{pak_name}::{sid}')
+        slot_stem = Path(slot).stem if slot else ''
+        expected = (expected_mandatory.get(f'{pak_name}@{slot_stem}::{sid}') if slot_stem else None) or expected_mandatory.get(f'{pak_name}::{sid}')
         # Per-key label decision lock
         ke = key_edits.get((slot, key))
         if ke and isinstance(ke.get('edit'), list) and len(ke['edit']) >= 4 and int(ke['edit'][0]) == h and ke['edit'][1] == src:
             zh = str(ke['edit'][2] or '')
         else:
-            cand = resolved_scoped.get((pak_name, sid))
+            cand = resolved_slot_scoped.get((pak_name, slot_stem, sid)) if slot_stem else None
+            if cand is None:
+                cand = resolved_scoped.get((pak_name, sid))
             if cand is None and sid not in isolated_sids and sid in resolved:
                 cand = resolved[sid][1]
             zh = None if cand is None else rules.normalize_post(normalize_zh_punctuation(src, str(cand)), pak_name)

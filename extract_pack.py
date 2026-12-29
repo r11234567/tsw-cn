@@ -20,7 +20,7 @@ from tools.official_sources import build_reference, resolve_fixes
 from tools.rail_terms import build_terms
 from tools.filter_official import dump_csv
 from tswloc.rules_engine import RulesEngine
-from tswloc.text_utils import HAN, TOKEN, infer_text_role, is_translatable, text_sha16
+from tswloc.text_utils import HAN, TOKEN, infer_text_role, is_ambiguous_short_control, is_translatable, text_sha16
 
 ROOT = Path(__file__).resolve().parent
 REPAK = ROOT / 'tools' / 'repak.exe'
@@ -191,7 +191,7 @@ def load_tiered_dictionaries() -> dict:
     return {'L1': l1, 'L2': l2, 'L3': l3}
 
 
-def load_curated_overrides() -> dict[str, str]:
+def load_curated_overrides() -> dict:
     if not CURATED_OVERRIDES_PATH.is_file():
         return {}
     try:
@@ -200,11 +200,19 @@ def load_curated_overrides() -> dict[str, str]:
         return {}
     if not isinstance(data, dict):
         return {}
-    return {
-        str(k).strip(): str(v).strip()
-        for k, v in data.items()
-        if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
-    }
+    out: dict = {}
+    for k, v in data.items():
+        if k in ('by_pak', 'by_region') and isinstance(v, dict):
+            scoped_out = {}
+            for sk, smap in v.items():
+                cleaned = _clean_dict_kv(smap)
+                if cleaned:
+                    scoped_out[str(sk).strip()] = cleaned
+            if scoped_out:
+                out[k] = scoped_out
+        elif isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+            out[k.strip()] = v.strip()
+    return out
 
 
 def pak_stat(path: Path) -> tuple[int, int]:
@@ -670,7 +678,18 @@ def main(argv=None):
             return ''
         return ns
 
-    def register_string(source: str, scope: str, pak_name: str, german: str = '', key_str: str = '', slot: str = '', seq: int | None = None, mod: str = '', mod_ord: int | None = None) -> str:
+    def register_string(
+        source: str,
+        scope: str,
+        pak_name: str,
+        german: str = '',
+        key_str: str = '',
+        slot: str = '',
+        seq: int | None = None,
+        mod: str = '',
+        mod_ord: int | None = None,
+        neighbors: list[str] | None = None,
+    ) -> str:
         sid = text_sha16(source)
         ns = _extract_ns(key_str, pak_name)
         slot_tag = Path(slot).stem if slot else ''
@@ -708,6 +727,18 @@ def main(argv=None):
                 rec['scopes'].append(scope)
             if pak_name not in rec['paks']:
                 rec['paks'].append(pak_name)
+        if slot_tag and is_ambiguous_short_control(source):
+            sc_key = f'{pak_name}::{slot_tag}'
+            sc_map = rec.setdefault('slot_ctx', {})
+            clean_de = german if german and german != source else ''
+            existing_sc = sc_map.get(sc_key)
+            if existing_sc is None:
+                sc_map[sc_key] = {'de': clean_de, 'neighbors': list(neighbors or ())}
+            else:
+                if not existing_sc.get('de') and clean_de:
+                    existing_sc['de'] = clean_de
+                if not existing_sc.get('neighbors') and neighbors:
+                    existing_sc['neighbors'] = list(neighbors)
         return sid
 
     # 5. Process DLC tables + unlisted_key recovery
@@ -960,7 +991,23 @@ def main(argv=None):
             entries_out = []
             slot_key_modules: dict[str, list] = {}
 
-            for seq_idx, (key, (h, source)) in enumerate(en.items()):
+            en_items = list(en.items())
+
+            def _neighbors_at(idx: int, cur_src: str) -> list[str]:
+                if not is_ambiguous_short_control(cur_src):
+                    return []
+                out_nb: list[str] = []
+                for ni in range(max(0, idx - 2), min(len(en_items), idx + 3)):
+                    if ni == idx:
+                        continue
+                    nb_src = str(en_items[ni][1][1] or '').strip()
+                    if nb_src and nb_src != cur_src and len(nb_src) <= 40 and is_translatable(nb_src) and nb_src not in out_nb:
+                        out_nb.append(nb_src)
+                        if len(out_nb) >= 4:
+                            break
+                return out_nb
+
+            for seq_idx, (key, (h, source)) in enumerate(en_items):
                 oz = zh.get(key)
                 m_info = pak_mod_index.get(key)
                 m_name, m_ord = (m_info[0], m_info[1]) if m_info else ('', None)
@@ -971,7 +1018,7 @@ def main(argv=None):
                         counts['literal'] += 1
                     else:
                         german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
-                        sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord)
+                        sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord, neighbors=_neighbors_at(seq_idx, source))
                         entries_out.append([key, h, None, sid])
                         audit_force_pairs.add((pak_name, sid))
                         if is_audit_ret:
@@ -988,7 +1035,7 @@ def main(argv=None):
                     counts['stock_corrected'] += 1
                 elif key in fix_keys:
                     german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
-                    sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord)
+                    sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord, neighbors=_neighbors_at(seq_idx, source))
                     entries_out.append([key, h, None, sid])
                     if m_info:
                         slot_key_modules[key] = [m_name, m_ord]
@@ -1006,25 +1053,31 @@ def main(argv=None):
                             counts['literal'] += 1
                         else:
                             german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
-                            sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord)
+                            sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord, neighbors=_neighbors_at(seq_idx, source))
                             entries_out.append([key, h, None, sid])
                             if m_info:
                                 slot_key_modules[key] = [m_name, m_ord]
                             counts['official_untrusted'] += 1
                             counts['pending'] += 1
                     else:
-                        p1_bad = rules_engine.check_p1_tags(source, oz[1], stage='extract_official') if (is_trusted_ref or kick_official_p1) else []
-                        if p1_bad:
+                        if is_trusted_ref or kick_official_p1:
+                            oz_norm = rules_engine.normalize_post(oz[1], pak_name)
+                            p1_bad = rules_engine.check_p1_tags(source, oz_norm, stage='extract_official')
+                            dom_bad = [hit.rule_id for hit in rules_engine.check_fixed_text_domain_issues(source, oz_norm, stage='extract_official')]
+                            bad_tags = list(dict.fromkeys(p1_bad + dom_bad))
+                        else:
+                            bad_tags = []
+                        if bad_tags:
                             if not is_translatable(source):
                                 entries_out.append([key, h, source, None])
                                 counts['stock_p1_autohealed'] += 1
                             else:
                                 german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
-                                sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord)
+                                sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord, neighbors=_neighbors_at(seq_idx, source))
                                 entries_out.append([key, h, None, sid])
                                 audit_force_pairs.add((pak_name, sid))
                                 audit_force_meta.setdefault(f'{pak_name}::{sid}', {
-                                    'reason': f'官中提取期体检命中硬错误: {"|".join(p1_bad)}',
+                                    'reason': f'官中提取期体检命中硬错误: {"|".join(bad_tags)}',
                                     'prev_bad': oz[1],
                                 })
                                 if m_info:
@@ -1039,7 +1092,7 @@ def main(argv=None):
                     counts['literal'] += 1
                 elif is_unlocalized or args.dlc_scope == 'all-gaps' or (oz is not None and oz[0] != h):
                     german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
-                    sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord)
+                    sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord, neighbors=_neighbors_at(seq_idx, source))
                     entries_out.append([key, h, None, sid])
                     if m_info:
                         slot_key_modules[key] = [m_name, m_ord]

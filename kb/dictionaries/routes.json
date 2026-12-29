@@ -174,7 +174,21 @@
     "BRClass86-2": "uk",
     "CreweManchester": "uk",
     "WCMLTrentValleyCreweMiltonKeynes_2": "uk",
-    "MedwayValleyLineStroodTonbridge": "uk"
+    "MedwayValleyLineStroodTonbridge": "uk",
+    "CL-Gas": "de",
+    "CL-Taschenwagen": "de",
+    "CL-Intermodal": "uk",
+    "CL-Military": "uk",
+    "CL-Nuclear": "uk",
+    "CL-Vans": "uk",
+    "MSBBR204": "de",
+    "Mittenwaldbahn": "de",
+    "NRMBR101": "de",
+    "RPVectron": "de",
+    "SalzburgRosenheim": "at",
+    "BCC_Class170_VP01": "uk",
+    "RivieraLine": "uk",
+    "TSW2PaddingtonReading": "uk"
   },
   "profiles": {
     "BirminghamShrewsbury": {

@@ -241,20 +241,93 @@ def _check_positive_consistency(
     return len(positives)
 
 
-def _audit_dicts_readonly(kb, repo_root: Path) -> None:
+def _audit_dicts(kb, repo_root: Path, errors: list[str]) -> None:
+    from tswloc.rules_engine import RulesEngine
+    from tswloc.text_utils import HAN, TOKEN
+
+    eng = RulesEngine(kb)
     d = kb.load_raw_dictionaries(repo_root)
+    eff = kb.load_effective_dictionaries(repo_root)
+    tiered = eff['tiered_dicts']
+    glossary = eff['glossary']
+    curated = eff['curated_overrides']
+    routes = eff['routes']
+    valid_regions = {'uk', 'de', 'at', 'de_at', 'us', 'ca', 'ch', 'cz', 'fr', 'jp', 'nl'}
+
     print(
-        f"[dict-readonly] source={d['source']} | L1={len(d['L1'])} | "
+        f"[dict-audit] source={d['source']} | L1={len(d['L1'])} (eff={len(tiered['L1'])}) | "
         f"L2={sum(len(v) for v in d['L2'].values())} ({len(d['L2'])} files) | "
         f"L3={sum(len(v) for v in d['L3'].values())} ({len(d['L3'])} files) | "
-        f"routes_countries={len((d['routes'] or {}).get('countries', {}))}"
+        f"stations={len(tiered['stations'])} | glossary={len(glossary)} | "
+        f"routes_countries={len((routes or {}).get('countries', {}))}"
     )
+
+    # 1. routes.json region codes
+    for sec in ('countries', 'stations'):
+        for k, reg in ((routes or {}).get(sec) or {}).items():
+            if str(reg).lower() not in valid_regions:
+                errors.append(f'[dict:routes.{sec}] invalid region {reg!r} for {k!r}')
+
+    # 2. Check all dictionary maps against P1, fixed-text domain gate, canonical terms & non-HAN deadlocks
+    all_maps: list[tuple[str, dict[str, str]]] = [
+        ('L1_global', d['L1']),
+        ('L1_effective', tiered['L1']),
+        ('stations', tiered['stations']),
+        ('glossary', glossary),
+        ('curated_overrides', {k: v for k, v in curated.items() if isinstance(v, str)}),
+    ]
+    for reg, mp in sorted(d['L2'].items()):
+        all_maps.append((f'L2/{reg}', mp))
+    for pak, mp in sorted(d['L3'].items()):
+        all_maps.append((f'L3/{pak}', mp))
+
+    for map_name, mp in all_maps:
+        for src, zh in mp.items():
+            if not isinstance(src, str) or not isinstance(zh, str):
+                continue
+            p1 = eng.check_p1_tags(src, zh, stage='pack_gate')
+            if p1:
+                errors.append(f'[dict:{map_name}] P1 {p1} on {src!r} -> {zh!r}')
+            dom = [h.rule_id for h in eng.check_fixed_text_domain_issues(src, zh, stage='extract_official')]
+            if dom:
+                errors.append(f'[dict:{map_name}] domain {dom} on {src!r} -> {zh!r}')
+            if '您' in zh:
+                errors.append(f'[dict:{map_name}] forbidden pronoun 您 on {src!r} -> {zh!r}')
+            if '紧急停机开启' in zh or '紧急停机停止' in zh:
+                errors.append(f'[dict:{map_name}] inverted MU shutdown polarity on {src!r} -> {zh!r}')
+            if not HAN.search(zh) and not eng.is_valid_non_han_override(src, zh):
+                errors.append(f'[dict:{map_name}] invalid non-HAN value (missing_han risk) on {src!r} -> {zh!r}')
+
+    # 3. Canonical term alignment assertions
+    if tiered['L1'].get('Parking Brake') != '停放制动':
+        errors.append(f"[dict:canonical] L1 effective Parking Brake expected '停放制动', got {tiered['L1'].get('Parking Brake')!r}")
+    if (d['L2'].get('us') or {}).get('Cut-In') != '切入':
+        errors.append(f"[dict:canonical] L2/us Cut-In expected '切入', got {(d['L2'].get('us') or {}).get('Cut-In')!r}")
+    if glossary.get('Cut-In') != '切入':
+        errors.append(f"[dict:canonical] glossary Cut-In expected '切入', got {glossary.get('Cut-In')!r}")
+    if 'Pacer' in (d['L2'].get('uk') or {}) and d['L2']['uk']['Pacer'] == '步行者':
+        errors.append("[dict:canonical] L2/uk must not map Pacer -> 步行者")
+
+    # 4. Validate data/official_fixes.json
+    fx_path = repo_root / 'data' / 'official_fixes.json'
+    if fx_path.is_file():
+        fixes = json.loads(fx_path.read_text(encoding='utf-8'))
+        for idx, g in enumerate(fixes):
+            src, zh = g.get('source', ''), g.get('translation', '')
+            if TOKEN.findall(src) != TOKEN.findall(zh):
+                errors.append(f'[official_fixes[{idx}]] token mismatch: {src!r} -> {zh!r}')
+            p1 = eng.check_p1_tags(src, zh, stage='pack_gate')
+            if p1:
+                errors.append(f'[official_fixes[{idx}]] P1 {p1}: {src!r} -> {zh!r}')
+            dom = [h.rule_id for h in eng.check_fixed_text_domain_issues(src, zh, stage='extract_official')]
+            if dom:
+                errors.append(f'[official_fixes[{idx}]] domain {dom}: {src!r} -> {zh!r}')
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description='Offline validation gate for kb/')
     ap.add_argument('--kb-dir', type=Path, default=ROOT / 'kb')
-    ap.add_argument('--audit-dicts', action='store_true', help='Print read-only summary of dictionaries (no edits)')
+    ap.add_argument('--audit-dicts', action='store_true', help='Validate kb/dictionaries and data/official_fixes.json (blocking)')
     args = ap.parse_args()
 
     kb = load_kb(args.kb_dir)
@@ -266,14 +339,15 @@ def main() -> int:
     _check_policies(kb, ROOT, errors)
     pos_count = _check_positive_consistency(kb, compiled_checks, ROOT, errors)
 
+    if args.audit_dicts:
+        _audit_dicts(kb, ROOT, errors)
+    else:
+        print('check_kb: dictionaries skipped (pass --audit-dicts for blocking audit)')
+
     print(
         f'check_kb: sha256={kb.sha256[:12]} | prompts={len(kb.prompts)} | '
         f'examples={ex_count} | rules={rule_count} | positives_checked={pos_count} | errors={len(errors)}'
     )
-    if args.audit_dicts:
-        _audit_dicts_readonly(kb, ROOT)
-    else:
-        print('check_kb: dictionaries skipped (pass --audit-dicts for read-only stats)')
 
     if errors:
         for e in errors[:30]:

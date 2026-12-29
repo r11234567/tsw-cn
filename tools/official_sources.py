@@ -8,7 +8,7 @@ from pathlib import Path
 
 from tools.filter_official import assess, dump_csv
 from tools.locres import native_hash
-from tools.text_ops import TOKEN, HAN, check_hard_p1_issues, text_sha16
+from tools.text_ops import TOKEN, HAN, check_fixed_text_domain_issues, check_hard_p1_issues, text_sha16
 
 ROOT = Path(__file__).resolve().parents[1]
 PREFIX = 'TS2Prototype-WindowsNoEditor-'
@@ -24,8 +24,9 @@ def resolve_fixes(path, catalog, owners, locales):
         src, old, new = group['source'], group['previous'], group['translation']
         h = group['native_hash']
         p1_bad = check_hard_p1_issues(src, new)
-        if not new.strip() or TOKEN.findall(src) != TOKEN.findall(new) or native_hash(src) != h or p1_bad:
-            raise ValueError(f'无效修复项 {slot}: {src!r} (p1={p1_bad})')
+        dom_bad = check_fixed_text_domain_issues(src, new, stage='extract_official')
+        if not new.strip() or TOKEN.findall(src) != TOKEN.findall(new) or native_hash(src) != h or p1_bad or dom_bad:
+            raise ValueError(f'无效修复项 {slot}: {src!r} (p1={p1_bad}, domain={dom_bad})')
         tables = catalog.get(slot, {})
         for key in group['keys']:
             uid = (slot, key)

@@ -20,7 +20,8 @@
       "id": "domain_bad_002",
       "enabled": true,
       "stages": [
-        "translate_hard"
+        "translate_hard",
+        "extract_official"
       ],
       "action": "block",
       "scope": "global",
@@ -706,7 +707,8 @@
       "id": "domain_bad_051",
       "enabled": true,
       "stages": [
-        "translate_hard"
+        "translate_hard",
+        "extract_official"
       ],
       "action": "block",
       "scope": "global",
@@ -720,7 +722,8 @@
       "id": "domain_bad_052",
       "enabled": true,
       "stages": [
-        "translate_hard"
+        "translate_hard",
+        "extract_official"
       ],
       "action": "block",
       "scope": "global",
@@ -1518,7 +1521,8 @@
       "id": "domain_bad_109",
       "enabled": true,
       "stages": [
-        "translate_hard"
+        "translate_hard",
+        "extract_official"
       ],
       "action": "block",
       "scope": "global",
@@ -1532,7 +1536,8 @@
       "id": "domain_bad_110",
       "enabled": true,
       "stages": [
-        "translate_hard"
+        "translate_hard",
+        "extract_official"
       ],
       "action": "block",
       "scope": "global",
@@ -1546,7 +1551,8 @@
       "id": "domain_bad_111",
       "enabled": true,
       "stages": [
-        "translate_hard"
+        "translate_hard",
+        "extract_official"
       ],
       "action": "block",
       "scope": "global",

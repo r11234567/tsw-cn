@@ -3,7 +3,6 @@
   "Cajon Pass": "卡洪山口",
   "San Bernardino": "圣贝纳迪诺",
   "Victorville": "维克多维尔",
-  "Summit": "峰顶",
   "Santa Fe": "圣菲铁路",
   "ATSF": "圣菲铁路",
   "BNSF": "BNSF",
@@ -22,7 +21,7 @@
   "DPU": "分布式动力机车",
   "Notch": "牵引级位",
   "Cut-Out": "切除",
-  "Cut-In": "投入",
+  "Cut-In": "切入",
   "Siding": "侧线",
   "Spur": "岔线",
   "Yard Limit": "站界",
@@ -85,5 +84,8 @@
   "Dispatcher": "调度员",
   "Conductor": "车长",
   "Brakeman": "制动员",
-  "Yardmaster": "调车区长"
+  "Yardmaster": "调车区长",
+  "MU Engine Emergency Shutdown": "重联机车发动机紧急停机",
+  "MU Engine Emergency Shutdown Run": "重联机车发动机紧急停机（运行）",
+  "MU Engine Emergency Shutdown Stop": "重联机车发动机紧急停机（停机）"
 }

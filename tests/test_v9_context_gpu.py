@@ -182,13 +182,17 @@ class V9ContextAndGpuTests(unittest.TestCase):
 
     def test_v9_terminology_fixes(self):
         l1 = json.loads((ROOT / 'kb/dictionaries' / 'L1_global.json').read_text(encoding='utf-8'))
+        uk = json.loads((ROOT / 'kb/dictionaries' / 'L2_region' / 'uk.json').read_text(encoding='utf-8'))
         terms = l1.get('terms', l1)
         self.assertEqual(terms.get('Pantograph'), '受电弓')
-        self.assertEqual(terms.get('The Flying Scotsman'), '“苏格兰飞人”号')
-        self.assertEqual(terms.get('Relief Line'), '缓行线')
-        self.assertEqual(terms.get('PICOP'), '封锁施工负责人')
-        self.assertEqual(terms.get('MOM'), '现场运营主管')
-        self.assertEqual(terms.get('AWS Plunger'), 'AWS 确认按钮')
+        # UK-only proper nouns & rulebook terms live in L2/uk.json, not global L1
+        self.assertEqual(uk.get('The Flying Scotsman'), '“苏格兰飞人”号')
+        self.assertEqual(uk.get('Relief Line'), '缓行线')
+        self.assertEqual(uk.get('PICOP'), '封锁施工负责人')
+        self.assertEqual(uk.get('MOM'), '现场运营主管')
+        self.assertEqual(uk.get('AWS Plunger'), 'AWS 确认按钮')
+        self.assertNotIn('MOM', terms)
+        self.assertNotIn('PICOP', terms)
 
         # Ensure reference_pass.VERIFIED no longer instructs keeping PICOP/MOM untranslated
         self.assertNotIn('保留 PICOP', reference_pass.VERIFIED['PICOP'][0])
@@ -660,7 +664,7 @@ class V9ContextAndGpuTests(unittest.TestCase):
         self.assertEqual(spec_l4['max_slots_31b'], 4)
         self.assertNotIn("if kv_type == 'f16':", rt_src)
 
-        # 4) Cross-dictionary consistency: Northampton/Southampton -> 敦, Brake Pipe -> 列车管, Automatic Brake -> 自动制动, Cut-In -> 投入
+        # 4) Cross-dictionary consistency: Northampton/Southampton -> 敦, Brake Pipe -> 列车管, Automatic Brake -> 自动制动, Cut-In -> 切入
         uk = json.loads((ROOT / 'kb/dictionaries' / 'L2_region' / 'uk.json').read_text(encoding='utf-8'))
         us = json.loads((ROOT / 'kb/dictionaries' / 'L2_region' / 'us.json').read_text(encoding='utf-8'))
         curated = json.loads((ROOT / 'kb/dictionaries/curated_overrides.json').read_text(encoding='utf-8'))
@@ -673,8 +677,8 @@ class V9ContextAndGpuTests(unittest.TestCase):
         self.assertIn('station\tNorthampton\t北安普敦', rail_tsv)
         self.assertEqual(us['Brake Pipe'], '列车管')
         self.assertEqual(us['Automatic Brake'], '自动制动')
-        self.assertEqual(us['Cut-In'], '投入')
-        self.assertIn('Cut-In,投入', glossary)
+        self.assertEqual(us['Cut-In'], '切入')
+        self.assertIn('Cut-In,切入', glossary)
 
     def test_v925_p0_p1_p2_fixes(self):
         """V9.2.5: stopword-guarded common English terms, routes.json region lookup,
@@ -1448,9 +1452,9 @@ class V9ContextAndGpuTests(unittest.TestCase):
         self.assertEqual(cz_l3.get('Zadna sit'), '无网络信号')
         self.assertEqual(cz_l3.get('Žádná síť'), '无网络信号')
 
-        # 5) Station One locked in L1, EMT Class 43 + Mk3 deterministic formation, wagon train rule, and twenty->20 pass
+        # 5) Dummy Station One removed from L1; EMT Class 43 + Mk3 deterministic formation, wagon train rule, and twenty->20 pass
         l1 = json.loads((ROOT / 'kb/dictionaries' / 'L1_global.json').read_text(encoding='utf-8'))
-        self.assertEqual(l1.get('Station One'), '一号站')
+        self.assertNotIn('Station One', l1)
         uk_l2 = json.loads((ROOT / 'kb/dictionaries' / 'L2_region' / 'uk.json').read_text(encoding='utf-8'))
         self.assertEqual(
             text_ops.try_compose_formation('EMT Class 43 + Mk3 Coaches x6 [Loaded]', uk_l2),

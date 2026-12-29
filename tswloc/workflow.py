@@ -180,6 +180,22 @@ class TranslationWorkflow:
             self.glossary = json.loads(zf.read('glossary.json')) if 'glossary.json' in names else {}
             self.curated_overrides = json.loads(zf.read('curated_overrides.json')) if 'curated_overrides.json' in names else {}
             self.tiered_dicts = json.loads(zf.read('dictionaries.json')) if 'dictionaries.json' in names else {}
+            self.effective_routes = self.meta.get('routes')
+            if cfg.kb_dir is not None and self.kb.dictionary_files:
+                eff_d = self.kb.load_effective_dictionaries()
+                self.glossary = eff_d['glossary']
+                self.curated_overrides = eff_d['curated_overrides']
+                self.tiered_dicts = eff_d['tiered_dicts']
+                if eff_d['routes']:
+                    self.effective_routes = eff_d['routes']
+            elif self.kb.dictionary_files and isinstance(self.tiered_dicts, dict):
+                if 'stations' not in self.tiered_dicts or 'station_countries' not in self.tiered_dicts:
+                    eff_d = self.kb.load_effective_dictionaries()
+                    self.tiered_dicts = {
+                        **self.tiered_dicts,
+                        'stations': self.tiered_dicts.get('stations') or eff_d['tiered_dicts'].get('stations', {}),
+                        'station_countries': self.tiered_dicts.get('station_countries') or eff_d['tiered_dicts'].get('station_countries', {}),
+                    }
             self.dlc_binary_patches = {
                 n[len('binary_patches/'):]: zf.read(n)
                 for n in names
@@ -265,7 +281,7 @@ class TranslationWorkflow:
             tiered_dicts=self.tiered_dicts,
             rail_references=self.kb.policies.get('rail_references'),
             curated_overrides=self.curated_overrides,
-            routes=self.meta.get('routes'),
+            routes=self.effective_routes,
             scope=self.cfg.scope,
             canary_paks=self.cfg.canary_paks,
             pilot_paks=self.cfg.pilot_paks,

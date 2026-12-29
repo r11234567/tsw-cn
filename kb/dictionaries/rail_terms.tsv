@@ -1,9 +1,9 @@
 domain	en	zh
 brake	Train Brake	列车制动
 brake	Brake Test	制动测试
-brake	Parking Brake	驻车制动
-brake	Release Parking Brake	缓解驻车制动
-brake	Apply Parking Brake	施加驻车制动
+brake	Parking Brake	停放制动
+brake	Release Parking Brake	缓解停放制动
+brake	Apply Parking Brake	施加停放制动
 brake	Release the Train Brake	缓解列车制动
 brake	Direct Brake	直接制动
 brake	Hand Brake	手制动
@@ -157,5 +157,5 @@ station	Bedford	贝德福德
 station	Heidelberg Hbf	海德堡总站
 station	Innsbruck Hbf	因斯布鲁克总站
 station	Mainz Hbf	美因茨总站
-station	Frankfurt(Main)Hbf	法兰克福总站
+station	Frankfurt(Main)Hbf	美因河畔法兰克福总站
 station	St Pancras International	圣潘克拉斯国际

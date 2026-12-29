@@ -176,6 +176,7 @@ def select_review_candidates(
                 src, zh, terms=terms,
                 is_audit_force=is_forced,
                 low_confidence_station=low_station,
+                has_de_ref=bool(meta.get('references', {}).get('ref')),
             )
             reasons = [h.rule_id for h in hits]
         if scope == 'prose' and low_station:
@@ -243,6 +244,8 @@ def run_review_stage(
     )
     resolved: dict[str, tuple[str, str]] = dict(plan.get('resolved_layers') or {})
     resolved_scoped: dict[tuple[str, str], str] = dict(plan.get('resolved_scoped') or {})
+    resolved_slot_scoped: dict[tuple[str, str, str], str] = dict(plan.get('resolved_slot_scoped') or {})
+    item_meta: dict[str, dict[str, Any]] = plan.get('item_meta') or {}
 
     tier0, tier1 = partition_review_tiers(candidates, min_chars=tier1_min_chars, min_words=tier1_min_words) if tiered else (candidates, [])
     batches_by_tier = [('tier0', 'critic_fast' if fast_review else 'critic', tier0), ('tier1', 'critic', tier1)]
@@ -319,8 +322,12 @@ def run_review_stage(
                             upserts.append({'key': mk, 'ctx': mk.split('::', 1)[0], 'sid': raw_sid, 'wid': wid, 'status': 'p1_blocked', 'issues': [h.rule_id for h in p1_bad]})
                         continue
                     resolved[wid] = ('ai_review_direct', zh_final)
-                    for pk in target_paks:
-                        resolved_scoped[(pk, raw_sid)] = zh_final
+                    slot_stem = item_meta.get(wid, {}).get('slot_stem', '')
+                    if slot_stem:
+                        resolved_slot_scoped[(c['pak'], slot_stem, raw_sid)] = zh_final
+                    else:
+                        for pk in target_paks:
+                            resolved_scoped[(pk, raw_sid)] = zh_final
                     tm_updates.append({'k': tm_key, 'sid': raw_sid, 'wid': wid, 's': c['source'], 'zh': zh_final, 'layer': 'ai_review_direct', 'pak': c['pak']})
                     change_rows.append({
                         'wid': wid, 'tm_key': tm_key, 'sid': raw_sid, 'ctx': c['pak'], 'paks': target_paks,
@@ -364,8 +371,12 @@ def run_review_stage(
             if f['status'] == 'direct':
                 direct_commits -= 1
                 resolved[f['wid']] = plan['resolved_layers'][f['wid']]
-                for pk in f['paks']:
-                    resolved_scoped[(pk, f['sid'])] = f['old_zh']
+                slot_stem = item_meta.get(f['wid'], {}).get('slot_stem', '')
+                if slot_stem:
+                    resolved_slot_scoped[(f['ctx'], slot_stem, f['sid'])] = f['old_zh']
+                else:
+                    for pk in f['paks']:
+                        resolved_scoped[(pk, f['sid'])] = f['old_zh']
 
     if tm_updates:
         storage.append_ai_tm(tm_updates)
@@ -379,6 +390,7 @@ def run_review_stage(
     replies.finish()
     plan['resolved_layers'] = resolved
     plan['resolved_scoped'] = resolved_scoped
+    plan['resolved_slot_scoped'] = resolved_slot_scoped
 
     return {
         'reviewed': len(candidates),
@@ -415,6 +427,7 @@ def run_arbiter_stage(
             pending = storage.pending_arbitrations()
     resolved = dict(plan.get('resolved_layers') or {})
     resolved_scoped = dict(plan.get('resolved_scoped') or {})
+    resolved_slot_scoped = dict(plan.get('resolved_slot_scoped') or {})
     flagged = []
     for wid, meta in plan['item_meta'].items():
         f = pending.get(meta['tm_key'])
@@ -484,8 +497,12 @@ def run_arbiter_stage(
                     if not final_zh.strip() or not is_valid_translation(f['source'], final_zh):
                         raise ResponseProtocolError('empty normalized arbiter translation')
                     resolved[wid] = ('ai_review_arbiter', final_zh)
-                    for pk in target_paks:
-                        resolved_scoped[(pk, sid)] = final_zh
+                    slot_stem = plan['item_meta'].get(wid, {}).get('slot_stem', '')
+                    if slot_stem:
+                        resolved_slot_scoped[(ctx, slot_stem, sid)] = final_zh
+                    else:
+                        for pk in target_paks:
+                            resolved_scoped[(pk, sid)] = final_zh
                     tm_updates.append({'k': tm_key, 'sid': sid, 'wid': wid, 's': f['source'], 'zh': final_zh, 'layer': 'ai_review_arbiter', 'pak': ctx})
                     review_done_sync.append({'k': tm_key, 'wid': wid, 'sid': sid, 'pak': ctx, 'tier': 'arbiter', 'status': 'direct', 'zh_hash': text_sha16(final_zh.strip(' '))})
                     counts['ACCEPT_NEW' if verdict == 'ACCEPT_NEW' else 'REWRITE'] += 1
@@ -529,6 +546,7 @@ def run_arbiter_stage(
     storage.update_arbitrations(completed=[f['tm_key'] for f in flagged])
     plan['resolved_layers'] = resolved
     plan['resolved_scoped'] = resolved_scoped
+    plan['resolved_slot_scoped'] = resolved_slot_scoped
     return {
         'flagged': len(flagged),
         'accepted': counts['ACCEPT_NEW'],
@@ -607,6 +625,7 @@ def run_polish_stage(
     sys_prompt = kb.render_prompt('polish')
     resolved = dict(plan.get('resolved_layers') or {})
     resolved_scoped = dict(plan.get('resolved_scoped') or {})
+    resolved_slot_scoped = dict(plan.get('resolved_slot_scoped') or {})
     records: list[dict[str, Any]] = []
     proposal_rows: list[dict[str, Any]] = []
     tm_updates: list[dict[str, Any]] = []
@@ -640,8 +659,12 @@ def run_polish_stage(
                 wid = c['wid']
                 raw_sid = c['sid']
                 resolved[wid] = ('long_prose_polish', zh_final)
-                for pk in c['paks']:
-                    resolved_scoped[(pk, raw_sid)] = zh_final
+                slot_stem = plan['item_meta'].get(wid, {}).get('slot_stem', '')
+                if slot_stem:
+                    resolved_slot_scoped[(c['pak'], slot_stem, raw_sid)] = zh_final
+                else:
+                    for pk in c['paks']:
+                        resolved_scoped[(pk, raw_sid)] = zh_final
                 tm_updates.append({'k': c['tm_key'], 'sid': raw_sid, 'wid': wid, 's': c['source'], 'zh': zh_final, 'layer': 'long_prose_polish', 'pak': c['pak']})
                 review_done_sync.append({'k': c['tm_key'], 'wid': wid, 'sid': raw_sid, 'pak': c['pak'], 'tier': 'polish', 'status': 'direct', 'zh_hash': text_sha16(zh_final.strip(' '))})
                 records.append({'sid': raw_sid, 'ctx': c['pak'], 'status': 'direct', 'source': c['source'], 'old_zh': c['zh'], 'new_zh': zh_final, 'note': note})
@@ -669,6 +692,7 @@ def run_polish_stage(
     replies.finish()
     plan['resolved_layers'] = resolved
     plan['resolved_scoped'] = resolved_scoped
+    plan['resolved_slot_scoped'] = resolved_slot_scoped
     return {'polished': len(records), 'direct': direct, 'staged': staged}
 
 

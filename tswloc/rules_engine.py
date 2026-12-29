@@ -23,6 +23,7 @@ from .text_utils import (
     _NAMED_PLACEHOLDER_RE,
     _REPEAT_CHAR_RE,
     _ZH_DIGITS,
+    _ALLOW_PROSE_LATIN_LOWER,
     _extract_significant_src_numbers,
     _extract_target_numbers,
     _normalize_number_text,
@@ -33,6 +34,7 @@ from .text_utils import (
     find_unsolicited_paren_glosses,
     has_broken_ftext_icu,
     has_model_artifact,
+    is_ambiguous_short_control,
     is_boilerplate_drive_service_desc,
     is_prefixed_non_service_title,
     is_translatable,
@@ -40,6 +42,7 @@ from .text_utils import (
     is_valid_translation,
     is_vehicle_card,
     is_verbatim_exempt_vehicle_code,
+    match_term_spans,
 )
 
 
@@ -135,7 +138,7 @@ _VEH_CODE_AFTER_TYPE = {
 _TAG_EMPTY_SRC_RE = re.compile(r'\[\s*(?:Empty|Unloaded)\s*\]', re.I)
 _TAG_EMPTY_TGT_RE = re.compile(r'空载|空车|空驶|空编组|Empty|Unloaded', re.I)
 _TAG_LOADED_SRC_RE = re.compile(r'\[\s*Loaded\s*\]', re.I)
-_TAG_LOADED_TGT_RE = re.compile(r'满载|载客|载货|满员|重车|运营|Loaded|[\[［]\s*装载(?=[^\s\]］])', re.I)
+_TAG_LOADED_TGT_RE = re.compile(r'满载|已装载|载客|载货|满员|重车|运营|Loaded|[\[［]\s*装载(?=[^\s\]］])', re.I)
 _TAG_AI_SRC_RE = re.compile(r'\[\s*AI\s*\]', re.I)
 _TAG_AI_TGT_RE = re.compile(r'(?<![A-Za-z0-9])AI(?![A-Za-z0-9])', re.I)
 _TAG_LIGHT_SRC_RE = re.compile(r'\[\s*Light\s*\]', re.I)
@@ -178,7 +181,7 @@ _PROTECTED_BRAND_NAMES = (
     'Taurus', 'Flirt', 'Desiro', 'Talent', 'Cargoline', 'Speedlink',
 )
 _REVIEW_FALSE_FRIEND_RULES: tuple[tuple[str, re.Pattern, re.Pattern], ...] = (
-    ('coast', re.compile(r'\bcoast\b', re.I), re.compile(r'海岸')),
+    ('coast', re.compile(r'(?<!West\s)(?<!East\s)\bcoast(?:ing)?\b(?!\s+Main\s+Line|\s*way)', re.I), re.compile(r'海岸')),
     ('banking', re.compile(r'\bbanking\b', re.I), re.compile(r'银行')),
     ('lead_trail', re.compile(r'\b(?:cut\s+in\s+and\s+lead|cut\s+out\s+and\s+trail|\blead\b.*\btrail\b|\btrail\b.*\blead\b)\b', re.I), re.compile(r'领先|尾随')),
     ('rugby_ball', re.compile(r'\brugby\s+balls?\b', re.I), re.compile(r'拉格比球')),
@@ -445,6 +448,14 @@ def _op_low_confidence_station(rule: dict[str, Any], ctx: dict[str, Any]) -> boo
     return bool(ctx.get('low_confidence_station'))
 
 
+def _op_ambiguous_short_control(rule: dict[str, Any], ctx: dict[str, Any]) -> bool:
+    if ctx.get('has_de_ref'):
+        return False
+    engine: RulesEngine | None = ctx.get('engine')
+    stopwords = engine.prompt_stopwords if engine is not None else None
+    return is_ambiguous_short_control(ctx.get('source', ''), stopwords)
+
+
 def _op_legacy_sanitize(rule: dict[str, Any], ctx: dict[str, Any]) -> bool:
     engine: RulesEngine | None = ctx.get('engine')
     old_zh, new_zh = ctx.get('old_zh', ''), ctx.get('new_zh', '')
@@ -464,11 +475,11 @@ def _op_token_restore(rule: dict[str, Any], ctx: dict[str, Any]) -> bool:
 def _valid_term_targets(src: str, old_zh: str, new_zh: str, row_terms: dict[str, str] | None) -> list[tuple[str, str]]:
     if not row_terms:
         return []
-    src_low = src.lower()
+    matched = {sp.term: sp.zh for sp in match_term_spans(src, row_terms)}
     return [
         (k_t, re.sub(r'\s+', '', v_t))
-        for k_t, v_t in row_terms.items()
-        if k_t and v_t and k_t.lower() in src_low and v_t in new_zh and v_t not in old_zh
+        for k_t, v_t in matched.items()
+        if k_t and v_t and v_t in new_zh and v_t not in old_zh
     ]
 
 
@@ -599,6 +610,7 @@ OPERATOR_REGISTRY: dict[str, Callable[[dict[str, Any], dict[str, Any]], bool]] =
     'station_drift': _op_station_drift,
     'audit_force_mandatory': _op_audit_force_mandatory,
     'low_confidence_station': _op_low_confidence_station,
+    'ambiguous_short_control': _op_ambiguous_short_control,
     'legacy_sanitize': _op_legacy_sanitize,
     'token_restore': _op_token_restore,
     'exact_term_replace': _op_exact_term_replace,
@@ -706,6 +718,44 @@ class RulesEngine:
         """Check kb/rules/hard_reject.json policy_reject_* pairs against (source, zh)."""
         ctx = {'source': source or '', 'zh': zh or '', 'engine': self}
         return any(self._eval_rule(r, ctx) for r in self._policy_reject_rules)
+
+    def check_fixed_text_domain_issues(self, source: str, zh: str, *, stage: str = 'extract_official') -> list[RuleHit]:
+        """Evaluate high-confidence domain_bad_* and policy_reject_* rules on fixed official/patch text."""
+        hits: list[RuleHit] = []
+        ctx = {'source': source or '', 'zh': zh or '', 'engine': self}
+        for rule in (*self._domain_bad_rules, *self._policy_reject_rules):
+            if stage not in (rule.get('stages') or ()):
+                continue
+            if self._eval_rule(rule, ctx):
+                hits.append(RuleHit(rule['id'], rule.get('action', 'block'), rule.get('message', ''), stage))
+        return hits
+
+    def is_valid_non_han_override(self, source: str, target: str) -> bool:
+        """Allow curated non-HAN verbatim rail codes/brands/temperatures without triggering missing_han deadlock."""
+        if not isinstance(target, str):
+            return False
+        t_s = target.strip()
+        s_s = (source or '').strip()
+        if not t_s or not is_valid_translation(source, target):
+            return False
+        if _TEMP_TGT_RE.fullmatch(t_s):
+            s_temp = _TEMP_SRC_RE.fullmatch(s_s)
+            t_temp = _TEMP_TGT_RE.fullmatch(t_s)
+            return bool(s_temp and t_temp and s_temp.group(1) == t_temp.group(1))
+        if t_s == s_s and not is_translatable(source):
+            return True
+        if not self.audit_translation(source, target):
+            return True
+        if t_s in _VERBATIM_RAIL_TOKENS or t_s.lower() in _ALLOW_PROSE_LATIN_LOWER:
+            return True
+        if t_s.isupper() and 2 <= len(t_s) <= 6 and t_s.isascii() and t_s.isalnum():
+            return True
+        if t_s == s_s and re.fullmatch(
+            r"(?:(?:RABe|Re)\s+\d{2,4}|(?:Ge|ABe)\s+\d+/\d+(?:\s+(?:I|II|III|IV))?|Mat\s*'\d{2}|TVM-\d{3}|TGV(?:\s+(?:Duplex|Réseau|POS))?|Nova\s+\d+)",
+            t_s,
+        ):
+            return True
+        return False
 
     def hard_rejection_reasons(self, source: str, target: str, *, mode: str = 'general') -> list[str]:
         if not is_valid_translation(source, target):
@@ -904,16 +954,19 @@ class RulesEngine:
         if not source or not target or not terms or not HAN.search(target):
             return []
         violations: list[str] = []
-        for en, zh in terms.items():
-            en_s, zh_s = (en or '').strip(), (zh or '').strip()
+        matched_spans = match_term_spans(source, terms, self.prompt_stopwords)
+        seen_pairs: set[tuple[str, str]] = set()
+        for sp in matched_spans:
+            en_s, zh_s = sp.term.strip(), sp.zh.strip()
+            if (en_s, zh_s) in seen_pairs:
+                continue
+            seen_pairs.add((en_s, zh_s))
             if len(en_s) < 3 or len(zh_s) < 2 or not HAN.search(zh_s):
                 continue
             if any(sep in zh_s for sep in ('/', '或', '、', '，')):
                 continue
             zh_base = re.split(r'[（(]', zh_s, maxsplit=1)[0].strip()
             if len(zh_base) < 2 or not HAN.search(zh_base):
-                continue
-            if not re.search(r'(?<!\w)' + re.escape(en_s) + r'(?!\w)', source, re.I):
                 continue
             zh_core = zh_base[:-1] if zh_base.endswith('站') and len(zh_base) >= 3 else zh_base
             if zh_core not in target:
@@ -1086,6 +1139,7 @@ class RulesEngine:
         station_drift: bool = False,
         is_audit_force: bool = False,
         low_confidence_station: bool = False,
+        has_de_ref: bool = False,
     ) -> list[RuleHit]:
         hits: list[RuleHit] = []
         ctx = {
@@ -1097,6 +1151,7 @@ class RulesEngine:
             'station_drift': station_drift,
             'is_audit_force': is_audit_force,
             'low_confidence_station': low_confidence_station,
+            'has_de_ref': has_de_ref,
             'engine': self,
         }
         for rule in self._selector_rules:

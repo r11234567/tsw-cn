@@ -109,3 +109,7 @@ def sanitize_legacy_zh(text: str, pak_name: str = '') -> str:
 
 def check_hard_p1_issues(source: str, zh: str) -> list[str]:
     return get_default_rules_engine().check_p1_tags(source, zh, stage='pack_gate')
+
+
+def check_fixed_text_domain_issues(source: str, zh: str, *, stage: str = 'extract_official') -> list[str]:
+    return [h.rule_id for h in get_default_rules_engine().check_fixed_text_domain_issues(source, zh, stage=stage)]

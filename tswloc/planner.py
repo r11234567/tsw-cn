@@ -14,14 +14,17 @@ from .storage import RunStorage
 from .text_utils import (
     HAN,
     assess_station_confidence,
+    compile_term_matcher,
     decompose_location_track,
     decompose_service,
     infer_pak_region_context,
     infer_text_role,
+    is_ambiguous_short_control,
     is_polysemous_ctx_term,
     is_translatable,
     is_valid_translation,
     load_routes_countries_from_dict,
+    match_compiled_term_spans,
     needs_context_isolated_tm,
     normalize_zh_punctuation,
     restore_edge_tabs,
@@ -30,30 +33,62 @@ from .text_utils import (
 )
 
 
+def _lookup_dict_map_tiered(
+    region: str,
+    pak_name: str,
+    tiered_dicts: dict[str, Any] | None,
+    rules: RulesEngine | None,
+) -> tuple[dict[str, str], list[tuple[str, str, int]], dict[str, str]]:
+    merged: dict[str, str] = {}
+    tiered_entries: list[tuple[str, str, int]] = []
+    l3_map: dict[str, str] = {}
+    if not tiered_dicts:
+        return merged, tiered_entries, l3_map
+    l1 = tiered_dicts.get('L1') or {}
+    if isinstance(l1, dict):
+        for k, v in l1.items():
+            if k and v:
+                ks, vs = str(k), str(v)
+                merged[ks] = vs
+                tiered_entries.append((ks, vs, 1))
+    l2_all = tiered_dicts.get('L2') or {}
+    if isinstance(l2_all, dict):
+        if rules:
+            parent = rules.inherit_parent_region(region)
+            if parent and isinstance(l2_all.get(parent), dict):
+                for k, v in rules.filter_inherited_dict(parent, l2_all[parent]).items():
+                    if k and v:
+                        ks, vs = str(k), str(v)
+                        merged[ks] = vs
+                        tiered_entries.append((ks, vs, 2))
+        if isinstance(l2_all.get(region), dict):
+            for k, v in l2_all[region].items():
+                if k and v:
+                    ks, vs = str(k), str(v)
+                    merged[ks] = vs
+                    tiered_entries.append((ks, vs, 2))
+    l3_all = tiered_dicts.get('L3') or {}
+    if isinstance(l3_all, dict) and isinstance(l3_all.get(pak_name), dict):
+        for k, v in l3_all[pak_name].items():
+            if k and v:
+                ks, vs = str(k), str(v)
+                merged[ks] = vs
+                l3_map[ks] = vs
+                tiered_entries.append((ks, vs, 3))
+    # Deduplicate tiered_entries keeping the highest tier value per exact key
+    dedup: dict[str, tuple[str, int]] = {}
+    for k, v, t in tiered_entries:
+        dedup[k] = (v, t)
+    return merged, [(k, v, t) for k, (v, t) in dedup.items()], l3_map
+
+
 def _lookup_dict_map(
     region: str,
     pak_name: str,
     tiered_dicts: dict[str, Any] | None,
     rules: RulesEngine | None,
 ) -> dict[str, str]:
-    merged: dict[str, str] = {}
-    if not tiered_dicts:
-        return merged
-    l1 = tiered_dicts.get('L1') or {}
-    if isinstance(l1, dict):
-        merged.update({str(k): str(v) for k, v in l1.items() if k and v})
-    l2_all = tiered_dicts.get('L2') or {}
-    if isinstance(l2_all, dict):
-        if rules:
-            parent = rules.inherit_parent_region(region)
-            if parent and isinstance(l2_all.get(parent), dict):
-                merged.update(rules.filter_inherited_dict(parent, l2_all[parent]))
-        if isinstance(l2_all.get(region), dict):
-            merged.update({str(k): str(v) for k, v in l2_all[region].items() if k and v})
-    l3_all = tiered_dicts.get('L3') or {}
-    if isinstance(l3_all, dict) and isinstance(l3_all.get(pak_name), dict):
-        merged.update({str(k): str(v) for k, v in l3_all[pak_name].items() if k and v})
-    return merged
+    return _lookup_dict_map_tiered(region, pak_name, tiered_dicts, rules)[0]
 
 
 def _lookup_curated(
@@ -61,17 +96,105 @@ def _lookup_curated(
     region: str,
     pak_name: str,
     curated: dict[str, Any] | None,
-) -> str | None:
+    *,
+    tiered_dicts: dict[str, Any] | None = None,
+    rules: RulesEngine | None = None,
+    allow_global: bool = True,
+) -> tuple[str | None, str]:
+    """Return (zh_or_None, scope_kind) with scoped precedence: by_pak > by_region > flat-scoped > L1-global."""
     if not curated or not isinstance(curated, dict):
-        return None
+        return None, ''
+    by_pak = curated.get('by_pak')
+    if isinstance(by_pak, dict) and isinstance(by_pak.get(pak_name), dict) and source in by_pak[pak_name]:
+        return str(by_pak[pak_name][source]), 'by_pak'
+    by_region = curated.get('by_region')
+    if isinstance(by_region, dict) and isinstance(by_region.get(region), dict) and source in by_region[region]:
+        return str(by_region[region][source]), 'by_region'
     if source in curated and isinstance(curated[source], str):
-        return curated[source]
-    scoped = curated.get('by_pak', {}).get(pak_name) if isinstance(curated.get('by_pak'), dict) else None
-    if isinstance(scoped, dict) and source in scoped:
-        return str(scoped[source])
-    reg_map = curated.get('by_region', {}).get(region) if isinstance(curated.get('by_region'), dict) else None
-    if isinstance(reg_map, dict) and source in reg_map:
-        return str(reg_map[source])
+        val = curated[source]
+        # Scope flat curated_overrides entries against tiered_dicts so regional entries cannot leak cross-region.
+        if tiered_dicts:
+            l1 = tiered_dicts.get('L1') or {}
+            l2_all = tiered_dicts.get('L2') or {}
+            l3_all = tiered_dicts.get('L3') or {}
+            in_l1 = source in l1
+            in_l3 = isinstance(l3_all.get(pak_name), dict) and source in l3_all[pak_name]
+            in_l2_self = isinstance(l2_all.get(region), dict) and source in l2_all[region]
+            in_l2_parent = False
+            if rules:
+                parent = rules.inherit_parent_region(region)
+                if parent and isinstance(l2_all.get(parent), dict):
+                    in_l2_parent = source in rules.filter_inherited_dict(parent, l2_all[parent])
+            if in_l3:
+                return val, 'flat_l3'
+            if in_l2_self or in_l2_parent:
+                return val, 'flat_l2'
+            if in_l1:
+                return (val, 'flat_l1') if allow_global else (None, '')
+            # Exists in some OTHER region/pak L2 or L3 -> block cross-region leak!
+            in_other = any(
+                isinstance(mp, dict) and source in mp
+                for mp in (*l2_all.values(), *l3_all.values())
+            )
+            if in_other:
+                return None, ''
+        return (val, 'global') if allow_global else (None, '')
+    return None, ''
+
+
+def _station_region_matches(atom: str, region: str, station_countries: dict[str, str]) -> bool:
+    raw = str(station_countries.get(atom) or '').strip().lower()
+    if not raw:
+        return False
+    norm = 'de_at' if raw in ('de', 'at', 'de_at') else raw
+    if norm == region:
+        return True
+    # Allow explicit cross-border stations between DE/AT and CH (e.g. Lindau Hbf, St. Margrethen).
+    if {norm, region} == {'de_at', 'ch'}:
+        return True
+    return False
+
+
+def _lookup_verified_station(
+    atom: str,
+    region: str,
+    pak_name: str,
+    tiered_dicts: dict[str, Any] | None,
+    curated_overrides: dict[str, Any] | None,
+    rules: RulesEngine | None,
+) -> str | None:
+    if not atom or not tiered_dicts:
+        return None
+    l3_all = tiered_dicts.get('L3') or {}
+    if isinstance(l3_all.get(pak_name), dict) and atom in l3_all[pak_name]:
+        zh = str(l3_all[pak_name][atom]).strip()
+        if zh and HAN.search(zh):
+            return zh
+    cur_zh, cur_scope = _lookup_curated(
+        atom, region, pak_name, curated_overrides,
+        tiered_dicts=tiered_dicts, rules=rules, allow_global=False,
+    )
+    if cur_zh and cur_scope in ('by_pak', 'by_region', 'flat_l3', 'flat_l2') and HAN.search(cur_zh):
+        return cur_zh.strip()
+    l2_all = tiered_dicts.get('L2') or {}
+    if isinstance(l2_all.get(region), dict) and atom in l2_all[region]:
+        zh = str(l2_all[region][atom]).strip()
+        if zh and HAN.search(zh):
+            return zh
+    if rules:
+        parent = rules.inherit_parent_region(region)
+        if parent and isinstance(l2_all.get(parent), dict):
+            filt = rules.filter_inherited_dict(parent, l2_all[parent])
+            if atom in filt:
+                zh = str(filt[atom]).strip()
+                if zh and HAN.search(zh):
+                    return zh
+    stations = tiered_dicts.get('stations') or {}
+    st_countries = tiered_dicts.get('station_countries') or {}
+    if isinstance(stations, dict) and atom in stations and _station_region_matches(atom, region, st_countries):
+        zh = str(stations[atom]).strip()
+        if zh and HAN.search(zh):
+            return zh
     return None
 
 
@@ -220,10 +343,12 @@ def build_work_plan(
 
     resolved_layers: dict[str, tuple[str, str]] = {}
     resolved_scoped: dict[tuple[str, str], str] = {}
+    resolved_slot_scoped: dict[tuple[str, str, str], str] = {}
     layer_counts: Counter[str] = Counter()
     cache_hits = {'resumed': 0, 'reused': 0}
     reused = {}
     reused_stations = {}
+    locked_stations: dict[str, str] = {}
     station_texts: dict[str, str] = {}
     station_regions: dict[str, str] = {}
     station_queue: list[str] = []
@@ -231,22 +356,31 @@ def build_work_plan(
     item_meta: dict[str, dict[str, Any]] = {}
     module_groups: dict[str, list[str]] = defaultdict(list)
     dict_cache: dict[tuple[str, str], dict[str, str]] = {}
+    l3_cache: dict[tuple[str, str], dict[str, str]] = {}
+    matcher_cache: dict[tuple[str, str], list] = {}
     isolated_sids: set[str] = set()
     required_mandatory: dict[str, dict[str, str]] = {}
+    stopwords = rules.prompt_stopwords if rules else None
 
-    def match_terms_for(source: str, region: str, pak_name: str) -> dict[str, str]:
+    def _ensure_dict_cache(region: str, pak_name: str) -> None:
         dkey = (region, pak_name)
         if dkey not in dict_cache:
-            dict_cache[dkey] = _lookup_dict_map(region, pak_name, tiered_dicts, rules)
-        dmap = dict_cache[dkey]
-        src_low = source.lower()
-        hits: dict[str, str] = {}
-        for k, v in dmap.items():
-            if len(k) >= 3 and k.lower() in src_low:
-                if rules and k.lower() in rules.prompt_stopwords:
-                    continue
-                hits[k] = v
-        return hits
+            dmap, tiered_entries, l3_map = _lookup_dict_map_tiered(region, pak_name, tiered_dicts, rules)
+            dict_cache[dkey] = dmap
+            l3_cache[dkey] = l3_map
+            matcher_cache[dkey] = compile_term_matcher(tiered_entries, stopwords=stopwords)
+
+    def match_terms_for(source: str, region: str, pak_name: str) -> dict[str, str]:
+        _ensure_dict_cache(region, pak_name)
+        spans = match_compiled_term_spans(source, matcher_cache[(region, pak_name)])
+        return {sp.term: sp.zh for sp in spans}
+
+    def _is_valid_dict_value(source: str, val: str) -> bool:
+        if not val:
+            return False
+        if HAN.search(val):
+            return True
+        return bool(rules and rules.is_valid_non_han_override(source, val))
 
     source_bytes = 0
     for sid in sorted(selected_sids):
@@ -258,48 +392,90 @@ def build_work_plan(
         role = str(rec.get('role') or infer_text_role(src, slot_tag, ns))
         mod_name = str(rec.get('mod') or slot_tag or 'default')
         seq = rec.get('seq', 0)
-        isolate_pak = role == 'cab_ui' or needs_context_isolated_tm(src) or (is_polysemous_ctx_term(src) and len(src.split()) <= 2)
+        is_ambig_short = is_ambiguous_short_control(src, stopwords)
+        isolate_pak = role == 'cab_ui' or is_ambig_short or needs_context_isolated_tm(src) or (is_polysemous_ctx_term(src) and len(src.split()) <= 2)
+        slot_ctx_all = rec.get('slot_ctx') if isinstance(rec.get('slot_ctx'), dict) else {}
+
+        def _expand_slot_specs(pk: str, base_wid: str, base_tm_key: str, base_paks: list[str], scope_kind: str) -> list[tuple[str, str, list[str], str, str, dict[str, Any]]]:
+            if not slot_ctx_all or not is_ambig_short:
+                return [(base_wid, base_tm_key, base_paks, scope_kind, '', {})]
+            prefix = f'{pk}::'
+            pk_slots = {k[len(prefix):]: v for k, v in slot_ctx_all.items() if k.startswith(prefix) and isinstance(v, dict)}
+            distinct_de = {str(v.get('de') or '').strip() for v in pk_slots.values() if str(v.get('de') or '').strip()}
+            if len(distinct_de) >= 2:
+                out_specs = []
+                for s_stem in sorted(pk_slots):
+                    out_specs.append((f'{pk}@{s_stem}::{sid}', f'{pk}@{s_stem}::{sid}', [pk], 'slot', s_stem, pk_slots[s_stem]))
+                return out_specs
+            if len(pk_slots) == 1:
+                only_stem, only_ctx = next(iter(pk_slots.items()))
+                return [(base_wid, base_tm_key, base_paks, scope_kind, '', only_ctx)]
+            # Pick first slot with non-empty de or neighbors as reference hint
+            hint_ctx = next((v for v in pk_slots.values() if v.get('de')), next(iter(pk_slots.values()), {}))
+            return [(base_wid, base_tm_key, base_paks, scope_kind, '', hint_ctx)]
 
         owners = all_owners.get(sid) or set(paks)
-        work_specs: list[tuple[str, str, list[str], str]] = []
+        work_specs: list[tuple[str, str, list[str], str, str, dict[str, Any]]] = []
         if isolate_pak:
             isolated_sids.add(sid)
             if len(owners) == 1:
-                work_specs.append((sid, f'{paks[0]}::{sid}', paks, 'pak'))
+                work_specs.extend(_expand_slot_specs(paks[0], sid, f'{paks[0]}::{sid}', paks, 'pak'))
             else:
                 for pk in paks:
-                    work_specs.append((f'{pk}::{sid}', f'{pk}::{sid}', [pk], 'pak'))
+                    work_specs.extend(_expand_slot_specs(pk, f'{pk}::{sid}', f'{pk}::{sid}', [pk], 'pak'))
         else:
             reg_groups: dict[str, list[str]] = defaultdict(list)
             for pk in sorted(owners):
                 region_key = infer_pak_region_context([pk], ns, routes_countries)[0]
                 reg_groups[region_key].append(pk)
             if len(reg_groups) == 1:
-                work_specs.append((sid, sid, paks, 'global'))
+                only_reg = next(iter(reg_groups))
+                l3_all = (tiered_dicts or {}).get('L3') or {}
+                if len(paks) > 1 and any(pk in l3_all for pk in paks):
+                    term_sigs = {pk: tuple(sorted(match_terms_for(src, only_reg, pk).items())) for pk in paks}
+                    if len(set(term_sigs.values())) > 1:
+                        isolated_sids.add(sid)
+                        for pk in paks:
+                            work_specs.append((f'{pk}::{sid}', f'{pk}::{sid}', [pk], 'pak', '', {}))
+                    else:
+                        work_specs.append((sid, sid, paks, 'global', '', {}))
+                else:
+                    work_specs.append((sid, sid, paks, 'global', '', {}))
             else:
                 isolated_sids.add(sid)
                 for reg_k in sorted(reg_groups.keys()):
                     reg_paks = sorted(set(reg_groups[reg_k]).intersection(paks))
                     if not reg_paks:
                         continue
-                    work_specs.append((f'reg:{reg_k}::{sid}', f'reg:{reg_k}::{sid}', reg_paks, 'region'))
+                    l3_all = (tiered_dicts or {}).get('L3') or {}
+                    if len(reg_paks) > 1 and any(pk in l3_all for pk in reg_paks):
+                        term_sigs = {pk: tuple(sorted(match_terms_for(src, reg_k, pk).items())) for pk in reg_paks}
+                        if len(set(term_sigs.values())) > 1:
+                            for pk in reg_paks:
+                                work_specs.append((f'{pk}::{sid}', f'{pk}::{sid}', [pk], 'pak', '', {}))
+                            continue
+                    work_specs.append((f'reg:{reg_k}::{sid}', f'reg:{reg_k}::{sid}', reg_paks, 'region', '', {}))
 
         is_mod_item = 'mod' in (rec.get('scopes') or ())
-        for wid, tm_key, target_paks, scope_kind in work_specs:
+        for wid, tm_key, target_paks, scope_kind, slot_stem_scope, extra_slot_ctx in work_specs:
             pak_name = target_paks[0]
             region, ctx_domain, ctx_label = infer_pak_region_context(target_paks, ns, routes_countries)
             mandatory_keys = sorted(
-                f'{pk}::{sid}'
+                (f'{pk}@{slot_stem_scope}::{sid}' if slot_stem_scope else f'{pk}::{sid}')
                 for pk in target_paks
                 if force_all or (pk, sid) in force_set or pk.lower() in force_paks_low
             )
             is_forced = bool(mandatory_keys)
             isolate_tm = scope_kind != 'global'
 
-            refs = {}
-            german = rec.get('de')
-            if isinstance(german, str) and german.strip() and german.strip() != src.strip():
+            refs: dict[str, Any] = {}
+            german = str(extra_slot_ctx.get('de') or '').strip() if extra_slot_ctx else ''
+            if not german:
+                german = str(rec.get('de') or '').strip()
+            if german and german != src.strip():
                 refs['ref'] = german
+            if extra_slot_ctx and extra_slot_ctx.get('neighbors'):
+                refs['neighbors'] = list(extra_slot_ctx['neighbors'])
             meanings = {m.group(): meaning for pat, meaning in rail_hints[region] if (m := pat.search(src))}
             if isinstance(rec.get('rail_ref'), dict):
                 meanings.update({k: v for k, v in rec['rail_ref'].items() if isinstance(v, str) and v.strip()})
@@ -333,6 +509,7 @@ def build_work_plan(
                 'tm_key': tm_key,
                 'isolate_tm': isolate_tm,
                 'isolation_scope': scope_kind,
+                'slot_stem': slot_stem_scope,
                 'pak': pak_name,
                 'paks': target_paks,
                 'region': region,
@@ -353,14 +530,19 @@ def build_work_plan(
                 if is_forced and rules and layer_name not in ('literal', 'manual_override'):
                     zh_val = rules.normalize_post(normalize_zh_punctuation(src, zh_val), pak_name)
                 resolved_layers[wid] = (layer_name, zh_val)
-                for pk in target_paks:
-                    resolved_scoped[(pk, sid)] = zh_val
+                if slot_stem_scope:
+                    resolved_slot_scoped[(pak_name, slot_stem_scope, sid)] = zh_val
+                else:
+                    for pk in target_paks:
+                        resolved_scoped[(pk, sid)] = zh_val
                 layer_counts[layer_name] += 1
                 if is_forced and layer_name not in ('literal', 'manual_override'):
                     for mk in mandatory_keys:
                         required_mandatory[mk] = {
                             'wid': wid, 'tm_key': tm_key,
-                            'pak': mk.split('::', 1)[0], 'sid': sid, 'source': src,
+                            'pak': mk.split('::', 1)[0].split('@', 1)[0],
+                            'slot_stem': slot_stem_scope,
+                            'sid': sid, 'source': src,
                         }
 
             if not is_translatable(src, is_mod=is_mod_item):
@@ -376,59 +558,89 @@ def build_work_plan(
                 _record_resolved('manual_override', manual_map[src])
                 continue
 
-            # 2. Curated overrides
-            cur_hit = _lookup_curated(src, region, pak_name, curated_overrides)
-            if cur_hit and HAN.search(cur_hit):
-                _record_resolved('curated_override', cur_hit)
-                continue
-
-            # 3. Current-run or explicitly enabled historical AI TM (scoped key first, global fallback ONLY when not isolated)
+            # 2. Current-run AI TM (preserves critic/arbiter revisions across plan()/pack() restarts)
             tm_rec = ai_tm.get(tm_key) or (None if isolate_tm else ai_tm.get(sid))
-            historical = tm_rec and tm_rec.get('run') != storage.run_tag
-            if historical and (force_all or any(pk.lower() in force_paks_low for pk in target_paks)
-                               or tm_rec.get('s') != src or not is_valid_translation(src, tm_rec.get('zh') or '')):
-                tm_rec = None
-            if tm_rec and tm_rec.get('zh') and tm_rec.get('s', src) == src:
+            is_historical_tm = bool(tm_rec and tm_rec.get('run') != storage.run_tag)
+            if tm_rec and not is_historical_tm and tm_rec.get('zh') and tm_rec.get('s', src) == src:
                 zh_cached = str(tm_rec['zh'])
                 if rules is None or not rules.check_p1(src, zh_cached, stage='translate_hard'):
-                    cache_hits['reused' if historical else 'resumed'] += 1
-                    if historical:
-                        reused[tm_key] = {'k': tm_key, 'sid': sid, 'wid': wid, 's': src, 'zh': zh_cached,
-                                          'pak': pak_name, 'layer': 'ai_tm', 'reused_from': tm_rec['run']}
+                    cache_hits['resumed'] += 1
                     _record_resolved('ai_tm', zh_cached)
                     continue
 
-            # 4. Exact tiered dictionary lookup
-            dkey = (region, pak_name)
-            if dkey not in dict_cache:
-                dict_cache[dkey] = _lookup_dict_map(region, pak_name, tiered_dicts, rules)
-            dict_hit = dict_cache[dkey].get(src)
-            if dict_hit and HAN.search(dict_hit):
+            # 3. Scoped curated overrides (by_pak > by_region > flat L3/L2 > L1)
+            _ensure_dict_cache(region, pak_name)
+            cur_hit, cur_scope = _lookup_curated(
+                src, region, pak_name, curated_overrides,
+                tiered_dicts=tiered_dicts, rules=rules, allow_global=not is_ambig_short,
+            )
+            cur_allowed = bool(
+                cur_hit
+                and _is_valid_dict_value(src, cur_hit)
+                and (not is_ambig_short or cur_scope in ('by_pak', 'flat_l3'))
+                and (not (is_forced and refs.get('ref')) or cur_scope in ('by_pak', 'flat_l3'))
+            )
+            if cur_allowed:
+                _record_resolved('curated_override', cur_hit)
+                continue
+
+            # 4. Explicitly enabled historical reused AI TM
+            if tm_rec and is_historical_tm:
+                if (force_all or any(pk.lower() in force_paks_low for pk in target_paks)
+                        or tm_rec.get('s') != src or not is_valid_translation(src, tm_rec.get('zh') or '')):
+                    tm_rec = None
+                elif tm_rec.get('zh') and (rules is None or not rules.check_p1(src, str(tm_rec['zh']), stage='translate_hard')):
+                    zh_cached = str(tm_rec['zh'])
+                    cache_hits['reused'] += 1
+                    reused[tm_key] = {'k': tm_key, 'sid': sid, 'wid': wid, 's': src, 'zh': zh_cached,
+                                      'pak': pak_name, 'layer': 'ai_tm', 'reused_from': tm_rec['run']}
+                    _record_resolved('ai_tm', zh_cached)
+                    continue
+
+            # 5. Exact tiered dictionary lookup (L3 > L2 > L1; ambiguous short controls only allow L3)
+            dict_hit = dict_cache[(region, pak_name)].get(src)
+            in_l3 = src in l3_cache[(region, pak_name)]
+            dict_allowed = bool(
+                dict_hit
+                and _is_valid_dict_value(src, dict_hit)
+                and (in_l3 or not is_ambig_short)
+                and (in_l3 or not (is_forced and refs.get('ref')))
+            )
+            if dict_allowed:
                 _record_resolved('dict_exact', dict_hit)
                 continue
 
-            # 5. Glossary exact match (respects use_glossary_exact)
-            if use_glossary_exact and glossary and src in glossary and HAN.search(str(glossary[src])) and not is_forced:
+            # 6. Glossary exact match (respects use_glossary_exact, excludes forced & ambiguous short controls)
+            if (
+                use_glossary_exact
+                and glossary
+                and src in glossary
+                and _is_valid_dict_value(src, str(glossary[src]))
+                and not is_forced
+                and not is_ambig_short
+            ):
                 _record_resolved('glossary_exact', str(glossary[src]))
                 continue
 
-            # 6. Formation rule composition
-            composed_form = try_compose_formation(src, dict_cache[dkey])
+            # 7. Formation rule composition
+            composed_form = try_compose_formation(src, dict_cache[(region, pak_name)])
             if composed_form and not is_forced:
                 _record_resolved('formation_composed', composed_form)
                 continue
 
-            # 7. Official memory (permanently disabled by default in v10)
+            # 8. Official memory (permanently disabled by default in v10)
             if off_mem and sid in off_mem and not is_forced:
                 _record_resolved('official_mem', str(off_mem[sid]))
                 continue
 
-            # 8. Pending LLM queue (Stage 1 station decomposition without numeric template compression)
+            # 9. Pending LLM queue (Stage 1 station decomposition with verified regional station seeding)
             if is_forced:
                 for mk in mandatory_keys:
                     required_mandatory[mk] = {
                         'wid': wid, 'tm_key': tm_key,
-                        'pak': mk.split('::', 1)[0], 'sid': sid, 'source': src,
+                        'pak': mk.split('::', 1)[0].split('@', 1)[0],
+                        'slot_stem': slot_stem_scope,
+                        'sid': sid, 'source': src,
                     }
             source_bytes += len(src.encode('utf-8'))
             if svc:
@@ -436,8 +648,15 @@ def build_work_plan(
                     sk = text_sha16(f'{region}::{atom}')
                     station_texts[sk] = atom
                     station_regions[sk] = region
-                    if sk not in station_tm and sk not in station_queue:
-                        station_queue.append(sk)
+                    if sk not in station_tm and sk not in locked_stations:
+                        verified_zh = None if is_forced else _lookup_verified_station(
+                            atom, region, pak_name, tiered_dicts, curated_overrides, rules,
+                        )
+                        if verified_zh:
+                            locked_stations[sk] = verified_zh
+                            station_queue[:] = [x for x in station_queue if x != sk]
+                        elif sk not in station_queue:
+                            station_queue.append(sk)
                 item_meta[wid]['service_parts'] = svc
                 individual_queue.append(wid)
                 module_groups[f'{pak_name}::{mod_name}'].append(wid)
@@ -448,8 +667,15 @@ def build_work_plan(
                     sk = text_sha16(f'{region}::{pl}')
                     station_texts[sk] = pl
                     station_regions[sk] = region
-                    if sk not in station_tm and sk not in station_queue:
-                        station_queue.append(sk)
+                    if sk not in station_tm and sk not in locked_stations:
+                        verified_zh = None if is_forced else _lookup_verified_station(
+                            pl, region, pak_name, tiered_dicts, curated_overrides, rules,
+                        )
+                        if verified_zh:
+                            locked_stations[sk] = verified_zh
+                            station_queue[:] = [x for x in station_queue if x != sk]
+                        elif sk not in station_queue:
+                            station_queue.append(sk)
                 item_meta[wid]['track_parts'] = loc
                 individual_queue.append(wid)
                 module_groups[f'{pak_name}::{mod_name}'].append(wid)
@@ -463,19 +689,24 @@ def build_work_plan(
 
     source_bytes += sum(len(station_texts[k].encode('utf-8')) for k in station_queue)
 
+    merged_station_tm = {k: str(v['zh']) for k, v in station_tm.items() if v.get('zh')}
+    merged_station_tm.update(locked_stations)
+
     return {
         'selected_sids': selected_sids,
         'isolated_sids': isolated_sids,
         'required_mandatory': required_mandatory,
         'resolved_layers': resolved_layers,
         'resolved_scoped': resolved_scoped,
+        'resolved_slot_scoped': resolved_slot_scoped,
         'layer_counts': dict(layer_counts),
         'cache_hits': cache_hits,
         'reused_tm': list(reused.values()),
         'reused_stations': list(reused_stations.values()),
         'key_edits': key_edits,
         'manual_map': manual_map,
-        'station_tm': {k: str(v['zh']) for k, v in station_tm.items() if v.get('zh')},
+        'station_tm': merged_station_tm,
+        'locked_stations': locked_stations,
         'station_texts': station_texts,
         'station_regions': station_regions,
         'station_queue': station_queue,

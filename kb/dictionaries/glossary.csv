@@ -3,20 +3,17 @@ AWS,AWS
 Active,激活
 BP,BP
 Brake,制动
-CC,越野铁路
 WMT,西米德兰铁路
 AWC,阿万蒂西海岸
 TFW,威尔士交通局
-NT,北方列车
 DRA,DRA
 GSMR,GSMR
-Cabin,客舱
 Car,车厢
 Coach,车厢
 Couple,连挂
 Coupler,车钩
 Uncouple,解挂
-Cut-In,投入
+Cut-In,切入
 Cut In,切入
 Cut-Out,切除
 Cut Out,切除
@@ -84,20 +81,20 @@ Used a Cab Door,使用驾驶室门
 Used the Cab Light,使用驾驶室灯
 Used the Door Unlock,使用车门解锁
 Used the Headlights,使用前照灯
-Used the Passenger Saloon Lights,使用客舱灯
+Used the Passenger Saloon Lights,使用客室照明
 Used the Reverser,使用反向器
 Used the Throttle,使用牵引手柄
-Used the Whistle,使用了鸣笛
+Used the Whistle,使用了风笛
 Used the Wipers,使用雨刮器
 Vent Only,仅通风
 Denied. Check switches.,已拒绝，请检查道岔
 Denied. Dispatcher is unable to authorize movements.,已拒绝，调度员无法授权此次调动
 Denied. Move up to the signal and wait.,已拒绝，请前进至信号灯处等待
 Denied. No route available,已拒绝，没有可用路径
-Denied. Service not authorized in signalled area.,已拒绝，信号区域内未授权提供服务
+Denied. Service not authorized in signalled area.,已拒绝，信号区域内未授权该次运行
 Denied. Train in section ahead.,已拒绝，前方区段有列车
 Denied. Wait for signal to change.,已拒绝，请等待信号改变
-Denied. Your train appears to be off path.,已拒绝，您的列车似乎偏离了预定轨道
+Denied. Your train appears to be off path.,已拒绝，你的列车似乎偏离了预定轨道
 Proceed as signals indicate,依照信号指示行驶
 Proceed at Restricted Speed,依照限速行驶
 Reverse,向后
@@ -107,8 +104,8 @@ MASTER KEY,主控钥匙
 Make your way to the cab,前往驾驶室
 Open the Cab Door,打开驾驶室门
 Open the Guard Panel,打开列车长面板
-Open the Local Door,打开本地车门
-Open Local Door,打开本地车门
+Open the Local Door,打开本侧乘务门
+Open Local Door,打开本侧乘务门
 Open the Passenger Doors,打开乘客车门
 18c,18℃
 19c,19℃
@@ -124,8 +121,8 @@ Guard Key,列车长钥匙
 Guard Panel,列车长面板
 Electric Multiple Unit,电力动车组
 Normal,普通
-Saloon Light Off,客舱灯光熄灭
-Saloon Lighting On,客舱灯光开启
+Saloon Light Off,客室照明关闭
+Saloon Lighting On,客室照明开启
 {BrakePos} Brake,{BrakePos} 制动
 P-{PowerPos},P-{PowerPos}
 Panto/VCB,受电弓/VCB
@@ -175,7 +172,6 @@ dolní,下站
 Störung,故障
 ČD,捷克铁路
 ÖBB,奥铁
-Northern,北方列车
 Hull Trains,赫尔列车
 Colas Rail,科拉斯铁路
 Network Rail,英国国家铁路网

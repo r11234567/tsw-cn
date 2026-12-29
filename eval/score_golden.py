@@ -151,24 +151,34 @@ def load_prod_role_prompts(*, legacy_v9: bool = False) -> tuple[str, dict[str, s
 
 
 def build_prod_matcher_for(region: str, pak: str = '', helpers: dict | None = None):
-    """Build production-aligned tiered term matcher (L1 + filtered parent L2 + L2[region] + L3[pak], matching colab_runtime.scope_bundle_for with use_builtin_overrides=False)."""
+    """Build production-aligned tiered term matcher (L1 + filtered parent L2 + L2[region] + L3[pak], using unified word-boundary longest-span matcher)."""
+    from tswloc.text_utils import compile_term_matcher, match_compiled_term_spans
+
     ns = helpers if helpers is not None else load_prod_runtime_helpers()
     tiered = ns['load_tiered_dictionaries'](zip_dicts={}, drive_dir=ROOT / 'kb/dictionaries')
-    merged: dict[str, str] = {}
-    merged.update(tiered.get('L1', {}))
+    entries: list[tuple[str, str, int]] = []
+    for k, v in (tiered.get('L1') or {}).items():
+        if k and v:
+            entries.append((k, v, 1))
     parent_region = {'ca': 'us', 'ch': 'de_at'}.get(region)
     if parent_region:
-        merged.update(text_ops.filter_inherited_region_dict(parent_region, (tiered.get('L2') or {}).get(parent_region, {})))
-    merged.update((tiered.get('L2') or {}).get(region, {}))
+        for k, v in text_ops.filter_inherited_region_dict(parent_region, (tiered.get('L2') or {}).get(parent_region, {})).items():
+            if k and v:
+                entries.append((k, v, 2))
+    for k, v in ((tiered.get('L2') or {}).get(region) or {}).items():
+        if k and v:
+            entries.append((k, v, 2))
     if pak and pak in (tiered.get('L3') or {}):
-        merged.update(tiered['L3'][pak])
+        for k, v in tiered['L3'][pak].items():
+            if k and v:
+                entries.append((k, v, 3))
     stopwords = ns.get('_PROMPT_TERM_STOPWORDS') or set()
-    compiled = [
-        (re.compile(r'(?<!\w)' + re.escape(en) + r'(?!\w)', re.I), en, zh)
-        for en, zh in merged.items()
-        if en and zh and en.lower() not in stopwords
-    ]
-    return ns['build_term_matcher'](compiled)
+    compiled = compile_term_matcher(entries, stopwords=stopwords)
+
+    def _match(src: str) -> dict[str, str]:
+        return {sp.term: sp.zh for sp in match_compiled_term_spans(src, compiled)}
+
+    return _match
 
 
 def translate_online(items: list[dict], endpoint: str, model: str, api_key: str = '', *, legacy_v9: bool = False) -> dict[str, str]:
