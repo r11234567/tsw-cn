@@ -3,9 +3,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import text_ops
-from recover_colab import recover_colab
-from test_studio import load_colab_engine
+from tools import text_ops
+from archive_legacy.recover_colab import recover_colab
+from tests.test_studio import load_colab_engine
 
 
 def line(k, zh='正常译文', run='run-1'):
@@ -45,7 +45,7 @@ class RecoveryTests(unittest.TestCase):
         else:
             self.fail('Expected readback failure')
         ns['compute_work_plan'] = original
-        exec(Path(__file__).with_name('recover_colab.py').read_text('utf8'), ns)
+        exec((Path(__file__).resolve().parents[1] / 'archive_legacy/recover_colab.py').read_text('utf8'), ns)
         result = ns['tsw_recovery']
         self.assertEqual((result['backup'] / self.path.name).read_bytes(), corrupted)
         self.assertEqual(result['remaining'], 0)

@@ -17,9 +17,9 @@ import zipfile
 from collections import Counter
 from pathlib import Path
 
-import locres
+from tools import locres
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 REPAK = ROOT / 'tools' / 'repak.exe'
 DEFAULT_BASE = ROOT / 'output' / 'hotfix_v9_base'
 DEFAULT_OUT = ROOT / 'output' / 'hotfix_v9'

@@ -6,12 +6,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-import audit_repair
-import benchmark
-import build_notebook
-import reference_pass as refs
+from archive_legacy import audit_repair
+from archive_legacy import benchmark_v9 as benchmark
+from tests import legacy_notebook as build_notebook
+from archive_legacy import reference_pass as refs
 import studio
-from text_ops import text_sha16
+from tools.text_ops import text_sha16
 
 
 class ReferencePass(unittest.TestCase):
@@ -182,7 +182,7 @@ class ReferencePass(unittest.TestCase):
         self.assertEqual(len(seen),2)
 
     def test_iteration_c_passthrough_and_dynamic_route_unknowns(self):
-        import text_ops
+        from tools import text_ops
         # 1) Pure engine models, static layer IDs, and signal berth plates skip translation cleanly
         for code in ('Static111Dostos', 'Static294', 'MTU 16V4000 R41R', 'GEC G412CY', 'GM 12N-710G3B-EC', '10A\nBM6210', '26MM', 'MeS-L3', 'UIC-NBÜ'):
             self.assertTrue(text_ops.is_passthrough_code(code), code)

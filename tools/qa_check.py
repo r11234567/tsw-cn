@@ -8,10 +8,10 @@ from collections import Counter, defaultdict
 from pathlib import Path, PurePosixPath
 from zipfile import ZipFile
 
-from locres import read
-from text_ops import audit_translation, decompose_service
+from tools.locres import read
+from tools.text_ops import audit_translation, decompose_service
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 REPAK = ROOT / 'tools' / 'repak.exe'
 
 

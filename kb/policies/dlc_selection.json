@@ -26,9 +26,9 @@
   "output_overhaul_to_separate_pak": true,
   "reuse_previous_drive_tm": false,
   "paths": {
-    "official_fixes": "official_fixes.json",
-    "audit_retranslate": "audit_retranslate_clean.json",
-    "key_decisions": "key_decisions.csv",
-    "reference_policy": "reference_policy.json"
+    "official_fixes": "data/official_fixes.json",
+    "audit_retranslate": "data/audit_retranslate_clean.json",
+    "key_decisions": "data/key_decisions.csv",
+    "reference_policy": "data/reference_policy.json"
   }
 }

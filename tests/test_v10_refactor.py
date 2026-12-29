@@ -513,9 +513,9 @@ class TestV10ArchitectureAcceptance(unittest.TestCase):
         self.assertFalse((ROOT / 'colab_runtime.py').is_file())
         self.assertTrue((ROOT / 'archive_legacy' / 'colab_runtime.py').is_file())
 
-        # 3. Root locres.py and text_ops.py are thin facades with zero duplicated rule tables
-        self.assertLess(len((ROOT / 'locres.py').read_text(encoding='utf-8').splitlines()), 40)
-        text_ops_src = (ROOT / 'text_ops.py').read_text(encoding='utf-8')
+        # 3. Tools locres.py and text_ops.py are thin facades with zero duplicated rule tables
+        self.assertLess(len((ROOT / 'tools/locres.py').read_text(encoding='utf-8').splitlines()), 40)
+        text_ops_src = (ROOT / 'tools/text_ops.py').read_text(encoding='utf-8')
         self.assertLess(len(text_ops_src.splitlines()), 150)
         self.assertNotIn('_DOMAIN_BAD_RULES', text_ops_src)
 
@@ -972,7 +972,7 @@ class TestV10Round3ArchitectureClosure(unittest.TestCase):
     def test_04_studio_bench_v10_end_to_end_no_legacy_keyerror(self):
         import threading
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-        import benchmark
+        from tools import benchmark
         from tswloc.workflow import TranslationWorkflow
 
         class _MockHandler(BaseHTTPRequestHandler):
@@ -1037,9 +1037,9 @@ class TestV10Round3ArchitectureClosure(unittest.TestCase):
             def _mock_main(sys_prompt, user_content, _opts):
                 seen_sys.append(sys_prompt)
                 if sys_prompt == kb.render_prompt('dossier_plan'):
-                    return json.dumps({'summary': '大西部铁路主干线', 'terms': {'Paddington': '帕丁顿站'}}, ensure_ascii=False)
+                    return json.dumps({'route_queries': ['Paddington']})
                 if sys_prompt == kb.render_prompt('dossier_verify'):
-                    return json.dumps({'verified': True, 'summary': '大西部铁路主干线（已核验）', 'terms': {'Paddington': '帕丁顿站'}, 'notes': '伦敦枢纽'}, ensure_ascii=False)
+                    return json.dumps({'verified': True, 'route_brief': '大西部铁路主干线（已核验）', 'verified_notes': {'Paddington': {'usable': True, 'summary': '帕丁顿站'}}}, ensure_ascii=False)
                 rows = json.loads(user_content)
                 return json.dumps([{'id': r['id'], 'zh': '从帕丁顿站发车'} for r in rows], ensure_ascii=False)
 
@@ -1049,7 +1049,10 @@ class TestV10Round3ArchitectureClosure(unittest.TestCase):
             )
             wf = TranslationWorkflow(cfg, main_client=OpenAICompatClient('http://mock', 'm', transport=_mock_main))
             # No explicit llm_call passed -> MUST default to main_client!
-            dossiers = wf.prepare_dossiers()
+            from unittest.mock import patch
+            page = {'title': 'Paddington', 'extract': 'Station', 'url': 'https://en.wikipedia.org/?curid=1'}
+            with patch('tswloc.dossier._fetch_pages', return_value={'Paddington': page}):
+                dossiers = wf.prepare_dossiers()
             self.assertTrue(dossiers['GWE']['verified'])
             self.assertIn(kb.render_prompt('dossier_plan'), seen_sys)
             self.assertIn(kb.render_prompt('dossier_verify'), seen_sys)
@@ -1597,7 +1600,10 @@ class TestV10Round4ProductionHardening(unittest.TestCase):
                 json.dumps({'route_queries': ['Example'], 'rolling_stock_queries': [], 'term_queries': ['AWS']}),
                 json.dumps({'route_brief': 'ROUTE-EXAMPLE', 'verified_notes': {'AWS': {'usable': True, 'summary': '自动警告系统'}, 'BAD': {'usable': False, 'summary': '错配'}}}),
             ])
-            dos = build_dossier('PakA', ['test'], kb=wf.kb, dossier_dir=old.dossiers_dir, llm_call=lambda *_a: next(replies))
+            from unittest.mock import patch
+            page = {'title': 'AWS', 'extract': 'Automatic Warning System', 'url': 'https://en.wikipedia.org/?curid=2'}
+            with patch('tswloc.dossier._fetch_pages', return_value={'AWS': page}):
+                dos = build_dossier('PakA', ['test'], kb=wf.kb, dossier_dir=old.dossiers_dir, llm_call=lambda *_a: next(replies))
             self.assertTrue(dos['verified'])
             self.assertEqual(dos['summary'], 'ROUTE-EXAMPLE')
             self.assertEqual(dos['terms'], {'AWS': '自动警告系统'})

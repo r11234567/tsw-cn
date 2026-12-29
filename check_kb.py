@@ -9,7 +9,7 @@ Checks:
 5) Consistency: enabled examples, eval/golden_eval.jsonl (read-only), and eval/regression_cases.jsonl
    good_zh cases must pass all enabled hard_reject / p1_blockers regex rules with zero false positives.
 
-Optional: pass --audit-dicts to run a read-only check of existing legacy dictionaries.
+Optional: pass --audit-dicts to run a read-only check of kb/dictionaries.
 """
 from __future__ import annotations
 
@@ -241,7 +241,7 @@ def _check_positive_consistency(
     return len(positives)
 
 
-def _audit_legacy_dicts_readonly(kb, repo_root: Path) -> None:
+def _audit_dicts_readonly(kb, repo_root: Path) -> None:
     d = kb.load_raw_dictionaries(repo_root)
     print(
         f"[dict-readonly] source={d['source']} | L1={len(d['L1'])} | "
@@ -271,9 +271,9 @@ def main() -> int:
         f'examples={ex_count} | rules={rule_count} | positives_checked={pos_count} | errors={len(errors)}'
     )
     if args.audit_dicts:
-        _audit_legacy_dicts_readonly(kb, ROOT)
+        _audit_dicts_readonly(kb, ROOT)
     else:
-        print('check_kb: dictionaries skipped (deferred to dedicated cleanup phase; pass --audit-dicts for read-only stats)')
+        print('check_kb: dictionaries skipped (pass --audit-dicts for read-only stats)')
 
     if errors:
         for e in errors[:30]:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import ast
 import json
 import re
 import sys
@@ -15,7 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import text_ops  # noqa: E402
+from tools import text_ops  # noqa: E402
 
 DEFAULT_GOLDEN = Path(__file__).resolve().parent / 'golden_eval.jsonl'
 
@@ -36,7 +35,7 @@ def load_golden(path: Path = DEFAULT_GOLDEN) -> list[dict]:
 
 
 def load_region_glossary(region: str) -> dict[str, str]:
-    p = ROOT / 'dictionaries' / 'L2_region' / f'{region}.json'
+    p = ROOT / 'kb/dictionaries' / 'L2_region' / f'{region}.json'
     if not p.is_file():
         return {}
     return json.loads(p.read_text(encoding='utf-8'))
@@ -141,22 +140,8 @@ def load_prod_runtime_helpers(*, legacy_v9: bool = False) -> dict:
     """Load production helpers (defaults to V10 kb/ + tswloc; pass legacy_v9=True only for V9.4 comparison)."""
     if not legacy_v9:
         return load_v10_prod_helpers()
-    src = (ROOT / 'archive_legacy' / 'colab_runtime.py').read_text(encoding='utf-8')
-    tree = ast.parse(src)
-    ns: dict = {'re': re, 'json': json, 'Path': Path, 'ZIP_DICTIONARIES': {}, 'DICTIONARIES_DIR': ROOT / 'dictionaries'}
-    wanted_assigns = {'_ROLE_PROMPT_CORE', 'ROLE_PROMPT_SUFFIXES', '_PROMPT_TERM_STOPWORDS'}
-    wanted_funcs = {'_clean_dict_kv', 'load_tiered_dictionaries', '_is_short_upper_acronym', 'build_term_matcher'}
-    nodes = []
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            if node.targets[0].id in wanted_assigns:
-                nodes.append(node)
-        elif isinstance(node, ast.FunctionDef) and node.name in wanted_funcs:
-            nodes.append(node)
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), 'colab_runtime.py', 'exec'), ns)
-    if not ns.get('_ROLE_PROMPT_CORE') or not ns.get('ROLE_PROMPT_SUFFIXES') or not ns.get('load_tiered_dictionaries'):
-        raise RuntimeError('Failed to extract production runtime helpers from colab_runtime.py')
-    return ns
+    from archive_legacy.eval_v9 import load_helpers
+    return load_helpers()
 
 
 def load_prod_role_prompts(*, legacy_v9: bool = False) -> tuple[str, dict[str, str]]:
@@ -168,7 +153,7 @@ def load_prod_role_prompts(*, legacy_v9: bool = False) -> tuple[str, dict[str, s
 def build_prod_matcher_for(region: str, pak: str = '', helpers: dict | None = None):
     """Build production-aligned tiered term matcher (L1 + filtered parent L2 + L2[region] + L3[pak], matching colab_runtime.scope_bundle_for with use_builtin_overrides=False)."""
     ns = helpers if helpers is not None else load_prod_runtime_helpers()
-    tiered = ns['load_tiered_dictionaries'](zip_dicts={}, drive_dir=ROOT / 'dictionaries')
+    tiered = ns['load_tiered_dictionaries'](zip_dicts={}, drive_dir=ROOT / 'kb/dictionaries')
     merged: dict[str, str] = {}
     merged.update(tiered.get('L1', {}))
     parent_region = {'ca': 'us', 'ch': 'de_at'}.get(region)
@@ -187,7 +172,6 @@ def build_prod_matcher_for(region: str, pak: str = '', helpers: dict | None = No
 
 
 def translate_online(items: list[dict], endpoint: str, model: str, api_key: str = '', *, legacy_v9: bool = False) -> dict[str, str]:
-    import reference_pass
 
     url = endpoint.rstrip('/') + '/v1/chat/completions'
     helpers = load_prod_runtime_helpers(legacy_v9=legacy_v9)
@@ -222,8 +206,9 @@ def translate_online(items: list[dict], endpoint: str, model: str, api_key: str 
         mkey = (region, pak)
         if mkey not in matcher_cache:
             matcher_cache[mkey] = build_prod_matcher_for(region, pak, helpers)
-        if mkey not in dossier_cache:
-            tiered = helpers['load_tiered_dictionaries'](zip_dicts={}, drive_dir=ROOT / 'dictionaries')
+        if legacy_v9 and mkey not in dossier_cache:
+            from archive_legacy import reference_pass
+            tiered = helpers['load_tiered_dictionaries'](zip_dicts={}, drive_dir=ROOT / 'kb/dictionaries')
             locked: dict[str, str] = dict(tiered.get('L1', {}))
             parent_reg = {'ca': 'us', 'ch': 'de_at'}.get(region)
             if parent_reg:
@@ -236,7 +221,7 @@ def translate_online(items: list[dict], endpoint: str, model: str, api_key: str 
                 locked_terms=locked, online=False, save_cache=False,
             )
             dossier_cache[mkey] = reference_pass.format_pak_dossier_prompt(dos, include_wiki=False)
-        dossier_block = dossier_cache[mkey]
+        dossier_block = dossier_cache.get(mkey, '')
         _dos_part = (dossier_block if dossier_block.startswith('\n') else f'\n{dossier_block}') if dossier_block else ''
         sys_prompt = core_prompt + _dos_part + role_suffixes.get(role, role_suffixes.get('general', ''))
         for i in range(0, len(group_items), batch_size):

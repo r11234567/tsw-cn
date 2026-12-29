@@ -11,15 +11,15 @@ from contextlib import closing
 from pathlib import Path
 from zipfile import ZipFile
 
-import audit_repair
-import locres
-import qa_check
+from archive_legacy import audit_repair
+from tools import locres
+from tools import qa_check
 from extract_pack import CACHE_DIR, REPAK, discover_steam_tsw7, pak_stat
-from filter_official import dump_csv, rejected
-from official_sources import PREFIX
-from text_ops import text_sha16
+from tools.filter_official import dump_csv, rejected
+from tools.official_sources import PREFIX
+from tools.text_ops import text_sha16
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / 'output'
 
 

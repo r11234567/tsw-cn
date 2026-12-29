@@ -234,6 +234,7 @@ class TranslationWorkflow:
             storage=self.storage,
             rules=self.rules,
             tiered_dicts=self.tiered_dicts,
+            rail_references=self.kb.policies.get('rail_references'),
             curated_overrides=self.curated_overrides,
             routes=self.meta.get('routes'),
             scope=self.cfg.scope,
@@ -275,13 +276,18 @@ class TranslationWorkflow:
             effective_call = lambda sys_p, usr_p: cli.complete(sys_p, usr_p, temperature=0.1)
         p = self.plan()
         by_pak: dict[str, list[str]] = {}
+        regions = {}
         for _sid, meta in p['item_meta'].items():
-            by_pak.setdefault(meta['pak'], []).append(meta['source'])
+            for pak in meta['paks']:
+                by_pak.setdefault(pak, []).append(meta['source'])
+                regions[pak] = meta['region']
         for pak_name, samples in sorted(by_pak.items()):
             self.dossiers[pak_name] = build_dossier(
-                pak_name, samples[:20],
+                pak_name, samples[:20], region=regions[pak_name],
                 kb=self.kb, dossier_dir=self.storage.dossiers_dir, llm_call=effective_call,
             )
+            if not self.dossiers[pak_name].get('verified'):
+                self._log(f"dossier {pak_name} skipped: {self.dossiers[pak_name].get('reason', 'no evidence')}")
         return self.dossiers
 
     def preview(self, *, max_rows: int = 12, client: OpenAICompatClient | None = None) -> list[dict[str, str]]:
@@ -311,7 +317,7 @@ class TranslationWorkflow:
                 plan, kb=self.kb, rules=self.rules, storage=self.storage, client=cli,
                 max_workers=self.active_max_workers, watchdog=wd, reuse_all_runs=self.reuse_drive_tm,
             )
-            self.low_conf_stations = {r['source'] for r in st_audit if r.get('confidence') == 'low'}
+            self.low_conf_stations.update(r['key'] for r in st_audit if r.get('confidence') == 'low')
             run_stage2_translate(
                 plan, kb=self.kb, rules=self.rules, storage=self.storage, client=cli,
                 station_zh=self.station_zh, dossiers=self.dossiers,

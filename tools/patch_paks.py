@@ -5,9 +5,9 @@ from pathlib import Path, PurePosixPath
 import subprocess
 import tempfile
 
-import locres
-from qa_check import REPAK
-from text_ops import is_valid_translation
+from tools import locres
+from tools.qa_check import REPAK
+from tools.text_ops import is_valid_translation
 
 
 def patch_paks(base, edits, output, *, repak=REPAK):

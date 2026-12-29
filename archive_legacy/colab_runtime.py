@@ -2360,7 +2360,7 @@ def compute_work_plan(
     _assess_sta_plan_fn = globals().get('assess_station_confidence')
     if _assess_sta_plan_fn is None:
         try:
-            from text_ops import assess_station_confidence as _assess_sta_plan_fn
+            from tools.text_ops import assess_station_confidence as _assess_sta_plan_fn
         except Exception:
             _assess_sta_plan_fn = None
     if callable(_assess_sta_plan_fn) and station_resolved:
@@ -3320,7 +3320,7 @@ def execute_translation_plan(
     _assess_sta_fn = globals().get('assess_station_confidence')
     if _assess_sta_fn is None:
         try:
-            from text_ops import assess_station_confidence as _assess_sta_fn
+            from tools.text_ops import assess_station_confidence as _assess_sta_fn
         except Exception:
             _assess_sta_fn = None
     _low_ep_keys: set[str] = set()
@@ -5051,7 +5051,7 @@ def run_ai_review(
             src = strings[sid]['s']
             _p1_fn = globals().get('check_hard_p1_issues')
             if _p1_fn is None:
-                from text_ops import check_hard_p1_issues as _p1_fn
+                from tools.text_ops import check_hard_p1_issues as _p1_fn
             cur_is_broken = bool(
                 hard_rejection_reasons(src, cur_raw, mode='general')
                 or _p1_fn(src, cur_raw)
@@ -5521,7 +5521,7 @@ def run_review_arbiter(
         src = flagged_map[fkey]['source']
         _p1_fn = globals().get('check_hard_p1_issues')
         if _p1_fn is None:
-            from text_ops import check_hard_p1_issues as _p1_fn
+            from tools.text_ops import check_hard_p1_issues as _p1_fn
         old_is_broken = bool(hard_rejection_reasons(src, old_raw, mode='general') or _p1_fn(src, old_raw))
         if res['ok']:
             return {'ok': True, 'verdict': 'ACCEPT_NEW', 'zh': new_raw, 'note': res.get('note', ''), 'cur_broken': old_is_broken}
@@ -5978,7 +5978,7 @@ def run_long_prose_polish(
             src = strings[sid]['s']
             _p1_fn = globals().get('check_hard_p1_issues')
             if _p1_fn is None:
-                from text_ops import check_hard_p1_issues as _p1_fn
+                from tools.text_ops import check_hard_p1_issues as _p1_fn
             cur_is_broken = bool(hard_rejection_reasons(src, cur_raw, mode='general') or _p1_fn(src, cur_raw))
             if res['ok']:
                 return {'ok': True, 'zh': cur_raw, 'note': '', 'cur_broken': cur_is_broken}
@@ -7348,7 +7348,7 @@ def pack_outputs(
     _p1_checker = globals().get('check_hard_p1_issues')
     _table_term_checker = globals().get('check_table_term_consistency')
     if _p1_checker is None or _table_term_checker is None:
-        from text_ops import check_hard_p1_issues as _p1_checker, check_table_term_consistency as _table_term_checker
+        from tools.text_ops import check_hard_p1_issues as _p1_checker, check_table_term_consistency as _table_term_checker
 
     def record_hard_p1(pak_name: str, slot: str, key: str, source: str, zh: str):
         if not isinstance(zh, str):

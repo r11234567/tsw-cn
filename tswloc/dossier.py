@@ -1,16 +1,80 @@
-"""Clean v2 AI-verified route/vehicle dossier builder using kb/ prompts.
-
-Layer 3 (L3): may import only L1-L2 (`kb_loader`, `text_utils`).
-No legacy 42-example injection and no MediaWiki link scraping.
-"""
+"""Evidence-backed route dossiers. External input is never injected without verification."""
 from __future__ import annotations
 
 import json
+import re
+
 from pathlib import Path
 from typing import Any, Callable
 
+import requests
+
 from .kb_loader import KnowledgeBase
 from .text_utils import safe_json_loads
+
+
+SCHEMA = 3
+_LANG = {'de_at': 'de', 'ch': 'de', 'jp': 'ja', 'fr': 'fr', 'cz': 'cs', 'nl': 'nl'}
+
+
+def _clean(value, limit=800):
+    if not isinstance(value, str):
+        return ''
+    return re.sub(r'\s+', ' ', re.sub(r'<[^>]*>|\[/?INST\]', '', value)).strip()[:limit]
+
+
+def _fetch_pages(queries: list[str], region: str) -> dict:
+    """Batch exact titles and redirects, trying English for missing local titles."""
+    evidence = {}
+    for lang in dict.fromkeys((_LANG.get(region, 'en'), 'en')):
+        missing = [q for q in queries if q not in evidence]
+        if not missing:
+            break
+        origin = f'https://{lang}.wikipedia.org'
+        for start in range(0, len(missing), 10):
+            batch = missing[start:start + 10]
+            try:
+                response = requests.get(
+                    origin + '/w/api.php', timeout=(4, 10), allow_redirects=False,
+                    headers={'User-Agent': 'TSWLocStudio/10 (https://github.com/r11234567/tsw-cn)'},
+                    params={'action': 'query', 'format': 'json', 'formatversion': 2, 'redirects': 1,
+                            'prop': 'extracts|pageprops', 'exintro': 1, 'explaintext': 1, 'exlimit': len(batch),
+                            'exchars': 1000, 'titles': '|'.join(batch)},
+                )
+                response.raise_for_status()
+                result = response.json()['query']
+                aliases = {r['from']: r['to'] for field in ('normalized', 'redirects')
+                           for r in result.get(field, [])}
+                pages = result['pages']
+                if isinstance(pages, dict):
+                    pages = pages.values()
+                by_title = {p['title']: p for p in pages if p.get('ns', 0) == 0}
+                for query in batch:
+                    title = query
+                    for _ in range(4):
+                        title = aliases.get(title, title)
+                    page = by_title.get(title) or {}
+                    extract = _clean(page.get('extract'), 1000)
+                    pid = page.get('pageid')
+                    if (extract and type(pid) is int and pid > 0 and 'missing' not in page
+                            and 'disambiguation' not in (page.get('pageprops') or {})):
+                        evidence[query] = {'title': title, 'extract': extract, 'url': f'{origin}/?curid={pid}'}
+            except (requests.RequestException, KeyError, TypeError, ValueError, AttributeError):
+                continue
+    return evidence
+
+
+def _trusted(data, pak=None):
+    if (not isinstance(data, dict) or data.get('schema_version') != SCHEMA
+            or (pak is not None and data.get('pak') != pak) or data.get('verified') is not True):
+        return False
+    sources = data.get('sources')
+    terms = data.get('terms')
+    return (isinstance(sources, dict) and bool(sources) and isinstance(terms, dict)
+            and sources.keys() == terms.keys() and all(
+                isinstance(page, dict) and _clean(page.get('extract')) and _clean(terms[key])
+                and re.fullmatch(r'https://[a-z]+\.wikipedia\.org/\?curid=\d+', str(page.get('url', '')))
+                for key, page in sources.items()))
 
 
 def dossier_path(dossier_dir: Path, pak_name: str) -> Path:
@@ -24,14 +88,14 @@ def load_dossier(dossier_dir: Path, pak_name: str) -> dict[str, Any] | None:
         return None
     try:
         data = json.loads(p.read_text(encoding='utf-8'))
-        return data if isinstance(data, dict) else None
+        return data if _trusted(data, pak_name) else None
     except (OSError, ValueError):
         return None
 
 
 def format_dossier_block(dossier: dict[str, Any] | None) -> str:
     """Format a compact, verified dossier block for system prompt injection."""
-    if not dossier or not dossier.get('verified', False):
+    if not _trusted(dossier):
         return ''
     lines: list[str] = []
     if dossier.get('pak'):
@@ -46,7 +110,7 @@ def format_dossier_block(dossier: dict[str, Any] | None) -> str:
     notes = dossier.get('notes')
     if notes:
         lines.append(f'注意事项：{notes}')
-    return '\n'.join(lines)
+    return '<wiki_context>\n' + '\n'.join(lines) + '\n</wiki_context>'
 
 
 def build_dossier(
@@ -57,87 +121,54 @@ def build_dossier(
     dossier_dir: Path,
     llm_call: Callable[[str, str], str] | None = None,
     force: bool = False,
+    region: str = 'global',
 ) -> dict[str, Any]:
-    """Load cached v2 dossier or generate & verify one via kb/prompts/dossier_{plan,verify}.md."""
     out_path = dossier_path(dossier_dir, pak_name)
-    if not force and out_path.is_file():
+    if not force:
         existing = load_dossier(dossier_dir, pak_name)
-        if existing and existing.get('schema_version') == 2:
+        if existing:
             return existing
+    dossier = {'schema_version': SCHEMA, 'pak': pak_name, 'verified': False,
+               'summary': '', 'terms': {}, 'notes': '', 'sources': {}}
+    if llm_call is None:
+        return dossier
 
-    dossier: dict[str, Any] = {
-        'schema_version': 2,
-        'pak': pak_name,
-        'verified': False,
-        'summary': '',
-        'terms': {},
-        'notes': '',
-    }
-
-    if llm_call is not None:
-        plan_sys = kb.render_prompt('dossier_plan')
-        plan_user = json.dumps(
-            {'pak': pak_name, 'samples': sample_strings[:20]},
-            ensure_ascii=False,
-        )
-        raw_plan = llm_call(plan_sys, plan_user)
+    def ask(prompt, **fields):
+        payload = {'pak': pak_name, 'region': region, 'samples': sample_strings[:20], **fields}
+        raw = llm_call(kb.render_prompt(prompt), json.dumps(payload, ensure_ascii=False))
         try:
-            planned = safe_json_loads(raw_plan)
-            if not isinstance(planned, dict):
-                planned = {}
-        except ValueError:
-            planned = {}
+            parsed = safe_json_loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except (TypeError, ValueError):
+            return {}
 
-        if any(k in planned for k in ('route_queries', 'rolling_stock_queries', 'term_queries')):
-            dossier['queries'] = {
-                'route_queries': list(planned.get('route_queries') or ()),
-                'rolling_stock_queries': list(planned.get('rolling_stock_queries') or ()),
-                'term_queries': list(planned.get('term_queries') or ()),
-            }
-
-        verify_sys = kb.render_prompt('dossier_verify')
-        verify_user = json.dumps(
-            {'pak': pak_name, 'draft': planned, 'samples': sample_strings[:20]},
-            ensure_ascii=False,
-        )
-        raw_verify = llm_call(verify_sys, verify_user)
-        verified: Any = None
-        try:
-            parsed_v = safe_json_loads(raw_verify)
-            if isinstance(parsed_v, dict):
-                verified = parsed_v
-        except ValueError:
-            verified = None
-
-        if isinstance(verified, dict):
-            summary = str(verified.get('route_brief') or verified.get('summary') or '').strip()
-            merged_terms: dict[str, str] = {}
-            raw_terms = verified.get('terms')
-            if isinstance(raw_terms, dict):
-                for k, v in raw_terms.items():
-                    if k and v:
-                        merged_terms[str(k)] = str(v).strip()
-            raw_notes_map = verified.get('verified_notes')
-            if isinstance(raw_notes_map, dict):
-                for k, v in raw_notes_map.items():
-                    if not k:
-                        continue
-                    if isinstance(v, dict):
-                        if v.get('usable', True) and v.get('summary'):
-                            merged_terms[str(k)] = str(v['summary']).strip()
-                    elif isinstance(v, str) and v.strip():
-                        merged_terms[str(k)] = v.strip()
-            notes = str(verified.get('notes') or '').strip()
-            has_content = bool(summary or merged_terms or notes)
-            explicit_flag = verified.get('verified')
-            dossier['verified'] = bool(explicit_flag if explicit_flag is not None else has_content) and has_content
-            dossier['summary'] = summary
-            dossier['terms'] = merged_terms
-            dossier['notes'] = notes
-        else:
-            # Invalid or non-dict verify response MUST NOT be marked verified
-            dossier['verified'] = False
-
+    plan = ask('dossier_plan')
+    queries = {}
+    for name, limit in [('route_queries', 2), ('rolling_stock_queries', 3), ('term_queries', 6)]:
+        group = plan.get(name)
+        if isinstance(group, list):
+            queries[name] = [q.strip() for q in group if isinstance(q, str) and 0 < len(q.strip()) <= 120
+                             and not re.search(r'[|<>\x00-\x1f]|://', q)][:limit]
+    dossier['queries'] = queries
+    titles = list(dict.fromkeys(q for group in queries.values() for q in group))
+    candidates = _fetch_pages(titles, region) if titles else {}
+    if candidates:
+        result = ask('dossier_verify', candidates=candidates)
+        notes = result.get('verified_notes')
+        if isinstance(notes, dict) and result.get('verified', True) is True:
+            for query, page in candidates.items():
+                note = notes.get(query)
+                if not isinstance(note, dict) or note.get('usable') is not True:
+                    continue
+                summary = _clean(note.get('summary'), 300)
+                if summary:
+                    dossier['sources'][query] = page
+                    dossier['terms'][query] = summary
+            if dossier['sources']:
+                dossier['summary'] = _clean(result.get('route_brief'))
+                dossier['verified'] = True
+    if not dossier['verified']:
+        dossier['reason'] = 'no_evidence' if not candidates else 'no_approved_source'
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(dossier, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     return dossier

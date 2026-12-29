@@ -10,11 +10,11 @@ from collections import defaultdict
 from pathlib import Path
 from zipfile import ZipFile
 
-import audit_repair
-import export_pending
-import text_ops
+from archive_legacy import audit_repair
+from archive_legacy import export_pending
+from tools import text_ops
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_INPUT = ROOT / 'output' / 'TSW7-Clean-Input.zip'
 DEFAULT_TXT_DIR = ROOT / 'output' / 'pending_export'
 DEFAULT_OUT_DIR = ROOT / 'output' / 'local_paks'
@@ -68,8 +68,8 @@ def pack_from_txt(
         glossary = json.loads(zf.read('glossary.json'))
         if 'curated_overrides.json' in zip_names:
             zip_curated = json.loads(zf.read('curated_overrides.json'))
-        elif (ROOT / 'curated_overrides.json').is_file():
-            zip_curated = json.loads((ROOT / 'curated_overrides.json').read_text(encoding='utf-8'))
+        elif (ROOT / 'kb/dictionaries/curated_overrides.json').is_file():
+            zip_curated = json.loads((ROOT / 'kb/dictionaries/curated_overrides.json').read_text(encoding='utf-8'))
         else:
             zip_curated = {}
         zip_dictionaries = json.loads(zf.read('dictionaries.json')) if 'dictionaries.json' in zip_names else {}

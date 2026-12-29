@@ -7,10 +7,10 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-import locres
-import text_ops
+from tools import locres
+from tools import text_ops
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 REPAK = ROOT / 'tools' / 'repak.exe'
 
 
@@ -101,7 +101,7 @@ def load_colab_engine(work_root: Path):
         'strip_operator_suffix': text_ops.strip_operator_suffix,
         'sanitize_legacy_zh': text_ops.sanitize_legacy_zh,
         'IN_COLAB': False,
-        'ZIP_CURATED_OVERRIDES': json.loads((ROOT / 'curated_overrides.json').read_text(encoding='utf-8')),
+        'ZIP_CURATED_OVERRIDES': json.loads((ROOT / 'kb/dictionaries/curated_overrides.json').read_text(encoding='utf-8')),
         'ZIP_DICTIONARIES': {},
         'CURATED_OVERRIDES_PATH': work_root / 'library' / 'curated_overrides.json',
         'DICTIONARIES_DIR': work_root / 'library' / 'dictionaries',
@@ -636,7 +636,7 @@ class StudioTests(unittest.TestCase):
 
     def test_dlc_scope_missing_and_fixes_and_prune(self):
         import extract_pack
-        import qa_check
+        from tools import qa_check
         from zipfile import ZipFile
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1118,7 +1118,7 @@ class StudioTests(unittest.TestCase):
         self.assertIn('inconsistent_oebb', text_ops.hard_rejection_reasons('ÖBB 5022 (Cityjet - OÖVV)', 'ÖBB 5022（Cityjet - 上奥地利）'))
 
     def test_audit_and_repair_end_to_end(self):
-        import audit_repair
+        from archive_legacy import audit_repair
         from zipfile import ZipFile
 
         s_bad_cut = 'Next, navigate to the Switches page and enable the Driver Vigilance Device.'
@@ -1444,9 +1444,9 @@ class StudioTests(unittest.TestCase):
             srv.server_close()
 
     def test_mod_host_dlc_carrier_and_extract_selection(self):
-        import audit_repair
+        from archive_legacy import audit_repair
         import extract_pack
-        import qa_check
+        from tools import qa_check
         import struct
         from zipfile import ZipFile
 
@@ -1570,9 +1570,9 @@ class StudioTests(unittest.TestCase):
             self.assertEqual(compat_issues, [])
 
     def test_patch_culture_invariant_ftext_and_dlc_embed(self):
-        import audit_repair
+        from archive_legacy import audit_repair
         import extract_pack
-        import qa_check
+        from tools import qa_check
         import struct
         from zipfile import ZipFile
 
@@ -2029,7 +2029,7 @@ class StudioTests(unittest.TestCase):
                 srv.server_close()
 
     def test_audit_repo_deep_fixes(self):
-        import audit_repair
+        from archive_legacy import audit_repair
         import extract_pack
         from zipfile import ZipFile
 
@@ -2430,7 +2430,7 @@ class StudioTests(unittest.TestCase):
             self.assertIn("'--reasoning', 'auto', '--reasoning-budget'", rt_src)
 
     def test_v3_dense_pipeline_tiered_dicts_ctx_tm_tracks_formations_and_clustering(self):
-        import glossary_workbench
+        from tools import glossary_workbench
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         from zipfile import ZipFile
 
@@ -2831,7 +2831,7 @@ class StudioTests(unittest.TestCase):
     def test_v3_audit_fixes_preview_workid_masking_gemma_think_risky_and_isolation(self):
         import sys
         import types
-        import glossary_workbench
+        from tools import glossary_workbench
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
         rt_src = (ROOT / 'archive_legacy' / 'colab_runtime.py').read_text(encoding='utf-8')
@@ -2878,7 +2878,7 @@ class StudioTests(unittest.TestCase):
 
         # 4) P2: Zero UK leakage from curated_overrides.json into L1 + config/RAM/NP3/flush settings
         static_dicts = glossary_workbench.load_static_dictionaries()
-        cur_seed = json.loads((ROOT / 'curated_overrides.json').read_text(encoding='utf-8'))
+        cur_seed = json.loads((ROOT / 'kb/dictionaries/curated_overrides.json').read_text(encoding='utf-8'))
         reg_keys = {k for d in list(static_dicts['L2'].values()) + list(static_dicts['L3'].values()) for k in d}
         leaked = [k for k in cur_seed if k not in reg_keys and k not in static_dicts['L1']]
         self.assertEqual(leaked, [])
@@ -3055,7 +3055,7 @@ class StudioTests(unittest.TestCase):
     def test_export_pending_and_import_roundtrip(self):
         import csv
         from zipfile import ZipFile
-        import export_pending
+        from archive_legacy import export_pending
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -3142,8 +3142,8 @@ class StudioTests(unittest.TestCase):
     def test_pack_from_txt_local_dlc_mod_scoped_and_only_touched(self):
         import csv
         from zipfile import ZipFile
-        import export_pending
-        import pack_from_txt
+        from archive_legacy import export_pending
+        from archive_legacy import pack_from_txt
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

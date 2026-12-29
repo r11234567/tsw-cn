@@ -11,7 +11,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
-BASE = Path(__file__).resolve().parent
+BASE = Path(__file__).resolve().parents[1]
 ROUTES = 'dictionaries/routes.json'
 RAIL = 'dictionaries/rail_terms.tsv'
 REQUIRED = {'curated_overrides.json', 'glossary.csv', 'dictionaries/L1_global.json', RAIL, ROUTES}

@@ -14,9 +14,9 @@ from urllib.parse import urlsplit
 
 import requests
 
-from benchmark import l4_profiles, sweep
+from tools.benchmark import l4_profiles, sweep
 from commercial_api import BudgetStop, CommercialClient
-from setup_4060 import BINARY, WEIGHTS
+from tools.setup_4060 import BINARY, WEIGHTS
 from tswloc.llm_client import LlamaServerManager, OpenAICompatClient, detect_gpu_tier
 from tswloc.workflow import TranslationWorkflow, WorkflowConfig
 

@@ -18,10 +18,10 @@ from collections import Counter
 from pathlib import Path
 from zipfile import ZipFile
 
-import text_ops
+from tools import text_ops
 
-ROOT = Path(__file__).resolve().parent
-DICTIONARIES_DIR = ROOT / 'dictionaries'
+ROOT = Path(__file__).resolve().parents[1]
+DICTIONARIES_DIR = ROOT / 'kb/dictionaries'
 
 _SHORT_ACRONYM_RE = re.compile(r'\b(?:[A-Z]{2,6}|[A-Z](?:\.[A-Z]){1,3}\.?)\b')
 _COMMON_UPPER_IGNORE = {

@@ -5,8 +5,8 @@ import json
 from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
 
-import qa_check
-import text_ops
+from tools import qa_check
+from tools import text_ops
 
 
 def entries(strings, dlc, mods):

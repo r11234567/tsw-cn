@@ -9,10 +9,10 @@ from contextlib import closing
 from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
 
-from locres import native_hash
-from text_ops import hard_rejection_reasons, is_polysemous_ctx_term, text_sha16
+from tools.locres import native_hash
+from tools.text_ops import hard_rejection_reasons, is_polysemous_ctx_term, text_sha16
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'output'
 CORE_SLOT = 'TS2Prototype/Content/Localization/CSXHeavyHaul/zh/CSXHeavyHaul.locres'
 
@@ -147,7 +147,7 @@ if __name__ == '__main__':
     p.add_argument('--input-zip', type=Path, default=OUT/'TSW7-Clean-Input.zip')
     p.add_argument('--database', type=Path, default=OUT/'diagnosis'/'official_evidence.sqlite')
     p.add_argument('--report', type=Path, default=OUT/'DLC-report.csv')
-    p.add_argument('--policy-file', type=Path, default=ROOT/'reference_policy.json')
+    p.add_argument('--policy-file', type=Path, default=ROOT / 'data/reference_policy.json')
     p.add_argument('--dest', type=Path, default=OUT/'v4-pilot')
     p.add_argument('--strict', action='store_true', help='额外要求至少两个包支持，同名输出写入 strict 子目录')
     build(**vars(p.parse_args()))

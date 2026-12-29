@@ -3,11 +3,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import audit_repair
-import baseline
+from archive_legacy import audit_repair
+from tools import baseline
 import extract_pack
-import locres
-import text_ops
+from tools import locres
+from tools import text_ops
 
 
 class RouteTests(unittest.TestCase):

@@ -4,6 +4,8 @@ Layer 3 (L3): may import only L1-L2 (`text_utils`, `kb_loader`, `rules_engine`, 
 """
 from __future__ import annotations
 
+import csv
+import re
 from collections import Counter, defaultdict
 from typing import Any
 
@@ -11,6 +13,7 @@ from .rules_engine import RulesEngine
 from .storage import RunStorage
 from .text_utils import (
     HAN,
+    assess_station_confidence,
     decompose_location_track,
     decompose_service,
     infer_pak_region_context,
@@ -20,6 +23,7 @@ from .text_utils import (
     load_routes_countries_from_dict,
     needs_context_isolated_tm,
     normalize_zh_punctuation,
+    restore_edge_tabs,
     text_sha16,
     try_compose_formation,
 )
@@ -136,6 +140,32 @@ def _collect_selected_sids(
     return selected, sid_paks, key_edits
 
 
+def _rail_hints(storage, references):
+    """Keep reviewed regional meanings separate from locked translations."""
+    hints = {}
+    conflicts = set()
+    for region, terms in references.items():
+        for term, entry in terms.items():
+            hints[region, term.casefold()] = (term, entry['meaning'])
+    overrides = storage.lib_dir / 'reviewed_terms.csv'
+    if overrides.is_file():
+        with overrides.open(encoding='utf-8-sig', newline='') as stream:
+            for row in csv.DictReader(stream):
+                term, meaning = (str(row.get(k) or '').strip() for k in ('term', 'zh'))
+                if (row.get('approved') != 'yes' or not str(row.get('url') or '').startswith('https://')
+                        or not term or len(term) > 80 or not HAN.search(meaning) or len(meaning) > 80):
+                    continue
+                key = (row.get('region'), term.casefold())
+                if key in hints and hints[key][1] != meaning:
+                    conflicts.add(key)
+                hints[key] = term, meaning
+    by_region = defaultdict(list)
+    for key, (term, meaning) in hints.items():
+        if key not in conflicts:
+            by_region[key[0]].append((re.compile(r'(?<!\w)' + re.escape(term) + r'(?!\w)', re.I), meaning))
+    return by_region
+
+
 def build_work_plan(
     strings: dict[str, dict[str, Any]],
     dlc_tables: dict[str, dict[str, Any]],
@@ -159,6 +189,7 @@ def build_work_plan(
     reuse_official_tm: bool = False,
     use_glossary_exact: bool = True,
     audit_force_pairs: set[tuple[str, str]] | None = None,
+    rail_references: dict | None = None,
 ) -> dict[str, Any]:
     """Compute a deterministic work plan with overrides, cab_ui scoping, station decomposition, and module grouping."""
     routes_countries = load_routes_countries_from_dict(routes)
@@ -179,6 +210,7 @@ def build_work_plan(
     ai_tm = storage.load_ai_tm(reuse_all_runs=reuse_all_runs)
     station_tm = storage.load_station_tm(reuse_all_runs=reuse_all_runs)
     manual_map = storage.load_manual_overrides()
+    rail_hints = _rail_hints(storage, rail_references or {})
     extra_overrides = dict(term_overrides or {})
     off_mem = official_mem if reuse_official_tm and official_mem else {}
     force_set = audit_force_pairs or set()
@@ -260,7 +292,26 @@ def build_work_plan(
             is_forced = bool(mandatory_keys)
             isolate_tm = scope_kind != 'global'
 
+            refs = {}
+            german = rec.get('de')
+            if isinstance(german, str) and german.strip() and german.strip() != src.strip():
+                refs['ref'] = german
+            meanings = {m.group(): meaning for pat, meaning in rail_hints[region] if (m := pat.search(src))}
+            if isinstance(rec.get('rail_ref'), dict):
+                meanings.update({k: v for k, v in rec['rail_ref'].items() if isinstance(v, str) and v.strip()})
+            if meanings:
+                refs['rail_ref'] = meanings
+            # Retain the endpoints even when an assembled service is read back from TM.
+            svc = decompose_service(src)
+            loc = None if svc else decompose_location_track(src)
+            stations = (svc['origin'], svc['destination']) if svc else tuple((loc or {}).get('places', ()))
+            low_station = False
+            for station in stations:
+                record = station_tm.get(text_sha16(f'{region}::{station}'))
+                if record and assess_station_confidence(station, record.get('zh', ''))[0] == 'low':
+                    low_station = True
             item_meta[wid] = {
+                'references': refs, 'stations': stations, 'low_station': low_station,
                 'wid': wid,
                 'sid': sid,
                 'tm_key': tm_key,
@@ -280,6 +331,7 @@ def build_work_plan(
             }
 
             def _record_resolved(layer_name: str, zh_val: str) -> None:
+                zh_val = restore_edge_tabs(src, zh_val)
                 # Review the same final form the packer will emit, including
                 # cached translations with legacy half-width punctuation.
                 if is_forced and rules and layer_name not in ('literal', 'manual_override'):
@@ -355,7 +407,6 @@ def build_work_plan(
                         'pak': mk.split('::', 1)[0], 'sid': sid, 'source': src,
                     }
             source_bytes += len(src.encode('utf-8'))
-            svc = decompose_service(src)
             if svc:
                 for atom in (svc['origin'], svc['destination']):
                     sk = text_sha16(f'{region}::{atom}')
@@ -368,7 +419,6 @@ def build_work_plan(
                 module_groups[f'{pak_name}::{mod_name}'].append(wid)
                 continue
 
-            loc = decompose_location_track(src)
             if loc:
                 for pl in loc.get('places', ()):
                     sk = text_sha16(f'{region}::{pl}')

@@ -5,10 +5,10 @@ from collections import defaultdict
 from pathlib import Path
 
 from extract_pack import discover_steam_tsw7, is_translatable, list_pak, unpack_selected
-from filter_official import dump_csv
-from locres import asset_text, fstring, native_hash, read
-from qa_check import unpack_locres_map
-from text_ops import HAN
+from tools.filter_official import dump_csv
+from tools.locres import asset_text, fstring, native_hash, read
+from tools.qa_check import unpack_locres_map
+from tools.text_ops import HAN
 from verify_v4 import OUTPUT, PREFIX, check, original, rows
 
 

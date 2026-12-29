@@ -26,10 +26,10 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import extract_pack as ep
-from locres import read as read_locres
-from text_ops import HAN
+from tools.locres import read as read_locres
+from tools.text_ops import HAN
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUT = ROOT / 'output' / 'TSW7-All-DLC-EN-DE-ZH.zip'
 PREFIX = 'TS2Prototype-WindowsNoEditor-'
 

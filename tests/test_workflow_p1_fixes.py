@@ -10,8 +10,8 @@ import zipfile
 from pathlib import Path
 
 import import_official_audit
-import reference_pass
-import text_ops
+from archive_legacy import reference_pass
+from tools import text_ops
 
 
 class TestWorkflowP1Fixes(unittest.TestCase):
@@ -250,8 +250,8 @@ class TestWorkflowP1Fixes(unittest.TestCase):
         )
 
     def test_official_fixes_manifest_passes_p1_gate_and_rejects_bad_entry(self):
-        import locres
-        import official_sources
+        from tools import locres
+        from tools import official_sources
 
         # 1) resolve_fixes must reject any entry failing check_hard_p1_issues
         with tempfile.TemporaryDirectory() as tmp:
@@ -274,7 +274,7 @@ class TestWorkflowP1Fixes(unittest.TestCase):
                 official_sources.resolve_fixes(bad_manifest, {}, {}, ('en', 'en-GB', 'en-US', 'zh-Hans', 'zh-CN', 'zh'))
 
         # 2) Real official_fixes.json in repo must have zero hard-P1 violations
-        manifest_path = Path(__file__).resolve().parent / 'official_fixes.json'
+        manifest_path = Path(__file__).resolve().parents[1] / 'data/official_fixes.json'
         if manifest_path.exists():
             entries = json.loads(manifest_path.read_text(encoding='utf-8'))
             failures = []
@@ -285,7 +285,7 @@ class TestWorkflowP1Fixes(unittest.TestCase):
             self.assertEqual(failures, [], f'official_fixes.json contains hard-P1 violations: {failures[:5]}')
 
     def test_module3_pak_cleaning_title_match_and_wiki_lookup_fallback(self):
-        import reference_pass
+        from archive_legacy import reference_pass
 
         self.assertEqual(reference_pass._clean_pak_query('DLG_DB_BR146-2'), 'DB BR 146')
         self.assertEqual(reference_pass._clean_pak_query('SHB_DB_BR423'), 'DB BR 423')
@@ -332,7 +332,7 @@ class TestWorkflowP1Fixes(unittest.TestCase):
         self.assertIn('electrified railway line', info['summary'])
 
     def test_module3_dossier_v2_cache_hygiene_and_ai_plan_verify(self):
-        import reference_pass
+        from archive_legacy import reference_pass
 
         with tempfile.TemporaryDirectory() as tmp:
             cache_dir = Path(tmp)
@@ -405,7 +405,7 @@ class TestWorkflowP1Fixes(unittest.TestCase):
             self.assertIn('莱比锡', reference_pass.format_pak_wiki_context(online_dos, batch_sources=['Welcome to Leipzig–Dresden railway']))
 
     def test_stage1_station_confidence_and_wiki_hints(self):
-        import reference_pass
+        from archive_legacy import reference_pass
 
         # Locked dict always high
         self.assertEqual(text_ops.assess_station_confidence('Runcorn', '朗科恩', in_locked_dict=True), ('high', []))
@@ -595,8 +595,8 @@ class TestWorkflowP1Fixes(unittest.TestCase):
             self.assertEqual(d_off.get('route_brief'), '')
 
         # 5. 5-tuple entries unpack cleanly in baseline.py and export_pending.py
-        import baseline
-        import export_pending
+        from tools import baseline
+        from archive_legacy import export_pending
         strings_5 = {'s1': {'s': 'Hello'}, 's2': {'s': 'World'}}
         dlc_5 = {
             'Game/Loc/Test.locres': {

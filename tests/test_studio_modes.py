@@ -10,15 +10,15 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
-import audit_repair
-import benchmark
-import build_notebook
+from archive_legacy import audit_repair
+from tools import benchmark
+from tests import legacy_notebook as build_notebook
 import commercial_api
-import locres
-import qa_check
-import rail_terms
+from tools import locres
+from tools import qa_check
+from tools import rail_terms
 import studio
-import text_ops
+from tools import text_ops
 
 
 def reply(content, prompt=12, completion=6):

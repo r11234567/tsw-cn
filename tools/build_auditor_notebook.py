@@ -17,7 +17,7 @@ import json
 from pathlib import Path
 from textwrap import dedent
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 OUT_NB = ROOT / 'output' / 'TSW7-Colab-Official-Auditor.ipynb'
 
 

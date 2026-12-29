@@ -19,6 +19,8 @@ from .text_utils import (
     decompose_service,
     is_boilerplate_drive_service_desc,
     normalize_zh_punctuation,
+    restore_edge_tabs,
+    is_valid_translation,
     text_sha16,
 )
 
@@ -113,18 +115,25 @@ def select_review_candidates(
         target_paks = list(meta.get('paks') or [meta['pak']])
         is_forced = bool(meta.get('is_audit_force'))
         mandatory_keys = list(meta.get('mandatory_keys') or ([f"{pk}::{raw_sid}" for pk in target_paks] if is_forced else []))
-        cur_zh_hash = text_sha16(str(zh).strip())
+        cur_zh_hash = text_sha16(str(zh).strip(' '))
+        src = meta['source']
+        stations = meta.get('stations')
+        if stations is None:
+            service = decompose_service(src)
+            stations = (service['origin'], service['destination']) if service else ()
+        low_station = meta.get('low_station', False) or src in low_st or any(
+            name in low_st or text_sha16(f"{meta.get('region', '')}::{name}") in low_st for name in stations
+        )
         if tm_key in pending:
             continue
         done_rec = done.get(tm_key)
         if (
             skip_done
             and done_rec is not None
-            and done_rec.get('status') in ('OK', 'direct', 'staged')
+            and (done_rec.get('status') in ('OK', 'direct') or (not is_forced and done_rec.get('status') == 'staged'))
             and done_rec.get('zh_hash') == cur_zh_hash
         ):
             continue
-        src = meta['source']
         terms = match_terms_for(src, meta.get('region', ''), meta['pak']) if callable(match_terms_for) else {}
         if scope == 'all':
             reasons = ['scope_all']
@@ -134,9 +143,11 @@ def select_review_candidates(
             hits = rules.select_for_review(
                 src, zh, terms=terms,
                 is_audit_force=is_forced,
-                low_confidence_station=(src in low_st),
+                low_confidence_station=low_station,
             )
             reasons = [h.rule_id for h in hits]
+        if scope == 'prose' and low_station:
+            reasons.append('sel_low_confidence_station')
         if is_forced and 'audit_force' not in reasons:
             reasons.append('audit_force')
         if reasons:
@@ -152,7 +163,7 @@ def select_review_candidates(
                 'role': meta.get('role', 'general'),
                 'source': src,
                 'zh': zh,
-                'terms': terms,
+                'terms': terms, 'references': meta.get('references', {}),
                 'reasons': reasons,
                 'is_mandatory': is_forced,
             })
@@ -221,7 +232,7 @@ def run_review_stage(
         chunks = [tier_items[i:i + max(1, batch_rows)] for i in range(0, len(tier_items), max(1, batch_rows))]
 
         def _work(chunk: list[dict[str, Any]]):
-            req_payload = [{'id': c['wid'], 'src': c['source'], 'zh': c['zh'], 'reasons': c['reasons'], 'terms': c.get('terms') or {}} for c in chunk]
+            req_payload = [{'id': c['wid'], 'src': c['source'], 'zh': c['zh'], 'reasons': c['reasons'], 'terms': c.get('terms') or {}, **c['references']} for c in chunk]
             raw = client.complete(sys_prompt, json.dumps(req_payload, ensure_ascii=False), temperature=0.2)
             try:
                 return chunk, _parse_review_response(raw, chunk), None
@@ -249,7 +260,8 @@ def run_review_stage(
                 target_paks = c['paks']
                 mandatory_keys = c['mandatory_keys']
                 kind, new_zh, note = parsed_map[wid]
-                if kind == 'OK' or (not new_zh or new_zh.strip() == c['zh'].strip()):
+                new_zh = restore_edge_tabs(c['source'], new_zh)
+                if kind == 'OK' or (not new_zh or new_zh.strip(' ') == c['zh'].strip(' ')):
                     ok_count += 1
                     done_rows.append({'k': tm_key, 'wid': wid, 'sid': raw_sid, 'pak': c['pak'], 'tier': tier_name, 'status': 'OK', 'zh_hash': c['zh_hash']})
                     if c['is_mandatory']:
@@ -263,8 +275,8 @@ def run_review_stage(
                     stage_semantic=stage_proposals,
                 )
                 if decision == 'allow_direct':
-                    zh_final = rules.normalize_post(normalize_zh_punctuation(c['source'], new_zh.strip()), c['pak'])
-                    if not zh_final.strip():
+                    zh_final = rules.normalize_post(normalize_zh_punctuation(c['source'], new_zh.strip(' ')), c['pak'])
+                    if not zh_final.strip() or not is_valid_translation(c['source'], zh_final):
                         raise ResponseProtocolError('empty normalized review translation')
                     p1_bad = rules.check_p1(c['source'], zh_final, stage='pack_gate')
                     if p1_bad:
@@ -280,28 +292,34 @@ def run_review_stage(
                         'mandatory_keys': mandatory_keys, 'tier': tier_name, 'status': 'direct',
                         'source': c['source'], 'old_zh': c['zh'], 'new_zh': zh_final, 'note': note,
                     })
-                    done_rows.append({'k': tm_key, 'wid': wid, 'sid': raw_sid, 'pak': c['pak'], 'tier': tier_name, 'status': 'direct', 'reason': reason, 'zh_hash': text_sha16(zh_final.strip())})
+                    done_rows.append({'k': tm_key, 'wid': wid, 'sid': raw_sid, 'pak': c['pak'], 'tier': tier_name, 'status': 'direct', 'reason': reason, 'zh_hash': text_sha16(zh_final.strip(' '))})
                     direct_commits += 1
                     if c['is_mandatory']:
                         resolved_keys.update(mandatory_keys)
                 else:
                     proposal_rows.append({
                         'stage': f'critic_{tier_name}', 'ctx': c['pak'], 'sid': raw_sid, 'wid': wid,
-                        'reason': reason, 'source': c['source'], 'old_zh': c['zh'], 'proposed_zh': new_zh.strip(), 'note': note,
+                        'reason': reason, 'source': c['source'], 'old_zh': c['zh'], 'proposed_zh': new_zh.strip(' '), 'note': note,
                     })
                     change_rows.append({
                         'wid': wid, 'tm_key': tm_key, 'sid': raw_sid, 'ctx': c['pak'], 'paks': target_paks,
                         'mandatory_keys': mandatory_keys, 'tier': tier_name, 'status': 'staged',
-                        'source': c['source'], 'old_zh': c['zh'], 'new_zh': new_zh.strip(), 'note': note,
+                        'source': c['source'], 'old_zh': c['zh'], 'new_zh': new_zh.strip(' '), 'note': note,
                     })
-                    done_rows.append({'k': tm_key, 'wid': wid, 'sid': raw_sid, 'pak': c['pak'], 'tier': tier_name, 'status': 'staged', 'reason': reason, 'zh_hash': c['zh_hash']})
                     staged_proposals += 1
                     if c['is_mandatory']:
-                        resolved_keys.update(mandatory_keys)
+                        upserts.extend({'key': mk, 'wid': wid, 'sid': raw_sid, 'status': 'proposal_pending',
+                                        'reason': reason} for mk in mandatory_keys)
+                    else:
+                        done_rows.append({'k': tm_key, 'wid': wid, 'sid': raw_sid, 'pak': c['pak'], 'tier': tier_name, 'status': 'staged', 'reason': reason, 'zh_hash': c['zh_hash']})
 
     # Write ahead of review completion. A flagged direct edit remains a draft
     # until the independent arbiter commits it, including after process restart.
     flagged = rules.detect_suspicious_review_changes(change_rows) if queue_arbitration else []
+    if queue_arbitration:
+        screened = {row['tm_key'] for row in flagged}
+        flagged.extend({**row, 'flags': ['mandatory_proposal']} for row in change_rows
+                       if row['mandatory_keys'] and row['status'] == 'staged' and row['tm_key'] not in screened)
     if flagged:
         storage.update_arbitrations(pending=flagged)
         waiting = {f['tm_key'] for f in flagged}
@@ -380,6 +398,8 @@ def run_arbiter_stage(
     tm_updates: list[dict[str, Any]] = []
     done_rows: list[dict[str, Any]] = []
     review_done_sync: list[dict[str, Any]] = []
+    resolved_keys = set()
+    blocked = []
 
     size = max(1, batch_rows)
     todo = [f for f in flagged if 'decision' not in f]
@@ -387,12 +407,17 @@ def run_arbiter_stage(
 
     def _work(chunk: list[dict[str, Any]]):
         payload = [
-            {'id': f['wid'], 'ctx': f.get('ctx', ''), 'src': f['source'], 'old': f['old_zh'], 'cur': f['new_zh'], 'flags': f.get('flags', [])}
+            {'id': f['wid'], 'ctx': f.get('ctx', ''), 'src': f['source'], 'old': f['old_zh'], 'cur': f['new_zh'], 'flags': f.get('flags', []), **plan['item_meta'][f['wid']].get('references', {})}
             for f in chunk
         ]
         raw = client.complete(sys_prompt, json.dumps(payload, ensure_ascii=False), temperature=0.15)
         answers = aligned_response(raw, [f['wid'] for f in chunk])
-        return [(f, _arbiter_verdict(ans, f['old_zh'], f['new_zh'])) for f, ans in zip(chunk, answers)]
+        decisions = []
+        for f, ans in zip(chunk, answers):
+            if f['mandatory_keys'] and ans == 'OK':
+                raise ResponseProtocolError('mandatory arbitration requires an explicit decision')
+            decisions.append((f, _arbiter_verdict(ans, f['old_zh'], f['new_zh'])))
+        return decisions
 
     batches = run_parallel_batches(chunks, _work, max_workers=max_workers, watchdog=watchdog)
     replay = []
@@ -408,21 +433,22 @@ def run_arbiter_stage(
             sid, wid, ctx = f['sid'], f['wid'], f['ctx']
             tm_key, target_paks = f['tm_key'], f['paks']
             old_zh, new_zh = f['old_zh'], f['new_zh']
+            target_zh = restore_edge_tabs(f['source'], target_zh)
             final_zh = old_zh
             if verdict == 'KEEP_OLD':
                 counts['KEEP_OLD'] += 1
-                review_done_sync.append({'k': tm_key, 'wid': wid, 'sid': sid, 'pak': ctx, 'tier': 'arbiter', 'status': 'OK', 'zh_hash': text_sha16(final_zh.strip())})
+                review_done_sync.append({'k': tm_key, 'wid': wid, 'sid': sid, 'pak': ctx, 'tier': 'arbiter', 'status': 'OK', 'zh_hash': text_sha16(final_zh.strip(' '))})
             else:
-                dec, reason = rules.evaluate_writeback(f['source'], old_zh, target_zh, pak_name=ctx, stage_semantic=stage_proposals)
+                dec, reason = rules.evaluate_writeback(f['source'], old_zh, target_zh, pak_name=ctx, stage_semantic=stage_proposals and not f['mandatory_keys'])
                 if dec == 'allow_direct' and not rules.check_p1(f['source'], target_zh, stage='pack_gate'):
-                    final_zh = rules.normalize_post(normalize_zh_punctuation(f['source'], target_zh.strip()), ctx)
-                    if not final_zh.strip():
+                    final_zh = rules.normalize_post(normalize_zh_punctuation(f['source'], target_zh.strip(' ')), ctx)
+                    if not final_zh.strip() or not is_valid_translation(f['source'], final_zh):
                         raise ResponseProtocolError('empty normalized arbiter translation')
                     resolved[wid] = ('ai_review_arbiter', final_zh)
                     for pk in target_paks:
                         resolved_scoped[(pk, sid)] = final_zh
                     tm_updates.append({'k': tm_key, 'sid': sid, 'wid': wid, 's': f['source'], 'zh': final_zh, 'layer': 'ai_review_arbiter', 'pak': ctx})
-                    review_done_sync.append({'k': tm_key, 'wid': wid, 'sid': sid, 'pak': ctx, 'tier': 'arbiter', 'status': 'direct', 'zh_hash': text_sha16(final_zh.strip())})
+                    review_done_sync.append({'k': tm_key, 'wid': wid, 'sid': sid, 'pak': ctx, 'tier': 'arbiter', 'status': 'direct', 'zh_hash': text_sha16(final_zh.strip(' '))})
                     counts['ACCEPT_NEW' if verdict == 'ACCEPT_NEW' else 'REWRITE'] += 1
                 else:
                     verdict = 'STAGED'
@@ -430,9 +456,15 @@ def run_arbiter_stage(
                     counts['STAGED'] += 1
                     proposal_rows.append({
                         'stage': 'arbiter', 'ctx': ctx, 'sid': sid, 'wid': wid,
-                        'reason': reason, 'source': f['source'], 'old_zh': old_zh, 'proposed_zh': target_zh.strip(), 'note': note,
+                        'reason': reason, 'source': f['source'], 'old_zh': old_zh, 'proposed_zh': target_zh.strip(' '), 'note': note,
                     })
-                    review_done_sync.append({'k': tm_key, 'wid': wid, 'sid': sid, 'pak': ctx, 'tier': 'arbiter', 'status': 'staged', 'zh_hash': text_sha16(final_zh.strip())})
+                    if f['mandatory_keys']:
+                        blocked.extend({'key': mk, 'wid': wid, 'sid': sid, 'status': 'arbiter_blocked',
+                                        'reason': reason} for mk in f['mandatory_keys'])
+                    else:
+                        review_done_sync.append({'k': tm_key, 'wid': wid, 'sid': sid, 'pak': ctx, 'tier': 'arbiter', 'status': 'staged', 'zh_hash': text_sha16(final_zh.strip(' '))})
+            if verdict != 'STAGED':
+                resolved_keys.update(f['mandatory_keys'])
 
             f['final_zh'] = final_zh
             records.append({
@@ -453,6 +485,7 @@ def run_arbiter_stage(
         storage.append_arbiter_done(done_rows)
     if review_done_sync:
         storage.append_review_done(review_done_sync)
+    storage.merge_mandatory_audit_state(upserts=blocked, resolved_keys=resolved_keys)
     storage.write_arbiter_csv(records)
     storage.update_arbitrations(completed=[f['tm_key'] for f in flagged])
     plan['resolved_layers'] = resolved
@@ -502,7 +535,7 @@ def select_long_prose_polish_candidates(
             out.append({
                 'wid': sid, 'sid': meta.get('sid', sid), 'tm_key': meta.get('tm_key', sid),
                 'pak': meta['pak'], 'paks': list(meta.get('paks') or [meta['pak']]),
-                'role': role, 'source': src, 'zh': zh,
+                'role': role, 'source': src, 'zh': zh, 'references': meta.get('references', {}),
             })
     return out
 
@@ -545,20 +578,21 @@ def run_polish_stage(
     chunks = [candidates[i:i + max(1, batch_rows)] for i in range(0, len(candidates), max(1, batch_rows))]
 
     def _work(chunk: list[dict[str, Any]]):
-        payload = [{'id': c['wid'], 'role': c['role'], 'src': c['source'], 'zh': c['zh']} for c in chunk]
+        payload = [{'id': c['wid'], 'role': c['role'], 'src': c['source'], 'zh': c['zh'], **c['references']} for c in chunk]
         raw = client.complete(sys_prompt, json.dumps(payload, ensure_ascii=False), temperature=0.35)
         items = aligned_response(raw, [c['wid'] for c in chunk])
         return [(c, _parse_single_review_item(item)) for c, item in zip(chunk, items)]
 
     for batch in run_parallel_batches(chunks, _work, max_workers=max_workers, watchdog=watchdog):
         for c, (kind, new_zh, note) in batch:
-            if kind == 'OK' or new_zh.strip() == c['zh'].strip():
+            new_zh = restore_edge_tabs(c['source'], new_zh)
+            if kind == 'OK' or new_zh.strip(' ') == c['zh'].strip(' '):
                 done_rows.append({'k': c['tm_key'], 'status': 'OK'})
                 continue
             dec, reason = rules.evaluate_writeback(c['source'], c['zh'], new_zh, pak_name=c['pak'], stage_semantic=stage_proposals)
             if dec == 'allow_direct' and not rules.check_p1(c['source'], new_zh, stage='pack_gate'):
-                zh_final = rules.normalize_post(normalize_zh_punctuation(c['source'], new_zh.strip()), c['pak'])
-                if not zh_final.strip():
+                zh_final = rules.normalize_post(normalize_zh_punctuation(c['source'], new_zh.strip(' ')), c['pak'])
+                if not zh_final.strip() or not is_valid_translation(c['source'], zh_final):
                     raise ResponseProtocolError('empty normalized polish translation')
                 wid = c['wid']
                 raw_sid = c['sid']
@@ -566,16 +600,16 @@ def run_polish_stage(
                 for pk in c['paks']:
                     resolved_scoped[(pk, raw_sid)] = zh_final
                 tm_updates.append({'k': c['tm_key'], 'sid': raw_sid, 'wid': wid, 's': c['source'], 'zh': zh_final, 'layer': 'long_prose_polish', 'pak': c['pak']})
-                review_done_sync.append({'k': c['tm_key'], 'wid': wid, 'sid': raw_sid, 'pak': c['pak'], 'tier': 'polish', 'status': 'direct', 'zh_hash': text_sha16(zh_final.strip())})
+                review_done_sync.append({'k': c['tm_key'], 'wid': wid, 'sid': raw_sid, 'pak': c['pak'], 'tier': 'polish', 'status': 'direct', 'zh_hash': text_sha16(zh_final.strip(' '))})
                 records.append({'sid': raw_sid, 'ctx': c['pak'], 'status': 'direct', 'source': c['source'], 'old_zh': c['zh'], 'new_zh': zh_final, 'note': note})
                 done_rows.append({'k': c['tm_key'], 'status': 'direct'})
                 direct += 1
             else:
                 proposal_rows.append({
                     'stage': 'polish', 'ctx': c['pak'], 'sid': c['sid'], 'wid': c['wid'],
-                    'reason': reason, 'source': c['source'], 'old_zh': c['zh'], 'proposed_zh': new_zh.strip(), 'note': note,
+                    'reason': reason, 'source': c['source'], 'old_zh': c['zh'], 'proposed_zh': new_zh.strip(' '), 'note': note,
                 })
-                records.append({'sid': c['sid'], 'ctx': c['pak'], 'status': 'staged', 'source': c['source'], 'old_zh': c['zh'], 'new_zh': new_zh.strip(), 'note': note})
+                records.append({'sid': c['sid'], 'ctx': c['pak'], 'status': 'staged', 'source': c['source'], 'old_zh': c['zh'], 'new_zh': new_zh.strip(' '), 'note': note})
                 done_rows.append({'k': c['tm_key'], 'status': 'staged'})
                 staged += 1
 
@@ -644,7 +678,7 @@ def run_review_and_arbiter(
         'ok': rev['ok'],
         'direct_commits': rev['direct_commits'],
         'staged_proposals': rev['staged_proposals'] + arb['staged'] + pol['staged'],
-        'unresolved': rev['unresolved'],
+        'unresolved': storage.unresolved_mandatory_count(),
         'arbiter': arb,
         'polish': pol,
     }

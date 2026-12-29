@@ -490,6 +490,12 @@ class RunStorage:
             _atomic_write_json(self.unresolved_legacy_path, list(items.values()))
             return payload
 
+    def unresolved_mandatory_count(self) -> int:
+        with self._lock:
+            state = json.loads(self.mandatory_audit_path.read_text(encoding='utf-8'))
+            self._validate_ledger_identity(state, self.mandatory_audit_path.name)
+            return len(state['items'])
+
     def verify_mandatory_audit_gate(
         self,
         *,
@@ -529,7 +535,7 @@ class RunStorage:
                 rec = done.get(info['tm_key'])
                 if (
                     rec is None
-                    or rec.get('status') not in ('OK', 'direct', 'staged')
+                    or rec.get('status') not in ('OK', 'direct')
                     or rec.get('zh_hash') != info['zh_hash']
                 ):
                     missing.append(ledger_key)

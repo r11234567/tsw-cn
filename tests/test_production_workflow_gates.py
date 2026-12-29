@@ -12,14 +12,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import reference_pass
-import text_ops
+from archive_legacy import reference_pass
+from tools import text_ops
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from test_v9_context_gpu import load_colab_engine
+from tests.test_v9_context_gpu import load_colab_engine
 
 
 class TestProductionWorkflowStep1Gates(unittest.TestCase):
@@ -434,7 +434,7 @@ class TestProductionWorkflowStep1Gates(unittest.TestCase):
     # Module 4: Stage 1 3-tier station confidence, place atom hardening, unified P1 regex
     # =========================================================================
     def test_module4_offline_unverified_station_stays_medium_and_place_atoms_hardened(self):
-        import text_ops
+        from tools import text_ops
 
         # Offline unverified station (not in locked dict, not wiki-verified) MUST NOT auto-promote to 'high'
         conf, reasons = text_ops.assess_station_confidence('Runcorn', '朗科恩', wiki_checked=False, verified_by_wiki=False, in_locked_dict=False)
@@ -460,7 +460,7 @@ class TestProductionWorkflowStep1Gates(unittest.TestCase):
     # Module 5: Dossier/Wiki strict verify_status allowlist, route_brief filtering, use_web_context offline gate
     # =========================================================================
     def test_module5_dossier_strict_verify_status_route_brief_filter_and_offline_gate(self):
-        import reference_pass
+        from archive_legacy import reference_pass
 
         with tempfile.TemporaryDirectory() as tmp:
             cache_dir = Path(tmp) / 'dossiers'

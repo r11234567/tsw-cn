@@ -306,6 +306,19 @@ def _normalize_token_seq(text: str) -> tuple[list[str], list[str]]:
     return ordered, named
 
 
+def restore_edge_tabs(source: str, target: str) -> str:
+    """Restore only outer tab delimiters. Never synthesize missing interior tokens."""
+    if not source or not target or '\t' not in source:
+        return target
+    left = re.match(r'[ \t]*', source).group()
+    right = re.search(r'[ \t]*$', source).group()
+    if '\t' in left:
+        target = left + target.lstrip(' \t')
+    if '\t' in right:
+        target = target.rstrip(' \t') + right
+    return target
+
+
 def restore_line_endings(source: str, target: str) -> str:
     if '\r\n' in source and '\r\n' not in target and '\n' in target:
         return target.replace('\n', '\r\n')
@@ -583,7 +596,7 @@ def mask_protected(source: str, *, include_rail_codes: bool = True) -> tuple[str
 def unmask_protected(target: str, saved: list[tuple[str, str]]) -> str | None:
     if not isinstance(target, str):
         return None
-    cleaned = target.strip()
+    cleaned = target.strip(' ')
     nl_tags = [(tag, orig) for tag, orig in saved if orig in ('\r\n', '\n', '\r')]
     if nl_tags and not any(tag in cleaned for tag, _ in nl_tags):
         lit_nls = re.findall(r'\r\n|\r|\n', cleaned)
@@ -1201,7 +1214,7 @@ def _load_routes_countries() -> dict[str, str]:
         return _ROUTES_COUNTRIES_CACHE
     out: dict[str, str] = {}
     try:
-        p = Path(__file__).resolve().parent.parent / 'dictionaries' / 'routes.json'
+        p = Path(__file__).resolve().parent.parent / 'kb' / 'dictionaries' / 'routes.json'
         if p.is_file():
             out = load_routes_countries_from_dict(json.loads(p.read_text(encoding='utf-8')))
     except Exception:

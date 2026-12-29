@@ -16,17 +16,17 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from tswloc.kb_loader import load_kb
 from tswloc.locres import asset_text, native_hash, patch_culture_invariant_ftext, read
-from official_sources import build_reference, resolve_fixes
-from rail_terms import build_terms
-from filter_official import dump_csv
+from tools.official_sources import build_reference, resolve_fixes
+from tools.rail_terms import build_terms
+from tools.filter_official import dump_csv
 from tswloc.rules_engine import RulesEngine
 from tswloc.text_utils import HAN, TOKEN, infer_text_role, is_translatable, text_sha16
 
 ROOT = Path(__file__).resolve().parent
 REPAK = ROOT / 'tools' / 'repak.exe'
-GLOSSARY_CSV = ROOT / 'glossary.csv'
-CURATED_OVERRIDES_PATH = ROOT / 'curated_overrides.json'
-DICTIONARIES_DIR = ROOT / 'dictionaries'
+GLOSSARY_CSV = ROOT / 'kb/dictionaries/glossary.csv'
+CURATED_OVERRIDES_PATH = ROOT / 'kb/dictionaries/curated_overrides.json'
+DICTIONARIES_DIR = ROOT / 'kb/dictionaries'
 CACHE_DIR = ROOT / 'cache'
 INDEX_CACHE_PATH = CACHE_DIR / 'pak_index_cache.json'
 MOD_SNAPSHOT_PATH = CACHE_DIR / 'last_mod_snapshot.json'
@@ -361,10 +361,10 @@ def main(argv=None):
                         help='Optional reference .locres tree used strictly to locate known-bad official keys')
     parser.add_argument('--no-fix-ref', action='store_true', help='Disable locating official-fix keys from --fix-ref-dir')
     parser.add_argument('--no-binary-patches', action='store_true', help='Disable generating embedded CultureInvariant .uasset/.uexp patches')
-    parser.add_argument('--fix-manifest', type=Path, default=ROOT/'official_fixes.json')
-    parser.add_argument('--reference-policy', type=Path, default=ROOT/'reference_policy.json')
+    parser.add_argument('--fix-manifest', type=Path, default=ROOT / 'data/official_fixes.json')
+    parser.add_argument('--reference-policy', type=Path, default=ROOT / 'data/reference_policy.json')
     parser.add_argument('--no-stock-fixes', action='store_true', help='禁用内置逐键官翻修正，仍保留来源过滤')
-    parser.add_argument('--key-decisions', type=Path, default=ROOT/'key_decisions.csv')
+    parser.add_argument('--key-decisions', type=Path, default=ROOT / 'data/key_decisions.csv')
     parser.add_argument('--reports', type=Path, help='诊断输出目录，默认在输入 ZIP 旁新建同名目录')
     parser.add_argument('--diff-against', type=Path, default=None, help='Optional prior input ZIP to compute removed/added tables')
     parser.add_argument('--only-mods', nargs='+', metavar='MOD', help='Extract only matching Mod PAKs (implies mods_delta)')
@@ -1424,21 +1424,8 @@ def main(argv=None):
             'removed_dlc_tables': sorted(old_slots - new_slots),
         }
 
-    kb_entries: list[tuple[str, bytes]] = []
-    kb_sha256 = ''
-    if args.kb_dir and args.kb_dir.is_dir():
-        digest = hashlib.sha256()
-        for kp in sorted(args.kb_dir.rglob('*')):
-            if not kp.is_file():
-                continue
-            rel = kp.relative_to(args.kb_dir).as_posix()
-            raw = kp.read_bytes()
-            kb_entries.append((rel, raw))
-            digest.update(rel.encode('utf-8'))
-            digest.update(b'\0')
-            digest.update(raw)
-            digest.update(b'\0')
-        kb_sha256 = digest.hexdigest()
+    kb_entries = active_kb.build_zip_snapshot_entries()
+    kb_sha256 = active_kb.sha256
 
     routes = json.loads((DICTIONARIES_DIR / 'routes.json').read_text(encoding='utf8'))
     actual_output_overhaul_paks = sorted({str(tbl.get('pak') or '') for tbl in dlc_tables_out.values() if tbl.get('overhaul')})
@@ -1552,7 +1539,7 @@ def main(argv=None):
         for rel_path, raw_bytes in sorted(binary_patches.items()):
             archive.writestr(ZipInfo(f'binary_patches/{rel_path}'), raw_bytes, compress_type=ZIP_DEFLATED)
         for rel_path, raw_bytes in kb_entries:
-            archive.writestr(ZipInfo(f'kb/{rel_path}'), raw_bytes, compress_type=ZIP_DEFLATED)
+            archive.writestr(ZipInfo(rel_path), raw_bytes, compress_type=ZIP_DEFLATED)
 
     report_dir = out_zip.parent if args.reports else OUTPUT_DIR
     report_dir.mkdir(parents=True, exist_ok=True)

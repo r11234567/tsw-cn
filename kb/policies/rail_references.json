@@ -1,0 +1,104 @@
+{
+  "uk": {
+    "up slow": {
+      "meaning": "上行慢线",
+      "source": "https://www.networkrail.co.uk/wp-content/uploads/2025/02/Anglia-Sectional-Appendix-December-2024.pdf#page=57"
+    },
+    "down fast": {
+      "meaning": "下行快线",
+      "source": "https://www.networkrail.co.uk/wp-content/uploads/2025/02/Anglia-Sectional-Appendix-December-2024.pdf#page=57"
+    },
+    "up fast": {
+      "meaning": "上行快线",
+      "source": "https://www.networkrail.co.uk/wp-content/uploads/2025/02/Anglia-Sectional-Appendix-December-2024.pdf#page=57"
+    },
+    "down slow": {
+      "meaning": "下行慢线",
+      "source": "https://www.networkrail.co.uk/wp-content/uploads/2025/02/Anglia-Sectional-Appendix-December-2024.pdf#page=57"
+    },
+    "Relief Line": {
+      "meaning": "缓行线（英国四线铁路慢线，非制动缓解）",
+      "source": "https://www.networkrail.co.uk/wp-content/uploads/2025/02/Anglia-Sectional-Appendix-December-2024.pdf#page=57"
+    },
+    "Up Relief": {
+      "meaning": "上行缓行线（英国慢线，非制动缓解）",
+      "source": "https://www.networkrail.co.uk/wp-content/uploads/2025/02/Anglia-Sectional-Appendix-December-2024.pdf#page=57"
+    },
+    "Down Relief": {
+      "meaning": "下行缓行线（英国慢线，非制动缓解）",
+      "source": "https://www.networkrail.co.uk/wp-content/uploads/2025/02/Anglia-Sectional-Appendix-December-2024.pdf#page=57"
+    },
+    "DSD": {
+      "meaning": "司机安全装置，保留 DSD",
+      "source": "https://assets.publishing.service.gov.uk/media/69415e1c1d8a56d23b7f0aec/R092025_251217_London_Bridge_v2.pdf#page=35"
+    },
+    "TPWS": {
+      "meaning": "列车防护与警告系统，保留 TPWS",
+      "source": "https://www.networkrail.co.uk/wp-content/uploads/2022/01/Network-Statement-2023.pdf#page=34"
+    },
+    "AWS Plunger": {
+      "meaning": "AWS 确认按钮（非塞钉）",
+      "source": "https://www.networkrail.co.uk/running-the-railway/looking-after-the-railway/signalling/"
+    },
+    "AWS Ramp": {
+      "meaning": "AWS 地面感应磁铁（非斜坡）",
+      "source": "https://www.networkrail.co.uk/running-the-railway/looking-after-the-railway/signalling/"
+    },
+    "turnback": {
+      "meaning": "折返",
+      "source": "https://www.networkrail.co.uk/wp-content/uploads/2019/05/2003-annual-return.pdf#page=171"
+    },
+    "stabling": {
+      "meaning": "停放列车",
+      "source": "https://www.networkrail.co.uk/wp-content/uploads/2025/02/Anglia-Sectional-Appendix-December-2024.pdf#page=53"
+    },
+    "ECS": {
+      "meaning": "空车回送，保留 ECS",
+      "source": "https://www.networkrail.co.uk/wp-content/uploads/2026/05/Congested-Infrastructure-Report-Willenhall.pdf#page=5"
+    },
+    "OLE": {
+      "meaning": "架空接触网设备（译为中文）",
+      "source": "https://www.networkrail.co.uk/rail-travel/delays-explained/overhead-line-equipment-failures/"
+    },
+    "RHTT": {
+      "meaning": "轨面处理列车（译为中文）",
+      "source": "https://www.networkrail.co.uk/wp-content/uploads/2019/05/Western-Route-WRCCA-Plan.pdf#page=34"
+    },
+    "Right Away": {
+      "meaning": "准许发车/发车信号",
+      "source": "https://www.networkrail.co.uk/running-the-railway/looking-after-the-railway/signalling/"
+    },
+    "TRTS": {
+      "meaning": "列车准备发车按钮",
+      "source": "https://www.networkrail.co.uk/running-the-railway/looking-after-the-railway/signalling/"
+    },
+    "TDEU": {
+      "meaning": "列车发车设备单元",
+      "source": "https://www.networkrail.co.uk/running-the-railway/looking-after-the-railway/signalling/"
+    },
+    "PICOP": {
+      "meaning": "封锁施工负责人（译为中文，不留英文缩写）",
+      "source": "https://www.networkrail.co.uk/running-the-railway/looking-after-the-railway/"
+    },
+    "MOM": {
+      "meaning": "现场运营主管（译为中文，不留英文缩写）",
+      "source": "https://www.networkrail.co.uk/running-the-railway/"
+    },
+    "COSS": {
+      "meaning": "现场安全负责人（译为中文，不留英文缩写）",
+      "source": "https://www.networkrail.co.uk/running-the-railway/"
+    },
+    "Feather": {
+      "meaning": "羽状进路表示器",
+      "source": "https://www.networkrail.co.uk/running-the-railway/looking-after-the-railway/signalling/"
+    },
+    "The Flying Scotsman": {
+      "meaning": "“苏格兰飞人”号",
+      "source": "https://www.networkrail.co.uk/running-the-railway/"
+    },
+    "Pantograph": {
+      "meaning": "受电弓（统一用受电弓，勿用集电弓）",
+      "source": "https://www.networkrail.co.uk/running-the-railway/"
+    }
+  }
+}

@@ -19,10 +19,28 @@ from .text_utils import (
     assess_station_confidence,
     mask_protected,
     normalize_zh_punctuation,
+    restore_edge_tabs,
     restore_line_endings,
     text_sha16,
     unmask_protected,
 )
+
+
+def _restore_candidate(source, raw, saved):
+    # A missing edge tab can be reconstructed exactly. Leave interior tabs,
+    # placeholders and all other formatting under the normal strict check.
+    value = unmask_protected(raw, saved)
+    if value is None and '\t' in source and isinstance(raw, str):
+        markers = list(saved)
+        core = source.strip(' ')
+        for pos, count in ((0, len(core) - len(core.lstrip('\t'))),
+                           (-1, len(core) - len(core.rstrip('\t')))):
+            for _ in range(count):
+                if not markers or markers[pos][1] != '\t' or markers[pos][0] in raw:
+                    break
+                markers.pop(pos)
+        value = unmask_protected(raw, markers)
+    return restore_edge_tabs(source, value) if value is not None else None
 
 
 def run_stage1_stations(
@@ -122,7 +140,7 @@ def run_preview(
             src = item_meta[sid]['source']
             masked, saved = mask_protected(src)
             local_maps[sid] = saved
-            rows.append({'id': sid, 'src': masked, 'pak': item_meta[sid]['pak']})
+            rows.append({'id': sid, 'src': masked, 'pak': item_meta[sid]['pak'], **item_meta[sid].get('references', {})})
         accepted, _failed = translate_with_bisect(client, sys_prompt, rows, max_depth=1)
         saved_maps.update(local_maps)
         return accepted
@@ -135,7 +153,7 @@ def run_preview(
     for sid in sample_sids:
         src = item_meta[sid]['source']
         raw = merged_acc.get(sid, '')
-        zh = unmask_protected(raw, saved_maps.get(sid, [])) or raw
+        zh = _restore_candidate(src, raw, saved_maps.get(sid, [])) or raw
         zh = rules.normalize_post(restore_line_endings(src, normalize_zh_punctuation(src, zh)), item_meta[sid]['pak'])
         out.append({'sid': sid, 'pak': item_meta[sid]['pak'], 'role': item_meta[sid]['role'], 'source': src, 'zh': zh})
     return out
@@ -160,7 +178,7 @@ def run_stage2_translate(
     """Context-first per-module translation with wave-based rolling context, isolated work IDs & watchdog."""
     st_map = station_zh or {}
     dossiers_map = dict(dossiers or {})
-    use_dossiers = bool(dossier_enabled or dossiers_map)
+    use_dossiers = dossier_enabled
     resolved = dict(plan.get('resolved_layers') or {})
     resolved_scoped: dict[tuple[str, str], str] = dict(plan.get('resolved_scoped') or {})
     item_meta: dict[str, dict[str, Any]] = plan.get('item_meta') or {}
@@ -262,7 +280,7 @@ def run_stage2_translate(
                     src = meta['source']
                     masked, saved = mask_protected(src)
                     token_maps[wid] = saved
-                    row_obj: dict[str, Any] = {'id': wid, 'src': masked, 'pak': meta['pak'], 'ctx': meta['ctx_label']}
+                    row_obj: dict[str, Any] = {'id': wid, 'src': masked, 'pak': meta['pak'], 'ctx': meta['ctx_label'], **meta.get('references', {})}
                     if callable(match_terms_for):
                         terms = match_terms_for(src, meta['region'], meta['pak'])
                         if terms:
@@ -274,7 +292,7 @@ def run_stage2_translate(
                 def _validate(row: dict[str, Any], raw_zh: str) -> list[str]:
                     wid = str(row['id'])
                     src = item_meta[wid]['source']
-                    zh = unmask_protected(raw_zh, token_maps.get(wid, []))
+                    zh = _restore_candidate(src, raw_zh, token_maps.get(wid, []))
                     if zh is None:
                         return ['marker_restore']
                     zh = restore_line_endings(src, normalize_zh_punctuation(src, zh))
@@ -302,7 +320,7 @@ def run_stage2_translate(
                         raw_sid = meta.get('sid', wid)
                         target_paks = meta.get('paks') or [meta['pak']]
                         src = meta['source']
-                        zh = unmask_protected(raw_zh, token_maps.get(wid, []))
+                        zh = _restore_candidate(src, raw_zh, token_maps.get(wid, []))
                         if zh is None:
                             continue
                         zh = restore_line_endings(src, normalize_zh_punctuation(src, zh))

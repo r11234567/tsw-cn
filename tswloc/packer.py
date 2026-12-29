@@ -210,7 +210,7 @@ def pack_and_archive(
         zh_cur = resolved_scoped.get((pk, info['sid']))
         if zh_cur is None and info['wid'] in resolved:
             zh_cur = resolved[info['wid']][1]
-        zh_hash = text_sha16(str(zh_cur).strip()) if zh_cur is not None else '__UNTRANSLATED__'
+        zh_hash = text_sha16(str(zh_cur).strip(' ')) if zh_cur is not None else '__UNTRANSLATED__'
         expected_mandatory[lkey] = {'tm_key': str(info['tm_key']), 'zh_hash': zh_hash}
 
     # The plan already applied scope and slot filters. Partial fallback can
@@ -271,7 +271,7 @@ def pack_and_archive(
             if cand is None and sid not in isolated_sids and sid in resolved:
                 cand = resolved[sid][1]
             zh = None if cand is None else rules.normalize_post(normalize_zh_punctuation(src, str(cand)), pak_name)
-        if expected and not diagnostic_only and (zh is None or text_sha16(zh.strip()) != expected['zh_hash']):
+        if expected and not diagnostic_only and (zh is None or text_sha16(zh.strip(' ')) != expected['zh_hash']):
             raise RuntimeError(f'Final translation differs from reviewed text: {pak_name}/{slot}/{key}')
         if zh is not None:
             _record_qa(pak_name, slot, key, src, zh)

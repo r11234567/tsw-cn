@@ -2,8 +2,8 @@ import json
 import sqlite3
 import unittest
 
-from filter_official import ROOT, assess, text_sha16
-from locres import native_hash
+from tools.filter_official import ROOT, assess, text_sha16
+from tools.locres import native_hash
 
 
 class OfficialFilterTests(unittest.TestCase):
@@ -12,7 +12,7 @@ class OfficialFilterTests(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.db.execute('CREATE TABLE evidence(kind,pak,slot,loc_key,native_hash,src_lang,source,de,zh,format_ok)')
         self.tables = {}
-        self.policy = json.loads((ROOT/'reference_policy.json').read_text(encoding='utf-8'))
+        self.policy = json.loads((ROOT / 'data/reference_policy.json').read_text(encoding='utf-8'))
         self.src = 'Cab light'
         self.zh = '驾驶室照明'
 

@@ -18,8 +18,8 @@ from collections import defaultdict
 from pathlib import Path
 from zipfile import ZipFile
 
-from locres import native_hash
-from text_ops import TOKEN, is_translatable, check_hard_p1_issues
+from tools.locres import native_hash
+from tools.text_ops import TOKEN, is_translatable, check_hard_p1_issues
 
 ROOT = Path(__file__).resolve().parent
 
@@ -58,8 +58,8 @@ def _apply_ordered_replacements(zh: str, pairs: list[tuple[str, str]]) -> str:
 
 def import_audit_zip(
     audit_zip: Path,
-    fixes_path: Path = ROOT / 'official_fixes.json',
-    retranslate_out: Path = ROOT / 'audit_retranslate_clean.json',
+    fixes_path: Path = ROOT / 'data/official_fixes.json',
+    retranslate_out: Path = ROOT / 'data/audit_retranslate_clean.json',
     *,
     dry_run: bool = False,
 ) -> dict:
@@ -248,8 +248,8 @@ def import_audit_zip(
 def main() -> None:
     parser = argparse.ArgumentParser(description='Import official-ZH audit ZIP into official_fixes.json and audit_retranslate_clean.json')
     parser.add_argument('audit_zip', type=Path, help='Path to TSW7-Official-Audit-Results-*.zip')
-    parser.add_argument('--fixes', type=Path, default=ROOT / 'official_fixes.json', help='Target official_fixes.json (incremental merge)')
-    parser.add_argument('--retranslate-out', type=Path, default=ROOT / 'audit_retranslate_clean.json', help='Output cleaned retranslate JSON')
+    parser.add_argument('--fixes', type=Path, default=ROOT / 'data/official_fixes.json', help='Target official_fixes.json (incremental merge)')
+    parser.add_argument('--retranslate-out', type=Path, default=ROOT / 'data/audit_retranslate_clean.json', help='Output cleaned retranslate JSON')
     parser.add_argument('--dry-run', action='store_true', help='Preview counts without writing files')
     args = parser.parse_args()
     stats = import_audit_zip(args.audit_zip, fixes_path=args.fixes, retranslate_out=args.retranslate_out, dry_run=args.dry_run)

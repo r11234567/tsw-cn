@@ -4,8 +4,7 @@ Supports loading from either:
 - a local directory (`kb_dir`), or
 - an embedded `kb/` snapshot inside an input `ZipFile`.
 
-While dictionary cleanup is deferred, missing `kb/dictionaries/*.json` files fall back
-read-only to the legacy repository `dictionaries/` directory without modifying it.
+Dictionary files live under kb/dictionaries/ and are included in input snapshots.
 """
 from __future__ import annotations
 
@@ -148,12 +147,8 @@ class KnowledgeBase:
         return entries
 
     def load_raw_dictionaries(self, repo_root: Path | None = None) -> dict[str, Any]:
-        """Read-only dictionary loader: prefers kb/dictionaries/, falls back to legacy repo dictionaries/."""
-        base = repo_root or (self.root.parent if self.root else DEFAULT_REPO_ROOT)
-        kb_dict = (self.root / 'dictionaries') if self.root else None
-        use_kb = bool(kb_dict and (kb_dict / 'L1_global.json').is_file())
-        ddir = kb_dict if use_kb else (base / 'dictionaries')
-
+        """Read regional dictionaries relative to the selected knowledge base."""
+        ddir = (self.root or (repo_root or DEFAULT_REPO_ROOT) / 'kb') / 'dictionaries'
         l1_path = ddir / 'L1_global.json'
         l1 = json.loads(l1_path.read_text(encoding='utf-8-sig')) if l1_path.is_file() else {}
         l2 = {}

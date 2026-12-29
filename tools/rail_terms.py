@@ -7,10 +7,10 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from pathlib import Path
 
-from filter_official import dump_csv
-from text_ops import decompose_service, is_polysemous_ctx_term, is_valid_translation
+from tools.filter_official import dump_csv
+from tools.text_ops import decompose_service, is_polysemous_ctx_term, is_valid_translation
 
-SOURCE = Path(__file__).parent/'dictionaries'/'rail_terms.tsv'
+SOURCE = Path(__file__).resolve().parents[1]/'kb/dictionaries'/'rail_terms.tsv'
 ALIASES = {'Manchester Picc':'Manchester Piccadilly', 'Birmingham NS':'Birmingham New Street'}
 
 

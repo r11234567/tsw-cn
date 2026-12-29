@@ -5,13 +5,13 @@ import unittest
 from pathlib import Path
 from zipfile import ZipFile
 
-import audit_repair
-import locres
-import official_sources as official
-import pack_from_txt
-import qa_check
+from archive_legacy import audit_repair
+from tools import locres
+from tools import official_sources as official
+from archive_legacy import pack_from_txt
+from tools import qa_check
 from extract_pack import LOCALES
-from text_ops import text_sha16
+from tools.text_ops import text_sha16
 
 
 class V4Tests(unittest.TestCase):

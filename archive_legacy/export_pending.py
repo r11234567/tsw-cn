@@ -9,9 +9,9 @@ from collections import defaultdict
 from pathlib import Path
 from zipfile import ZipFile
 
-import text_ops
+from tools import text_ops
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_INPUT = ROOT / 'output' / 'TSW7-Clean-Input.zip'
 DEFAULT_OUT_DIR = ROOT / 'output' / 'pending_export'
 DEFAULT_IMPORT_OUT = ROOT / 'output' / 'scoped_candidates.csv'

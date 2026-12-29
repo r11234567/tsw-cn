@@ -8,7 +8,7 @@ from zipfile import ZipFile
 
 import requests
 
-HOME = Path(__file__).resolve().parent / 'cache' / '4060'
+HOME = Path(__file__).resolve().parents[1] / 'cache' / '4060'
 BINARY = HOME/'b13170'/'llama-server.exe'
 WEIGHTS = HOME/'Qwen3-4B-Q4_K_M.gguf'
 RELEASE = 'https://github.com/ggml-org/llama.cpp/releases/download/b13170/'

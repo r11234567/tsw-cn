@@ -6,11 +6,11 @@ from collections import Counter
 from contextlib import closing
 from pathlib import Path
 
-from filter_official import assess, dump_csv
-from locres import native_hash
-from text_ops import TOKEN, HAN, check_hard_p1_issues, text_sha16
+from tools.filter_official import assess, dump_csv
+from tools.locres import native_hash
+from tools.text_ops import TOKEN, HAN, check_hard_p1_issues, text_sha16
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 PREFIX = 'TS2Prototype-WindowsNoEditor-'
 
 
