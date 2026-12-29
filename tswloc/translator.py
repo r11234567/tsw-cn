@@ -9,6 +9,7 @@ from typing import Any
 
 from .dossier import format_dossier_block, load_dossier
 from .kb_loader import KnowledgeBase
+from .planner import model_context
 from .llm_client import OpenAICompatClient, StallWatchdog, run_parallel_batches, translate_with_bisect
 from .rules_engine import RulesEngine
 from .storage import RunStorage
@@ -67,6 +68,7 @@ def run_stage1_stations(
     station_texts: dict[str, str] = plan.get('station_texts') or {}
     station_regions: dict[str, str] = plan.get('station_regions') or {}
     station_paks: dict[str, str] = plan.get('station_paks') or {}
+    station_owners = plan.get('station_owners') or {}
     match_terms_for = plan.get('match_terms_for')
     locked_to_save = [
         {'k': sk, 's': station_texts[sk], 'zh': zh, 'region': station_regions.get(sk, 'global'), 'source': 'locked_dict'}
@@ -94,6 +96,12 @@ def run_stage1_stations(
             for sk in chunk:
                 reg = station_regions.get(sk, 'global')
                 row_obj: dict[str, Any] = {'id': sk, 'src': station_texts[sk], 'region': reg}
+                owners = station_owners.get(sk) or ([station_paks[sk]] if sk in station_paks else [])
+                if len(owners) == 1:
+                    row_obj['pak'] = owners[0]
+                elif owners:
+                    row_obj['paks'] = owners[:4]
+                row_obj['ctx'] = ' | '.join([reg, *owners[:4]])
                 if callable(match_terms_for):
                     terms = match_terms_for(station_texts[sk], reg, station_paks.get(sk, ''))
                     # An exact lock may have been explicitly bypassed for audit.
@@ -165,11 +173,7 @@ def run_preview(
             src = meta['source']
             masked, saved = mask_protected(src)
             local_maps[sid] = saved
-            row_obj: dict[str, Any] = {'id': sid, 'src': masked, 'pak': meta['pak'], 'ctx': meta['ctx_label'], **meta.get('references', {})}
-            if callable(match_terms_for):
-                terms = match_terms_for(src, meta['region'], meta['pak'])
-                if terms:
-                    row_obj['terms'] = terms
+            row_obj = {'id': sid, 'src': masked, **model_context(meta, match_terms_for)}
             rows.append(row_obj)
         accepted, _failed = translate_with_bisect(client, sys_prompt, rows, max_depth=1)
         saved_maps.update(local_maps)
@@ -287,7 +291,8 @@ def run_stage2_translate(
         for wid in pending_llm:
             by_role.setdefault(item_meta[wid]['role'], []).append(wid)
 
-        dossier_block = format_dossier_block(dossiers_map.get(cur_pak)) if use_dossiers else ''
+        dossier = dossiers_map.get(cur_pak) if use_dossiers else None
+        dossier_block = format_dossier_block(dossier) if dossier and dossier.get('pak') == cur_pak else ''
         for role, role_wids in by_role.items():
             sys_prompt = kb.render_role_system_prompt(role, dossier_block=dossier_block)
 
@@ -295,7 +300,10 @@ def run_stage2_translate(
             cur: list[str] = []
             cur_chars = 0
             for wid in role_wids:
-                s_len = len(item_meta[wid]['source'])
+                meta = item_meta[wid]
+                refs = meta.get('references', {})
+                s_len = (len(meta['source']) + sum(map(len, refs.get('neighbors', ())))
+                         + sum(map(len, refs.get('audit_force_meta', {}).values())))
                 if cur and (len(cur) >= batch_rows or cur_chars + s_len > max_batch_chars):
                     batches.append(cur)
                     cur = []
@@ -314,11 +322,7 @@ def run_stage2_translate(
                     src = meta['source']
                     masked, saved = mask_protected(src)
                     token_maps[wid] = saved
-                    row_obj: dict[str, Any] = {'id': wid, 'src': masked, 'pak': meta['pak'], 'ctx': meta['ctx_label'], **meta.get('references', {})}
-                    if callable(match_terms_for):
-                        terms = match_terms_for(src, meta['region'], meta['pak'])
-                        if terms:
-                            row_obj['terms'] = terms
+                    row_obj = {'id': wid, 'src': masked, **model_context(meta, match_terms_for)}
                     if recent_snapshot and wid == batch_wids[0]:
                         row_obj['recent_module_translations'] = recent_snapshot
                     rows.append(row_obj)

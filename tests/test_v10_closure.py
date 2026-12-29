@@ -85,7 +85,7 @@ wf = TranslationWorkflow(WorkflowConfig(input_zip=Path(sys.argv[1]), work_root=P
 def offline(system, user, opts):
     if 'old' in json.loads(user)[0]:
         raise requests.ReadTimeout()
-    return sys.argv[3] if 'zh' in json.loads(user)[0] else sys.argv[4]
+    return sys.argv[3] if 'cur' in json.loads(user)[0] else sys.argv[4]
 cli = OpenAICompatClient('', 'mock', transport=offline)
 plan = wf.run_translate(client=cli)['plan']
 try:
@@ -116,8 +116,9 @@ sys.exit(1)
             if 'old' not in rows[0]:
                 return {r['id']: ['开始作业', 'change'] for r in rows}
             self.assertEqual(len({r['id'] for r in rows}), 2)
-            return [{'id': r['id'], 'verdict': 'KEEP_OLD' if r['ctx'] == 'PakA' else 'REWRITE',
-                     'zh': r['old'] if r['ctx'] == 'PakA' else '开启乘客车门'} for r in reversed(rows)]
+            self.assertEqual({r['pak']: r['ctx'] for r in rows}, {'PakA': 'UK | PakA', 'PakB': 'DE-AT | PakB'})
+            return [{'id': r['id'], 'verdict': 'KEEP_OLD' if r['pak'] == 'PakA' else 'REWRITE',
+                     'zh': r['old'] if r['pak'] == 'PakA' else '开启乘客车门'} for r in reversed(rows)]
         wf.review_client = self.mock(judge)
         result = wf.run()
         self.assertEqual(result['review']['arbiter']['flagged'], 2)

@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable
 from zipfile import BadZipFile, ZipFile
 
-from .dossier import build_dossier
+from .dossier import build_dossier, format_dossier_block, load_dossier
 from .kb_loader import KnowledgeBase, load_kb
 from .llm_client import OpenAICompatClient, StallWatchdog, capture_gpu_snapshot, decide_recovery_action, is_budget_stop_error
 from .packer import pack_and_archive
@@ -292,6 +292,7 @@ class TranslationWorkflow:
             reuse_official_tm=self.reuse_official_tm,
             use_glossary_exact=self.cfg.use_glossary_exact,
             audit_force_pairs=self.audit_force_pairs,
+            audit_force_meta=self.meta.get('audit_force_meta'),
         )
 
     def plan_summary(self, work_plan: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -427,6 +428,14 @@ class TranslationWorkflow:
             raise RuntimeError('run_review 需要提供 review_client 或 main_client')
         self._adopt_reused(plan)
         rev_workers = int(self.active_review_max_workers or self.active_max_workers or 1)
+        plan['review_dossiers'] = {}
+        if self.cfg.dossier_enabled:
+            for pak in {m['pak'] for m in plan['item_meta'].values()}:
+                dossier = self.dossiers.get(pak) or load_dossier(self.storage.dossiers_dir, pak)
+                if dossier and dossier.get('pak') == pak:
+                    block = format_dossier_block(dossier)
+                    if block:
+                        plan['review_dossiers'][pak] = block
         stats = run_review_and_arbiter(
             plan, kb=self.kb, rules=self.rules, storage=self.storage,
             client=cli,

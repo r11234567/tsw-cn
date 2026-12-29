@@ -9,10 +9,12 @@ from unittest.mock import Mock, patch
 import requests
 
 from tests import test_v10_refactor as fixtures
+from tests.test_v10_closure import split_regions
 from tools.qa_check import unpack_locres_map
 from tswloc.dossier import build_dossier, format_dossier_block
+from tswloc.llm_client import OpenAICompatClient
 from tswloc.reviewer import run_polish_stage, select_review_candidates
-from tswloc.text_utils import is_valid_translation, text_sha16
+from tswloc.text_utils import infer_text_role, is_valid_translation, match_term_spans, text_sha16
 from tswloc.workflow import TranslationWorkflow
 
 
@@ -103,8 +105,11 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn('sel_low_confidence_station', calls[0]['reasons'])
 
     def test_references_reach_all_passes(self):
+        history = {'reason': '核对操作对象', 'prev_bad': '打开车门'}
         def mutate(meta, raw, ids):
             meta['routes'] = {'countries': {'PakA': 'uk'}}
+            meta['audit_force_meta'] = {'PakA::' + ids['UI/1']: history}
+            raw['dictionaries.json'] = json.dumps({'L1': {'DSD button': 'DSD 按钮'}})
             strings = json.loads(raw['strings.json'])
             for row in strings.values():
                 row['de'] = 'DSD prüfen'
@@ -115,7 +120,7 @@ class EvidenceTests(unittest.TestCase):
             calls.append(rows[0])
             if 'old' in rows[0]:
                 return [{'verdict': 'KEEP_OLD'}]
-            if 'zh' in rows[0]:
+            if 'cur' in rows[0]:
                 return [['开始作业', '修改']] if 'reasons' in rows[0] else ['OK']
             return ['检查 DSD 按钮']
         cli = self.mock(invoke)
@@ -128,6 +133,120 @@ class EvidenceTests(unittest.TestCase):
         for row in calls:
             self.assertEqual(row['ref'], 'DSD prüfen')
             self.assertIn('DSD', row['rail_ref'])
+            self.assertEqual(row['pak'], 'PakA')
+            self.assertEqual(row['ctx'], 'UK | PakA')
+            self.assertEqual(row['role'], 'objective')
+            self.assertEqual(row['terms']['DSD button'], 'DSD 按钮')
+            self.assertEqual(row['audit_force_meta'], history)
+        self.assertIn('hint', calls[2])
+        self.assertIn('audit_force', calls[2]['reasons'])
+        self.assertEqual(calls[2]['cur'], '检查 DSD 按钮')
+        self.assertEqual(calls[3]['prev_note'], '修改')
+        self.assertEqual(calls[4]['cur'], calls[2]['cur'])
+        self.assertNotIn('zh', calls[4])
+
+    def test_audit_history_scoped_even_for_same_region_and_retries(self):
+        history = {'reason': '先后次序错误', 'prev_bad': '先关门'}
+        def mutate(meta, raw, ids):
+            split_regions(meta, raw, ids)
+            meta['routes']['countries']['PakB'] = 'uk'
+            meta['audit_force_meta'] = {'PakB::' + ids['UI/1']: history}
+        wf, _ = self.make(self.root, 'audit-context', mutate=mutate)
+        plan = wf.plan()
+        rows = {m['pak']: m for m in plan['item_meta'].values()}
+        self.assertEqual(set(rows), {'PakA', 'PakB'})
+        self.assertNotIn('audit_force_meta', rows['PakA']['references'])
+        wf = TranslationWorkflow(replace(wf.cfg, canary_paks=['PakB']))
+        only, = wf.plan()['item_meta'].values()
+        self.assertEqual(only['tm_key'], rows['PakB']['tm_key'])
+        calls = []
+        def respond(batch):
+            calls.extend(batch)
+            return ['Open the passenger doors' if len(calls) == 1 else '打开乘客车门']
+        wf.run_translate(client=self.mock(respond))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1]['prev_bad'], 'Open the passenger doors')
+        for row in calls:
+            self.assertEqual(row['audit_force_meta'], history)
+
+    def test_neighbor_slot_scope_and_mod_extraction(self):
+        from extract_pack import _neighbors_at
+        table = [(i, (0, s)) for i, s in enumerate(['Doors', 'Light', 'On', 'Light', 'Off', 'Brake'])]
+        neighbors = _neighbors_at(table, 2, 'On', is_mod=True)
+        self.assertEqual(neighbors, ['Doors', 'Light', 'Off'])
+        self.assertFalse(_neighbors_at(table, 0, 'Read the briefing'))
+        def mutate(meta, raw, ids):
+            split_regions(meta, raw, ids)
+            strings = json.loads(raw['strings.json'])
+            strings[ids['UI/1']].update(de='Ein', slot_ctx={
+                'PakA::Panel': {'de': 'Ein', 'neighbors': []},
+                'PakA::Lights': {'de': 'Ein', 'neighbors': neighbors},
+                'PakB::Other': {'de': '', 'neighbors': ['Engine']},
+            })
+            raw['strings.json'] = json.dumps(strings)
+        wf, _ = self.make(self.root, 'neighbors', [('UI/1', 'On', 'cab_ui', '')], mutate=mutate)
+        calls = []
+        cli = self.mock(lambda rows: calls.extend(rows) or ['开启' for _ in rows])
+        plan = wf.run_translate(client=cli)['plan']
+        wf.run_review(plan, client=self.mock(lambda rows: calls.extend(rows) or ['OK' for _ in rows]))
+        self.assertTrue(any('cur' in row for row in calls))
+        for row in calls:
+            self.assertEqual(row['neighbors'], neighbors if row['pak'] == 'PakA' else ['Engine'])
+            self.assertEqual(row.get('ref'), 'Ein' if row['pak'] == 'PakA' else None)
+
+    def test_legacy_role_and_rail_term_boundaries(self):
+        src = ('AWS has forced a penalty brake, reset AWS and wait until penalty duration '
+               'times out to begin taking power again.')
+        self.assertEqual(infer_text_role(src), 'objective')
+        self.assertEqual(infer_text_role('The penalty brake was introduced in 1980. It was widely used.'), 'lore')
+        wf, _ = self.make(self.root, 'old-role', [('UI/1', src, 'lore', '')])
+        meta, = wf.plan()['item_meta'].values()
+        self.assertEqual(meta['role'], 'objective')
+        prompt = wf.kb.render_role_system_prompt(meta['role'])
+        self.assertIn('任务目标', prompt)
+        self.assertIn('recent_module_translations', prompt)
+        self.assertNotIn('<recent_module_translations>', prompt)
+        self.assertNotIn('"id":0', prompt)
+        terms = {'GBRF66': 'GBRF66', 'Branded FCA': '涂装 FCA', 'FCA': 'FCA', 'Class 70': 'Class 70'}
+        spans = match_term_spans('GBRF66_Branded FCAx28_Extra', terms)
+        self.assertEqual({sp.term for sp in spans}, {'GBRF66', 'Branded FCA'})
+        self.assertFalse(match_term_spans('XGBRF66_FCAx28A_Class 700_Class 70/1', terms))
+
+    def test_shared_station_does_not_claim_one_package(self):
+        def mutate(meta, raw, ids):
+            split_regions(meta, raw, ids)
+            meta['routes']['countries']['PakB'] = 'uk'
+            meta['audit_force_items'] = []
+        src = '1A01 Paddington to Bristol'
+        wf, _ = self.make(self.root, 'shared-station', [('UI/1', src, 'timetable', '')], mutate=mutate)
+        calls = []
+        def translate(rows):
+            calls.extend(rows)
+            return ['帕丁顿' if r['src'] == 'Paddington' else '布里斯托尔' for r in rows]
+        wf.run_translate(client=self.mock(translate))
+        self.assertEqual(len(calls), 2)
+        for row in calls:
+            self.assertEqual(row['paks'], ['PakA', 'PakB'])
+            self.assertNotIn('pak', row)
+            self.assertEqual(row['ctx'], 'uk | PakA | PakB')
+
+    def test_verified_dossier_isolated_during_review(self):
+        from tswloc.dossier import SCHEMA
+        wf, _ = self.make(self.root, 'wiki-review', mutate=split_regions,
+                          dossier_enabled=True, review_scope='all')
+        wf.dossiers['PakA'] = {
+            'schema_version': SCHEMA, 'pak': 'PakA', 'verified': True, 'terms': {'Route': '线路甲'},
+            'sources': {'Route': {'extract': 'Verified route', 'url': 'https://en.wikipedia.org/?curid=1'}},
+        }
+        plan = wf.run_translate(client=self.mock(lambda rows: ['打开乘客车门' for _ in rows]))['plan']
+        seen = {}
+        def transport(system, body, _):
+            rows = json.loads(body)
+            for r in rows:
+                seen[r['pak']] = '线路甲' in system
+            return json.dumps({r['id']: ['OK'] for r in rows})
+        wf.run_review(plan, client=OpenAICompatClient('', 'mock', transport=transport))
+        self.assertEqual(seen, {'PakA': True, 'PakB': False})
 
     def dossier(self, wf, judge):
         def model(prompt, payload):

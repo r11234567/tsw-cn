@@ -14,6 +14,7 @@ from .llm_client import (
     OpenAICompatClient, ResponseProtocolError, StallWatchdog, aligned_response,
     run_parallel_batches,
 )
+from .planner import model_context
 from .rules_engine import RulesEngine
 from .storage import RunStorage
 from .text_utils import (
@@ -24,6 +25,21 @@ from .text_utils import (
     is_valid_translation,
     text_sha16,
 )
+
+
+def _editor_batches(plan: dict[str, Any], items: list[dict], size: int, prompt: str):
+    """Share a verified system block only among rows from its package."""
+    blocks = plan.get('review_dossiers', {})
+    groups: dict[str, list[dict]] = {}
+    for item in items:
+        pak = plan['item_meta'][item['wid']]['pak']
+        groups.setdefault(blocks.get(pak, ''), []).append(item)
+    size = max(1, size)
+    batches = []
+    for block, group in groups.items():
+        system = prompt + '\n\n' + block if block else prompt
+        batches.extend((system, group[i:i + size]) for i in range(0, len(group), size))
+    return batches
 
 
 class _ReviewCheckpoint:
@@ -168,7 +184,8 @@ def select_review_candidates(
             and done_rec.get('zh_hash') == cur_zh_hash
         ):
             continue
-        terms = match_terms_for(src, meta.get('region', ''), meta['pak']) if callable(match_terms_for) else {}
+        context = model_context(meta, match_terms_for)
+        terms = context.get('terms', {})
         if scope == 'all':
             reasons = ['scope_all']
         elif scope == 'prose':
@@ -198,7 +215,8 @@ def select_review_candidates(
                 'role': meta.get('role', 'general'),
                 'source': src,
                 'zh': zh,
-                'terms': terms, 'references': meta.get('references', {}),
+                'context': context, 'terms': terms, 'references': meta.get('references', {}),
+                'hint': rules.audit_translation(src, zh),
                 'reasons': reasons,
                 'is_mandatory': is_forced,
             })
@@ -267,11 +285,16 @@ def run_review_stage(
         if not tier_items:
             continue
         sys_prompt = kb.render_prompt(prompt_name)
-        chunks = [tier_items[i:i + max(1, batch_rows)] for i in range(0, len(tier_items), max(1, batch_rows))]
+        chunks = _editor_batches(plan, tier_items, batch_rows, sys_prompt)
 
-        def _work(chunk: list[dict[str, Any]]):
-            req_payload = [{'id': c['wid'], 'src': c['source'], 'zh': c['zh'], 'reasons': c['reasons'], 'terms': c.get('terms') or {}, **c['references']} for c in chunk]
-            raw, checkpoint = replies.request(sys_prompt, req_payload, 0.2)
+        def _work(batch):
+            prompt, chunk = batch
+            req_payload = [
+                {'id': c['wid'], 'src': c['source'], 'cur': c['zh'], 'reasons': c['reasons'],
+                 'hint': c['hint'], **c['context']}
+                for c in chunk
+            ]
+            raw, checkpoint = replies.request(prompt, req_payload, 0.2)
             try:
                 return chunk, _parse_review_response(raw, chunk), None, checkpoint
             except ResponseProtocolError:
@@ -443,6 +466,8 @@ def run_arbiter_stage(
         return {'flagged': 0, 'accepted': 0, 'reverted': 0, 'rewritten': 0, 'staged': 0}
 
     sys_prompt = kb.render_prompt('arbiter')
+    contexts = {f['wid']: model_context(plan['item_meta'][f['wid']], plan.get('match_terms_for'))
+                for f in flagged}
     counts = {'ACCEPT_NEW': 0, 'KEEP_OLD': 0, 'REWRITE': 0, 'STAGED': 0}
     records: list[dict[str, Any]] = []
     proposal_rows: list[dict[str, Any]] = []
@@ -452,16 +477,17 @@ def run_arbiter_stage(
     resolved_keys = set()
     blocked = []
 
-    size = max(1, batch_rows)
     todo = [f for f in flagged if 'decision' not in f]
-    chunks = [todo[i:i + size] for i in range(0, len(todo), size)]
+    chunks = _editor_batches(plan, todo, batch_rows, sys_prompt)
 
-    def _work(chunk: list[dict[str, Any]]):
+    def _work(batch):
+        prompt, chunk = batch
         payload = [
-            {'id': f['wid'], 'ctx': f.get('ctx', ''), 'src': f['source'], 'old': f['old_zh'], 'cur': f['new_zh'], 'flags': f.get('flags', []), **plan['item_meta'][f['wid']].get('references', {})}
+            {'id': f['wid'], 'src': f['source'], 'old': f['old_zh'], 'cur': f['new_zh'],
+             'prev_note': f.get('note', ''), 'flags': f.get('flags', []), **contexts[f['wid']]}
             for f in chunk
         ]
-        raw = client.complete(sys_prompt, json.dumps(payload, ensure_ascii=False), temperature=0.15)
+        raw = client.complete(prompt, json.dumps(payload, ensure_ascii=False), temperature=0.15)
         answers = aligned_response(raw, [f['wid'] for f in chunk])
         decisions = []
         for f, ans in zip(chunk, answers):
@@ -493,7 +519,10 @@ def run_arbiter_stage(
                 counts['KEEP_OLD'] += 1
                 review_done_sync.append({'k': tm_key, 'wid': wid, 'sid': sid, 'pak': ctx, 'tier': 'arbiter', 'status': 'OK', 'zh_hash': text_sha16(final_zh.strip(' '))})
             else:
-                dec, reason = rules.evaluate_writeback(f['source'], old_zh, target_zh, pak_name=ctx, stage_semantic=stage_proposals and not f['mandatory_keys'])
+                dec, reason = rules.evaluate_writeback(
+                    f['source'], old_zh, target_zh, row_terms=contexts[wid].get('terms', {}),
+                    pak_name=ctx, stage_semantic=stage_proposals and not f['mandatory_keys'],
+                )
                 if dec == 'allow_direct' and not rules.check_p1(f['source'], target_zh, stage='pack_gate'):
                     final_zh = rules.normalize_post(normalize_zh_punctuation(f['source'], target_zh.strip(' ')), ctx)
                     if not final_zh.strip() or not is_valid_translation(f['source'], final_zh):
@@ -596,6 +625,7 @@ def select_long_prose_polish_candidates(
                 'wid': sid, 'sid': meta.get('sid', sid), 'tm_key': meta.get('tm_key', sid),
                 'pak': meta['pak'], 'paks': list(meta.get('paks') or [meta['pak']]),
                 'role': role, 'source': src, 'zh': zh, 'references': meta.get('references', {}),
+                'context': model_context(meta, plan.get('match_terms_for')),
             })
     return out
 
@@ -637,11 +667,12 @@ def run_polish_stage(
     staged = 0
 
     replies = _ReviewCheckpoint(storage, 'polish', client)
-    chunks = [candidates[i:i + max(1, batch_rows)] for i in range(0, len(candidates), max(1, batch_rows))]
+    chunks = _editor_batches(plan, candidates, batch_rows, sys_prompt)
 
-    def _work(chunk: list[dict[str, Any]]):
-        payload = [{'id': c['wid'], 'role': c['role'], 'src': c['source'], 'zh': c['zh'], **c['references']} for c in chunk]
-        raw, checkpoint = replies.request(sys_prompt, payload, 0.35)
+    def _work(batch):
+        prompt, chunk = batch
+        payload = [{'id': c['wid'], 'src': c['source'], 'cur': c['zh'], **c['context']} for c in chunk]
+        raw, checkpoint = replies.request(prompt, payload, 0.35)
         items = aligned_response(raw, [c['wid'] for c in chunk])
         return [(c, _parse_single_review_item(item)) for c, item in zip(chunk, items)], checkpoint
 
@@ -653,7 +684,10 @@ def run_polish_stage(
             if kind == 'OK' or new_zh.strip(' ') == c['zh'].strip(' '):
                 done_rows.append({'k': c['tm_key'], 'status': 'OK', 'zh_hash': text_sha16(c['zh'].strip(' '))})
                 continue
-            dec, reason = rules.evaluate_writeback(c['source'], c['zh'], new_zh, pak_name=c['pak'], stage_semantic=stage_proposals)
+            dec, reason = rules.evaluate_writeback(
+                c['source'], c['zh'], new_zh, row_terms=c['context'].get('terms', {}),
+                pak_name=c['pak'], stage_semantic=stage_proposals,
+            )
             if dec == 'allow_direct' and not rules.check_p1(c['source'], new_zh, stage='pack_gate'):
                 zh_final = rules.normalize_post(normalize_zh_punctuation(c['source'], new_zh.strip(' ')), c['pak'])
                 if not zh_final.strip() or not is_valid_translation(c['source'], zh_final):

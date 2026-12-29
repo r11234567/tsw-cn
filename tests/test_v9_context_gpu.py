@@ -552,7 +552,8 @@ class V9ContextAndGpuTests(unittest.TestCase):
         self.assertIn('捷克 Class 750/843/043', core)
         self.assertIn('Integra-Signum', core)
         self.assertIn('<wiki_context>', core)
-        self.assertIn('<recent_module_translations>', core)
+        self.assertIn('recent_module_translations', core)
+        self.assertNotIn('<recent_module_translations>', core)
         self.assertEqual(set(suffixes.keys()), {'cab_ui', 'timetable', 'objective', 'dialogue', 'lore', 'general'})
 
     def test_v921_mod_host_dlc_prefers_free_training_center(self):

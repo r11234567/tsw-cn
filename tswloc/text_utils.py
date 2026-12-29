@@ -1334,6 +1334,11 @@ _OBJECTIVE_VERB_RE = re.compile(
     r'Increase|Decrease|Reduce|Adjust|Engage|Disengage|Now|Next|Then|First|Finally|Remember|Make\s+sure|Be\s+sure|Once\s+(?:the|you)|Before\s+(?:you|departing|moving))\b',
     re.I,
 )
+_SAFETY_RESET_RE = re.compile(
+    r'\b(?:penalty|emergency)\s+brak(?:e|ing)\b[^.!?]{0,60}[,;:.!]\s*'
+    r'(?:please\s+)?(?:reset|acknowledge|release|wait|press)\b',
+    re.I,
+)
 _GAMEPLAY_INSTRUCT_RE = re.compile(
     r'\b(?:you\s+(?:can|will|need|should|must|have\s+to)|press|hold|move|release|increase|decrease|'
     r'throttle|brake|reverser|master\s+key|pantograph|bumper|trigger)\b',
@@ -1361,7 +1366,7 @@ def infer_text_role(source: str, slot: str = '', ns: str = '') -> str:
         return 'dialogue'
     n_words = len(re.findall(r"[A-Za-z0-9']+", s))
     sent_ends = len(re.findall(r'[.!?](?:\s|$)', s))
-    if _OBJECTIVE_VERB_RE.search(s) and n_words <= 65:
+    if n_words <= 65 and (_OBJECTIVE_VERB_RE.search(s) or _SAFETY_RESET_RE.search(s)):
         return 'objective'
     if is_gameplay and ('{' in s or '[button]' in s.lower() or _GAMEPLAY_INSTRUCT_RE.search(s)):
         return 'objective'
@@ -1484,8 +1489,9 @@ _AMBIGUOUS_SHORT_CONTROL_WORDS = frozenset({
     'clearance', 'release', 'neutral', 'lap', 'open', 'close',
 })
 _AMBIGUOUS_WORD_RE = re.compile(r"[A-Za-z0-9'\-]+")
-_WORD_BOUND_LEFT = r'(?<![0-9A-Za-zÀ-ÖØ-öø-ÿĀ-ž_])'
-_WORD_BOUND_RIGHT = r'(?![0-9A-Za-zÀ-ÖØ-öø-ÿĀ-ž_])'
+# Asset labels use underscores as separators, including after formation counts.
+_WORD_BOUND_LEFT = r'(?<![0-9A-Za-zÀ-ÖØ-öø-ÿĀ-ž])'
+_WORD_BOUND_RIGHT = r'(?![0-9A-Za-zÀ-ÖØ-öø-ÿĀ-ž])'
 _THREE_LETTER_UPPER_RE = re.compile(r'^[A-Z]{3}$')
 
 
@@ -1519,11 +1525,11 @@ def _build_term_pattern(term: str) -> re.Pattern[str]:
     is_short_upper = 2 <= len(term) <= 5 and has_alpha and term.isupper()
     flags = 0 if is_short_upper else re.I
     if term.endswith('.'):
-        right = r'(?![0-9A-Za-z_])(?!\s*\.[A-Za-z])'
+        right = _WORD_BOUND_RIGHT + r'(?!\s*\.[A-Za-z])'
     elif term[-1].isdigit():
         right = _WORD_BOUND_RIGHT + r'(?![/.\-]\d)'
     elif RAIL_CODE_RE.fullmatch(term) or _THREE_LETTER_UPPER_RE.fullmatch(term.split()[-1]):
-        right = r'(?=(?:[x×]\d+\b)|(?![0-9A-Za-zÀ-ÖØ-öø-ÿĀ-ž_]))'
+        right = r'(?=(?:[x×]\d+)?' + _WORD_BOUND_RIGHT + ')'
     elif len(term) >= 4 and not term.isupper() and term[-1].isalpha():
         low = term.lower()
         if low.endswith(('sh', 'ch', 'x', 'z', 'ss')):

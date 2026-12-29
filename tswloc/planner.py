@@ -290,6 +290,21 @@ def _rail_hints(storage, references):
     return by_region
 
 
+def model_context(meta: dict[str, Any], match_terms_for=None) -> dict[str, Any]:
+    """Keep preview, translation and editorial passes on the same scoped evidence."""
+    pak, region = meta['pak'], meta.get('region', '')
+    context = {
+        **meta.get('references', {}),
+        'pak': pak, 'ctx': meta.get('ctx_label') or ' | '.join(filter(None, (region, pak))),
+        'role': meta.get('role', 'general'),
+    }
+    if callable(match_terms_for):
+        terms = match_terms_for(meta['source'], region, pak)
+        if terms:
+            context['terms'] = terms
+    return context
+
+
 def build_work_plan(
     strings: dict[str, dict[str, Any]],
     dlc_tables: dict[str, dict[str, Any]],
@@ -313,6 +328,7 @@ def build_work_plan(
     reuse_official_tm: bool = False,
     use_glossary_exact: bool = True,
     audit_force_pairs: set[tuple[str, str]] | None = None,
+    audit_force_meta: dict[str, dict[str, str]] | None = None,
     rail_references: dict | None = None,
 ) -> dict[str, Any]:
     """Compute a deterministic work plan with overrides, cab_ui scoping, station decomposition, and module grouping."""
@@ -341,6 +357,15 @@ def build_work_plan(
     extra_overrides = dict(term_overrides or {})
     off_mem = official_mem if reuse_official_tm and official_mem else {}
     force_set = audit_force_pairs or set()
+    audit_hints = {}
+    if isinstance(audit_force_meta, dict):
+        for pk, sid in force_set:
+            info = audit_force_meta.get(f'{pk}::{sid}')
+            if isinstance(info, dict):
+                hint = {k: info[k].strip()[:256] for k in ('reason', 'prev_bad')
+                        if isinstance(info.get(k), str) and info[k].strip()}
+                if hint:
+                    audit_hints[pk, sid] = hint
     force_paks_low = {str(p).strip().lower() for p in (force_retranslate_paks or ()) if str(p).strip()}
     force_all = 'all' in force_paks_low
 
@@ -356,6 +381,7 @@ def build_work_plan(
     station_regions: dict[str, str] = {}
     station_queue: list[str] = []
     station_paks: dict[str, str] = {}
+    station_owners: dict[str, set[str]] = defaultdict(set)
     package_terms: dict[str, set[str]] = defaultdict(set)
     for layer in ((tiered_dicts or {}).get('L3'), (curated_overrides or {}).get('by_pak')):
         for pk, mapping in (layer or {}).items():
@@ -410,6 +436,9 @@ def build_work_plan(
         ns = str(rec.get('ns') or '')
         slot_tag = str(rec.get('slot') or '')
         role = str(rec.get('role') or infer_text_role(src, slot_tag, ns))
+        # Older snapshots classified some safety instructions as narrative.
+        if role == 'lore' and infer_text_role(src, slot_tag, ns) == 'objective':
+            role = 'objective'
         mod_name = str(rec.get('mod') or slot_tag or 'default')
         seq = rec.get('seq', 0)
         is_ambig_short = is_ambiguous_short_control(src, stopwords)
@@ -430,8 +459,9 @@ def build_work_plan(
             if len(pk_slots) == 1:
                 only_stem, only_ctx = next(iter(pk_slots.items()))
                 return [(base_wid, base_tm_key, base_paks, scope_kind, '', only_ctx)]
-            # Pick first slot with non-empty de or neighbors as reference hint
-            hint_ctx = next((v for v in pk_slots.values() if v.get('de')), next(iter(pk_slots.values()), {}))
+            # Prefer a single occurrence with both clues. Never splice slots.
+            hint_ctx = max(pk_slots.values(), default={},
+                           key=lambda v: (bool(v.get('de')), bool(v.get('neighbors'))))
             return [(base_wid, base_tm_key, base_paks, scope_kind, '', hint_ctx)]
 
         owners = all_owners.get(sid) or set(paks)
@@ -461,8 +491,9 @@ def build_work_plan(
                 selected = [pk for pk in members if pk in paks]
                 if not selected:
                     continue
-                split = False
-                if len(members) > 1 and any(pk in package_terms for pk in members):
+                # A package's historical bad translation is not evidence for its peers.
+                split = len(members) > 1 and any((pk, sid) in audit_hints for pk in members)
+                if not split and len(members) > 1 and any(pk in package_terms for pk in members):
                     signatures = {
                         (tuple(sorted(match_terms_for(src, reg, pk).items())),
                          pk if src in package_terms.get(pk, ()) else '',
@@ -470,7 +501,7 @@ def build_work_plan(
                         for pk in members
                     }
                     split = len(signatures) > 1
-                elif stations:
+                elif not split and stations:
                     split = len({_forced(pk) for pk in members}) > 1
                 if split:
                     isolated_sids.add(sid)
@@ -497,13 +528,22 @@ def build_work_plan(
             isolate_tm = scope_kind != 'global'
 
             refs: dict[str, Any] = {}
+            if (pak_name, sid) in audit_hints:
+                # Keep extraction evidence distinct from a failed model retry's prev_bad.
+                refs['audit_force_meta'] = audit_hints[pak_name, sid]
             german = str(extra_slot_ctx.get('de') or '').strip() if extra_slot_ctx else ''
-            if not german:
+            if not german and not (is_ambig_short and slot_ctx_all):
                 german = str(rec.get('de') or '').strip()
             if german and german != src.strip():
                 refs['ref'] = german
-            if extra_slot_ctx and extra_slot_ctx.get('neighbors'):
-                refs['neighbors'] = list(extra_slot_ctx['neighbors'])
+            neighbors = extra_slot_ctx.get('neighbors')
+            if not slot_ctx_all and len(owners) == 1:
+                neighbors = rec.get('neighbors')
+            if isinstance(neighbors, list):
+                clean = [v.strip() for v in neighbors if isinstance(v, str)
+                         and 0 < len(v.strip()) <= 40 and v.strip() != src.strip()]
+                if clean:
+                    refs['neighbors'] = list(dict.fromkeys(clean))[:4]
             meanings = {m.group(): meaning for pat, meaning in rail_hints[region] if (m := pat.search(src))}
             if isinstance(rec.get('rail_ref'), dict):
                 meanings.update({k: v for k, v in rec['rail_ref'].items() if isinstance(v, str) and v.strip()})
@@ -683,6 +723,7 @@ def build_work_plan(
             if svc or loc:
                 item_meta[wid]['service_parts' if svc else 'track_parts'] = svc or loc
                 for atom, sk in station_keys.items():
+                    station_owners[sk].update(target_paks)
                     if sk in station_texts:
                         continue
                     station_texts[sk] = atom
@@ -726,6 +767,7 @@ def build_work_plan(
         'station_texts': station_texts,
         'station_regions': station_regions,
         'station_paks': station_paks,
+        'station_owners': {sk: sorted(pks) for sk, pks in station_owners.items()},
         'station_queue': station_queue,
         'individual_queue': individual_queue,
         'item_meta': item_meta,

@@ -64,6 +64,21 @@ DLC_UNLISTED_TEXT = re.compile(
 VEHICLE_MENU = re.compile(r'/(?:RVD|FRM|Livery|LiveryEditor)/|/(?:RVD|FRM)_[^/]+\.uexp$', re.I)
 
 
+def _neighbors_at(en_items, idx: int, cur_src: str, *, is_mod: bool = False) -> list[str]:
+    """Weak context from the same ordered localization table, never a different file."""
+    if not is_ambiguous_short_control(cur_src):
+        return []
+    out = []
+    for ni in range(max(0, idx - 2), min(len(en_items), idx + 3)):
+        if ni == idx:
+            continue
+        neighbor = str(en_items[ni][1][1] or '').strip()
+        if (neighbor and neighbor != cur_src and len(neighbor) <= 40
+                and neighbor not in out and is_translatable(neighbor, is_mod=is_mod)):
+            out.append(neighbor)
+    return out
+
+
 def menu_donors(asset, slots, catalog, source):
     """Only bind a cooked menu label to exact, same-plugin English text and CRC."""
     plugin, sep, _ = asset.partition('/Content/')
@@ -993,20 +1008,6 @@ def main(argv=None):
 
             en_items = list(en.items())
 
-            def _neighbors_at(idx: int, cur_src: str) -> list[str]:
-                if not is_ambiguous_short_control(cur_src):
-                    return []
-                out_nb: list[str] = []
-                for ni in range(max(0, idx - 2), min(len(en_items), idx + 3)):
-                    if ni == idx:
-                        continue
-                    nb_src = str(en_items[ni][1][1] or '').strip()
-                    if nb_src and nb_src != cur_src and len(nb_src) <= 40 and is_translatable(nb_src) and nb_src not in out_nb:
-                        out_nb.append(nb_src)
-                        if len(out_nb) >= 4:
-                            break
-                return out_nb
-
             for seq_idx, (key, (h, source)) in enumerate(en_items):
                 oz = zh.get(key)
                 m_info = pak_mod_index.get(key)
@@ -1021,7 +1022,7 @@ def main(argv=None):
                         counts['literal'] += 1
                     else:
                         german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
-                        sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord, neighbors=_neighbors_at(seq_idx, source))
+                        sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord, neighbors=_neighbors_at(en_items, seq_idx, source))
                         entries_out.append([key, h, None, sid])
                         audit_force_pairs.add((pak_name, sid))
                         if fix_tags:
@@ -1042,7 +1043,7 @@ def main(argv=None):
                     counts['stock_corrected'] += 1
                 elif key in fix_keys:
                     german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
-                    sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord, neighbors=_neighbors_at(seq_idx, source))
+                    sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord, neighbors=_neighbors_at(en_items, seq_idx, source))
                     entries_out.append([key, h, None, sid])
                     if m_info:
                         slot_key_modules[key] = [m_name, m_ord]
@@ -1060,7 +1061,7 @@ def main(argv=None):
                             counts['literal'] += 1
                         else:
                             german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
-                            sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord, neighbors=_neighbors_at(seq_idx, source))
+                            sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord, neighbors=_neighbors_at(en_items, seq_idx, source))
                             entries_out.append([key, h, None, sid])
                             if m_info:
                                 slot_key_modules[key] = [m_name, m_ord]
@@ -1077,7 +1078,7 @@ def main(argv=None):
                                 counts['stock_p1_autohealed'] += 1
                             else:
                                 german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
-                                sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord, neighbors=_neighbors_at(seq_idx, source))
+                                sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord, neighbors=_neighbors_at(en_items, seq_idx, source))
                                 entries_out.append([key, h, None, sid])
                                 audit_force_pairs.add((pak_name, sid))
                                 audit_force_meta.setdefault(f'{pak_name}::{sid}', {
@@ -1096,7 +1097,7 @@ def main(argv=None):
                     counts['literal'] += 1
                 elif is_unlocalized or args.dlc_scope == 'all-gaps' or (oz is not None and oz[0] != h):
                     german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
-                    sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord, neighbors=_neighbors_at(seq_idx, source))
+                    sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord, neighbors=_neighbors_at(en_items, seq_idx, source))
                     entries_out.append([key, h, None, sid])
                     if m_info:
                         slot_key_modules[key] = [m_name, m_ord]
@@ -1382,7 +1383,8 @@ def main(argv=None):
                 de_tbl = tables.get('de', {})
                 rows = []
                 pending_here = 0
-                for key, (h, source) in en.items():
+                en_items = list(en.items())
+                for seq_idx, (key, (h, source)) in enumerate(en_items):
                     oz = zh.get(key)
                     translatable = is_translatable(source, is_mod=True)
                     matched = oz is not None and oz[0] == h
@@ -1401,7 +1403,10 @@ def main(argv=None):
                         counts['literal'] += 1
                     else:
                         german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
-                        sid = register_string(source, 'mod', mod_name, german, key, slot=slot)
+                        sid = register_string(
+                            source, 'mod', mod_name, german, key, slot=slot, seq=seq_idx,
+                            neighbors=_neighbors_at(en_items, seq_idx, source, is_mod=True),
+                        )
                         rows.append([key, h, None, sid])
                         if bad_tags:
                             audit_force_pairs.add((mod_name, sid))
