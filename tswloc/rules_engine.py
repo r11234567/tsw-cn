@@ -44,6 +44,9 @@ from .text_utils import (
     is_vehicle_card,
     is_verbatim_exempt_vehicle_code,
     match_term_spans,
+    normalize_zh_punctuation,
+    restore_edge_tabs,
+    restore_line_endings,
 )
 
 
@@ -1298,6 +1301,23 @@ class RulesEngine:
             if rule.get('action') == 'allow_direct' and self._eval_rule(rule, ctx):
                 return 'allow_direct', rule['id']
         return ('stage_proposal', 'semantic_rewrite_staged') if stage_semantic else ('allow_direct', 'semantic_rewrite_direct')
+
+    def final_translation(self, source: str, text: str, pak_name: str, *, trace: list[str] | None = None) -> str:
+        """The exact candidate shown to editors and emitted for a translated resource.
+
+        Fixed official text and per-key decisions have separate release policies.
+        Keep the raw candidate available to the caller for independent rejection checks.
+        """
+        value = restore_edge_tabs(source, text)
+        # A domain substitution can expose punctuation to the next pass. Require
+        # a stable result so a resume or pack cannot silently change a verdict.
+        for _ in range(4):
+            formatted = restore_line_endings(source, normalize_zh_punctuation(source, value))
+            result = self.normalize_post(formatted, pak_name, source=source, trace=trace)
+            if result == value:
+                return result
+            value = result
+        raise ValueError(f'译文归一化未收敛，检查替换规则 {pak_name} / {source[:80]}')
 
     def normalize_post(self, text: str, pak_name: str = '', *, source: str | None = None,
                        trace: list[str] | None = None) -> str:

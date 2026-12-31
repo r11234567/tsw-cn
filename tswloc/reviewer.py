@@ -17,12 +17,11 @@ from .llm_client import (
     TranslationBudget, is_context_overflow, run_parallel_batches,
 )
 from .planner import model_context, station_fallback_issues, tm_provenance
-from .rules_engine import RulesEngine
+from .rules_engine import RulesEngine, get_default_rules_engine
 from .storage import RunStorage
 from .text_utils import (
     decompose_service,
     is_boilerplate_drive_service_desc,
-    normalize_zh_punctuation,
     restore_edge_tabs,
     is_valid_translation,
     text_sha16,
@@ -226,8 +225,9 @@ def select_review_candidates(
         target_paks = list(meta.get('paks') or [meta['pak']])
         is_forced = bool(meta.get('is_audit_force'))
         mandatory_keys = list(meta.get('mandatory_keys') or ([f"{pk}::{raw_sid}" for pk in target_paks] if is_forced else []))
-        cur_zh_hash = text_sha16(str(zh).strip(' '))
         src = meta['source']
+        zh = rules.final_translation(src, zh, meta['pak'])
+        cur_zh_hash = text_sha16(zh.strip(' '))
         stations = meta.get('stations')
         if stations is None:
             service = decompose_service(src)
@@ -423,7 +423,7 @@ def run_review_stage(
                 if fallback_issues:
                     decision, reason = 'reject', '|'.join(fallback_issues)
                 if decision == 'allow_direct':
-                    zh_final = rules.normalize_post(normalize_zh_punctuation(c['source'], new_zh.strip(' ')), c['pak'], source=c['source'])
+                    zh_final = rules.final_translation(c['source'], new_zh.strip(' '), c['pak'])
                     if not zh_final.strip() or not is_valid_translation(c['source'], zh_final):
                         raise ResponseProtocolError('empty normalized review translation')
                     p1_bad = rules.check_p1(c['source'], zh_final, stage='pack_gate')
@@ -525,7 +525,7 @@ def run_arbiter_stage(
     kb: KnowledgeBase,
     rules: RulesEngine,
     storage: RunStorage,
-    client: OpenAICompatClient,
+    client: OpenAICompatClient | None,
     stage_proposals: bool = True,
     batch_rows: int = 4,
     budget: TranslationBudget = _DEFAULT_BUDGET,
@@ -548,10 +548,11 @@ def run_arbiter_stage(
         f = pending.get(meta['tm_key'])
         if not f:
             continue
-        if (wid not in resolved or resolved[wid][1] not in (f['old_zh'], f.get('final_zh'))
-                or f['source'] != meta['source']):
+        current = rules.final_translation(meta['source'], resolved[wid][1], meta['pak']) if wid in resolved else None
+        old = rules.final_translation(f['source'], f['old_zh'], f['ctx'])
+        if current is None or current not in (old, f.get('final_zh')) or f['source'] != meta['source']:
             raise RuntimeError(f'仲裁待办与当前译文不一致，拒绝覆盖: {wid}')
-        flagged.append({**f, 'wid': wid, 'paks': meta['paks']})
+        flagged.append({**f, 'old_zh': old, 'wid': wid, 'paks': meta['paks']})
     if not flagged:
         return {'flagged': 0, 'accepted': 0, 'reverted': 0, 'rewritten': 0, 'staged': 0, 'budget_blocked': []}
 
@@ -568,6 +569,8 @@ def run_arbiter_stage(
     blocked = []
 
     todo = [f for f in flagged if 'decision' not in f]
+    # Previously journaled decisions remain replayable without a live judge.
+    deferred = len(todo) if client is None else 0
 
     def _row(f):
         return {'id': f['wid'], 'src': f['source'], 'old': f['old_zh'], 'cur': f['new_zh'],
@@ -596,10 +599,12 @@ def run_arbiter_stage(
             blocked.extend({'key': mk, 'wid': f['wid'], 'sid': f['sid'], 'status': 'invalid_verdict',
                             'reason': reason} for mk in f['mandatory_keys'])
 
-    results, skipped = _run_editor_batches(
-        plan, todo, batch_rows, sys_prompt, budget=budget, make_row=_row, execute=_work,
-        persist=_persist, stage='arbiter', storage=storage, client=client,
-        max_workers=max_workers, watchdog=watchdog)
+    results, skipped = [], []
+    if client is not None:
+        results, skipped = _run_editor_batches(
+            plan, todo, batch_rows, sys_prompt, budget=budget, make_row=_row, execute=_work,
+            persist=_persist, stage='arbiter', storage=storage, client=client,
+            max_workers=max_workers, watchdog=watchdog)
     blocked.extend(_budget_failures(skipped))
     batches = [decisions for decisions, _ in results]
     replay = []
@@ -629,7 +634,7 @@ def run_arbiter_stage(
                 if fallback_issues:
                     dec, reason = 'reject', '|'.join(fallback_issues)
                 if dec == 'allow_direct' and not rules.check_p1(f['source'], target_zh, stage='pack_gate'):
-                    final_zh = rules.normalize_post(normalize_zh_punctuation(f['source'], target_zh.strip(' ')), ctx, source=f['source'])
+                    final_zh = rules.final_translation(f['source'], target_zh.strip(' '), ctx)
                     if not final_zh.strip() or not is_valid_translation(f['source'], final_zh):
                         raise ResponseProtocolError('empty normalized arbiter translation')
                     resolved[wid] = ('ai_review_arbiter', final_zh)
@@ -689,6 +694,7 @@ def run_arbiter_stage(
     plan['resolved_slot_scoped'] = resolved_slot_scoped
     return {
         'flagged': len(flagged),
+        'deferred': deferred,
         'budget_blocked': [f['wid'] for f in skipped],
         'accepted': counts['ACCEPT_NEW'],
         'reverted': counts['KEEP_OLD'],
@@ -701,6 +707,7 @@ def select_long_prose_polish_candidates(
     plan: dict[str, Any],
     *,
     storage: RunStorage,
+    rules: RulesEngine | None = None,
     min_chars: int = 80,
     min_words: int = 12,
     general_min_chars: int = 140,
@@ -709,6 +716,7 @@ def select_long_prose_polish_candidates(
 ) -> list[dict[str, Any]]:
     resolved: dict[str, tuple[str, str]] = plan.get('resolved_layers') or {}
     item_meta: dict[str, dict[str, Any]] = plan.get('item_meta') or {}
+    rules = rules or get_default_rules_engine()
     done = storage.load_polish_done() if skip_done else {}
     pending = storage.pending_arbitrations()
     out: list[dict[str, Any]] = []
@@ -719,6 +727,7 @@ def select_long_prose_polish_candidates(
         layer, zh = pair
         if layer in ('literal', 'manual_override', 'curated_override', 'track_assembled', 'formation_composed'):
             continue
+        zh = rules.final_translation(meta['source'], zh, meta['pak'])
         prior = done.get(meta['tm_key'])
         if meta['tm_key'] in pending or (prior and prior.get('zh_hash') == text_sha16(zh.strip(' '))):
             continue
@@ -759,7 +768,7 @@ def run_polish_stage(
     watchdog: StallWatchdog | None = None,
 ) -> dict[str, Any]:
     candidates = select_long_prose_polish_candidates(
-        plan, storage=storage,
+        plan, storage=storage, rules=rules,
         min_chars=min_chars, min_words=min_words,
         general_min_chars=general_min_chars, general_min_words=general_min_words,
     )
@@ -804,7 +813,7 @@ def run_polish_stage(
                 pak_name=c['pak'], stage_semantic=stage_proposals,
             )
             if dec == 'allow_direct' and not rules.check_p1(c['source'], new_zh, stage='pack_gate'):
-                zh_final = rules.normalize_post(normalize_zh_punctuation(c['source'], new_zh.strip(' ')), c['pak'], source=c['source'])
+                zh_final = rules.final_translation(c['source'], new_zh.strip(' '), c['pak'])
                 if not zh_final.strip() or not is_valid_translation(c['source'], zh_final):
                     raise ResponseProtocolError('empty normalized polish translation')
                 wid = c['wid']
@@ -863,6 +872,7 @@ def run_review_and_arbiter(
     tiered: bool = True,
     fast_review: bool = True,
     arbiter_enabled: bool = True,
+    allow_shared_arbiter: bool | None = None,
     polish_enabled: bool = False,
     stage_proposals: bool = True,
     batch_rows: int = 10,
@@ -880,14 +890,20 @@ def run_review_and_arbiter(
         low_conf_stations=low_conf_stations,
         max_workers=max_workers, watchdog=watchdog,
     )
+    shared = arbiter_enabled if allow_shared_arbiter is None else allow_shared_arbiter
+    judge = arbiter_client if arbiter_client is not client else None
+    if judge is None and shared:
+        judge = client
     arb = {'flagged': 0, 'accepted': 0, 'reverted': 0, 'rewritten': 0, 'staged': 0}
     if arbiter_enabled or storage.pending_arbitrations():
         arb = run_arbiter_stage(
             plan, kb=kb, rules=rules, storage=storage,
-            client=arbiter_client or client,
+            client=judge,
             stage_proposals=stage_proposals, batch_rows=arbiter_batch_rows, budget=budget,
             max_workers=max_workers, watchdog=watchdog,
         )
+    arb['client'] = 'unconfigured' if judge is None else 'review' if judge is client else 'dedicated'
+    arb.setdefault('deferred', 0)
     pol = {'polished': 0, 'direct': 0, 'staged': 0}
     if polish_enabled:
         pol = run_polish_stage(

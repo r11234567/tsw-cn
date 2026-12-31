@@ -23,7 +23,7 @@ from .locres import build_locmeta_bytes, read as read_locres, save as save_locre
 from .planner import station_fallback_issues, valid_station
 from .rules_engine import RulesEngine
 from .storage import RunStorage, can_prune_stale
-from .text_utils import HAN, check_table_term_consistency, is_translatable, normalize_zh_punctuation, text_sha16
+from .text_utils import HAN, check_table_term_consistency, is_translatable, text_sha16
 
 REPAK_LINUX_URL = 'https://github.com/trumank/repak/releases/download/v0.2.3/repak_cli-x86_64-unknown-linux-gnu.tar.xz'
 REPAK_LINUX_SHA256 = '933bdb8e26f34e8fd70ea50201efca39df041de58aa83b1cd6eb83da124a2046'
@@ -215,7 +215,9 @@ def pack_and_archive(
             zh_cur = resolved_scoped.get((pk, info['sid']))
         if zh_cur is None and info['wid'] in resolved:
             zh_cur = resolved[info['wid']][1]
-        zh_hash = text_sha16(str(zh_cur).strip(' ')) if zh_cur is not None else '__UNTRANSLATED__'
+        src = strings[info['sid']]['s']
+        zh_hash = (text_sha16(rules.final_translation(src, zh_cur, pk).strip(' '))
+                   if zh_cur is not None else '__UNTRANSLATED__')
         expected_mandatory[lkey] = {'tm_key': str(info['tm_key']), 'zh_hash': zh_hash}
 
     # The plan already applied scope and slot filters. Partial fallback can
@@ -265,9 +267,10 @@ def pack_and_archive(
     review_rows: list[dict[str, Any]] = []
     normalization_rows = []
 
-    def normalize(value, source, pak, slot, key):
+    def normalize(value, source, pak, slot, key, *, translated=False):
         trace = []
-        result = rules.normalize_post(value, pak, source=source, trace=trace)
+        result = (rules.final_translation(source, value, pak, trace=trace) if translated
+                  else rules.normalize_post(value, pak, source=source, trace=trace))
         if trace:
             normalization_rows.append({'pak': pak, 'slot': slot, 'key': key, 'source': source,
                                        'before': value, 'after': result, 'rules': '|'.join(trace)})
@@ -342,7 +345,7 @@ def pack_and_archive(
             if cand is None and sid not in isolated_sids and sid in resolved:
                 cand = resolved[sid][1]
             raw = None if cand is None else str(cand)
-            zh = None if raw is None else normalize(normalize_zh_punctuation(src, raw), src, pak_name, slot, key)
+            zh = None if raw is None else normalize(raw, src, pak_name, slot, key, translated=True)
         if expected and not diagnostic_only and (zh is None or text_sha16(zh.strip(' ')) != expected['zh_hash']):
             raise RuntimeError(f'Final translation differs from reviewed text: {pak_name}/{slot}/{key}')
         if zh is not None:

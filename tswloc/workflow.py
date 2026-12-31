@@ -30,6 +30,7 @@ from .planner import build_work_plan
 from .reviewer import run_review_and_arbiter
 from .rules_engine import RulesEngine
 from .storage import RunStorage
+from .text_utils import SLOT_CONTEXT_VERSION, input_context_coverage
 from .translator import run_preview, run_stage1_stations, run_stage2_translate
 
 
@@ -79,6 +80,8 @@ class WorkflowConfig:
     stall_timeout_sec: float = 900.0
     dossier_enabled: bool = False
     require_audit_file: bool = True
+    station_fallback_limit: int = 50
+    allow_shared_arbiter: bool | None = None
 
 
 def _resolve_setting(
@@ -137,6 +140,8 @@ class TranslationWorkflow:
         polish_client: OpenAICompatClient | None = None,
     ):
         self.cfg = cfg
+        if cfg.station_fallback_limit < 0:
+            raise ValueError('station_fallback_limit 不能为负数')
         self.main_client = main_client
         self.review_client = review_client
         self.arbiter_client = arbiter_client
@@ -177,6 +182,10 @@ class TranslationWorkflow:
             else:
                 self.input_compatibility = 'legacy_compat'
             self.strings = json.loads(zf.read('strings.json'))
+            self.context_coverage = input_context_coverage(self.strings)
+            self.context_coverage['version'] = self.meta.get('slot_context_version', 0)
+            if self.context_coverage['version'] != SLOT_CONTEXT_VERSION:
+                self.context_coverage['notice'] = '缺少当前版本的逐表上下文，建议重新提取 ZIP'
             self.dlc_tables = json.loads(zf.read('dlc_tables.json'))
             self.mod_tables = json.loads(zf.read('mod_tables.json'))
             self.official_mem = json.loads(zf.read('official_memory.json')) if 'official_memory.json' in names else {}
@@ -237,6 +246,9 @@ class TranslationWorkflow:
             'dossier_enabled': _non_policy_setting('dossier_enabled', cfg.dossier_enabled, 'dossier_enabled'),
             'review_enabled': _non_policy_setting('review_enabled', cfg.review_enabled, 'review_enabled'),
             'arbiter_enabled': _non_policy_setting('arbiter_enabled', cfg.arbiter_enabled, 'arbiter_enabled'),
+            'allow_shared_arbiter': {'value': cfg.arbiter_enabled if cfg.allow_shared_arbiter is None else cfg.allow_shared_arbiter,
+                                     'source': 'arbiter_enabled' if cfg.allow_shared_arbiter is None else 'user'},
+            'station_fallback_limit': _non_policy_setting('station_fallback_limit', cfg.station_fallback_limit),
             'polish_enabled': _non_policy_setting('polish_enabled', cfg.polish_enabled, 'polish_enabled'),
             'stage_proposals': _non_policy_setting('stage_proposals', cfg.stage_proposals, 'stage_proposals'),
         }
@@ -313,6 +325,8 @@ class TranslationWorkflow:
             'reuse_tm': self.effective_config['reuse_drive_tm'],
             'cache_hits': p.get('cache_hits', {}),
             'input_compatibility': self.input_compatibility,
+            'context': {**self.context_coverage,
+                        'neighbor_tasks': sum(bool(m.get('references', {}).get('neighbors')) for m in p['item_meta'].values())},
             'input_sha': self.input_sha,
         }
 
@@ -372,6 +386,7 @@ class TranslationWorkflow:
         self.confirmed_stubborn = False
         stall_rounds = 0
         budget_blocked = set()
+        blocked_stations = {}
         wd = self._make_watchdog()
 
         for rnd in range(1, max(1, self.cfg.max_heal_rounds) + 1):
@@ -387,6 +402,7 @@ class TranslationWorkflow:
             result = run_stage2_translate(
                 plan, kb=self.kb, rules=self.rules, storage=self.storage, client=cli,
                 station_zh=self.station_zh, dossiers=self.dossiers,
+                station_fallback_limit=self.cfg.station_fallback_limit,
                 dossier_enabled=self.cfg.dossier_enabled,
                 batch_rows=self.cfg.batch_rows,
                 max_batch_chars=self.cfg.max_batch_chars,
@@ -397,10 +413,18 @@ class TranslationWorkflow:
             )
             plan = self.plan()
             rem_after = self._remaining_ids(plan)
+            blocked_stations = result['blocked_stations']
             budget_blocked = {f['id'] for f in result['failed'] if f.get('defect') == 'context_budget_exceeded'} & rem_after
             self._log(f'round {rnd}: remaining_after={len(rem_after)}')
             if not rem_after:
                 break
+            if blocked_stations:
+                self._log(f"round {rnd}: deferred={result['station_deferred']} "
+                          f"station_fallback_limit={self.cfg.station_fallback_limit} "
+                          f"stations={list(blocked_stations.items())[:5]}")
+                # Zero row progress is expected while a hub awaits another
+                # station attempt. Never classify its dependents as stubborn.
+                continue
             if rem_after == budget_blocked:
                 break
             if rem_after == rem_before:
@@ -422,7 +446,7 @@ class TranslationWorkflow:
             self.confirmed_stubborn = False
             self._log(f'context_budget_exceeded: {len(budget_blocked)}，请增加 context_tokens 后续跑')
         return {'plan': plan, 'remaining': len(self._remaining_ids(plan)), 'confirmed_stubborn': self.confirmed_stubborn,
-                'budget_blocked': sorted(budget_blocked)}
+                'budget_blocked': sorted(budget_blocked), 'blocked_stations': blocked_stations}
 
     def run_review(
         self,
@@ -459,6 +483,7 @@ class TranslationWorkflow:
             tiered=self.cfg.review_tiered,
             fast_review=self.cfg.review_fast,
             arbiter_enabled=self.cfg.arbiter_enabled,
+            allow_shared_arbiter=self.cfg.allow_shared_arbiter,
             polish_enabled=self.cfg.polish_enabled,
             stage_proposals=self.cfg.stage_proposals,
             budget=TranslationBudget(self.cfg.context_tokens, self.cfg.max_batch_chars,
@@ -471,6 +496,8 @@ class TranslationWorkflow:
             watchdog=self._make_watchdog(),
         )
         self._log(f'review: {stats}')
+        if stats['arbiter']['deferred']:
+            self._log('仲裁待办已保存，请提供 arbiter_client 或显式允许共享二审客户端后续跑')
         return stats
 
     def run_pack(
@@ -643,6 +670,7 @@ class TranslationWorkflow:
 
         try:
             budget_blocked = []
+            blocked_stations = {}
             if review_only:
                 plan = self.plan()
                 self.confirmed_stubborn = False
@@ -664,6 +692,7 @@ class TranslationWorkflow:
                 )
                 plan = tr['plan']
                 budget_blocked = tr.get('budget_blocked', [])
+                blocked_stations = tr.get('blocked_stations', {})
 
             _ensure('review', slots_state['review'])
             rev = self._run_with_recovery(
@@ -675,7 +704,7 @@ class TranslationWorkflow:
 
             # Post-review heal: explicitly switch back to translate model, then re-switch to review model
             rem_final = len(self._remaining_ids(plan))
-            if rem_final > len(budget_blocked) and not self.confirmed_stubborn and not review_only:
+            if rem_final > len(budget_blocked) and not blocked_stations and not self.confirmed_stubborn and not review_only:
                 self._log(f'post_review_heal remaining={rem_final}')
                 _ensure('translate', slots_state['translate'])
                 tr2 = self._run_with_recovery(
@@ -686,6 +715,7 @@ class TranslationWorkflow:
                 )
                 plan = tr2['plan']
                 budget_blocked = tr2.get('budget_blocked', [])
+                blocked_stations = tr2.get('blocked_stations', {})
                 _ensure('review', slots_state['review'])
                 rev = self._run_with_recovery(
                     'post_review_recheck', 'review', lambda: self.run_review(plan, client=self.review_client),
@@ -696,6 +726,12 @@ class TranslationWorkflow:
                 rem_final = len(self._remaining_ids(plan))
 
             if not self.cfg.allow_partial:
+                if blocked_stations:
+                    raise RuntimeError(
+                        f'有 {len(blocked_stations)} 个站名未解决，整句回退超过 station_fallback_limit。'
+                        f'请核对站名后续跑，已保存其他进度。示例 {list(blocked_stations.items())[:3]}')
+                if rev.get('arbiter', {}).get('deferred'):
+                    raise RuntimeError('仲裁待办已保存，请提供 arbiter_client 或开启 allow_shared_arbiter 后续跑二审')
                 if budget_blocked:
                     raise RuntimeError(
                         f'仍有 {len(budget_blocked)} 条原文超过上下文预算，已保存其他进度。'

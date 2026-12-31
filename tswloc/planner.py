@@ -28,7 +28,7 @@ from .text_utils import (
     load_routes_countries_from_dict,
     match_compiled_term_spans,
     needs_context_isolated_tm,
-    normalize_zh_punctuation,
+    nearby_sources,
     restore_edge_tabs,
     text_sha16,
     try_compose_formation,
@@ -292,17 +292,37 @@ def _rail_hints(storage, references):
     return by_region
 
 
-def _occurrence_index(dlc_tables, mod_tables, selected):
+def _occurrence_index(dlc_tables, mod_tables, selected, strings, stopwords):
     """Recover local grouping/order even from older, SID-deduplicated ZIPs."""
     index = defaultdict(dict)
 
-    def add(pak, slot, entries, modules):
+    def add(pak, slot, entries, modules, *, is_mod=False):
         stem = PurePosixPath(slot.replace('\\', '/')).stem
+
+        def source_at(pos):
+            row = entries[pos]
+            if len(row) < 4:
+                return ''
+            # Never pass a fixed Chinese translation off as source evidence.
+            if row[3] is None:
+                return row[4] if len(row) > 4 else ''
+            return strings.get(row[3], {}).get('s', '')
+
         for pos, row in enumerate(entries):
             if len(row) < 4 or row[3] not in selected:
                 continue
             key, sid = row[0], row[3]
-            here = index[pak, sid].setdefault(stem, {'seq': pos, 'modules': {}})
+            slots = index[pak, sid]
+            if stem in slots:
+                # Repeated controls in one file can have unrelated neighbors.
+                slots[stem].pop('neighbors', None)
+            else:
+                slots[stem] = {'seq': pos, 'modules': {}}
+                rec = strings.get(sid, {})
+                if not rec.get('slot_ctx') and is_ambiguous_short_control(rec.get('s', ''), stopwords):
+                    slots[stem]['neighbors'] = nearby_sources(
+                        rec['s'], pos, len(entries), source_at, is_mod=is_mod)
+            here = slots[stem]
             info = modules.get(key)
             if info and len(info) >= 2 and info[0]:
                 here['modules'].setdefault(info[0], info[1])
@@ -311,7 +331,7 @@ def _occurrence_index(dlc_tables, mod_tables, selected):
         add(table.get('pak', ''), slot, table.get('entries', ()), table.get('key_modules') or {})
     for pak, obj in (mod_tables.get('mods') or {}).items():
         for slot, rows in (obj.get('native_tables') or {}).items():
-            add(pak, slot, rows, {})
+            add(pak, slot, rows, {}, is_mod=True)
     return index
 
 
@@ -533,7 +553,7 @@ def build_work_plan(
             return True
         return bool(rules and rules.is_valid_non_han_override(source, val))
 
-    occurrences = _occurrence_index(dlc_tables, mod_tables, selected_sids)
+    occurrences = _occurrence_index(dlc_tables, mod_tables, selected_sids, strings, stopwords)
     source_bytes = 0
     for sid in sorted(selected_sids):
         rec = strings[sid]
@@ -677,6 +697,8 @@ def build_work_plan(
             neighbors = local.get('neighbors')
             if not slot_ctx_all and len(owners) == 1:
                 neighbors = rec.get('neighbors')
+            if not neighbors and not slot_ctx_all and len(slots) == 1:
+                neighbors = occ.get('neighbors')
             if isinstance(neighbors, list):
                 clean = [v.strip() for v in neighbors if isinstance(v, str)
                          and 0 < len(v.strip()) <= 40 and v.strip() != src.strip()]
@@ -740,7 +762,7 @@ def build_work_plan(
                 # Review the same final form the packer will emit, including
                 # cached translations with legacy half-width punctuation.
                 if is_forced and rules and layer_name not in ('literal', 'manual_override'):
-                    zh_val = rules.normalize_post(normalize_zh_punctuation(src, zh_val), pak_name, source=src)
+                    zh_val = rules.final_translation(src, zh_val, pak_name)
                 resolved_layers[wid] = (layer_name, zh_val)
                 if slot_stem_scope:
                     resolved_slot_scoped[(pak_name, slot_stem_scope, sid)] = zh_val
@@ -822,7 +844,7 @@ def build_work_plan(
                 elif rules:
                     # Reject stale data before normalization can hide a bad
                     # mapping. Check the emitted form as well, just as pack does.
-                    final = rules.normalize_post(normalize_zh_punctuation(src, zh_cached), pak_name, source=src)
+                    final = rules.final_translation(src, zh_cached, pak_name)
                     terms = match_terms_for(src, region, pak_name) if not HAN.search(zh_cached) else None
                     if any(rules.translation_blockers(src, candidate, terms)
                            or rules.check_p1(src, candidate, stage='translate_hard')

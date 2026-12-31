@@ -43,6 +43,8 @@ def arguments(argv=None):
     p.add_argument('--no-review', action='store_true', help='Skip automatic secondary review on managed L4 runs')
     p.add_argument('--slots', type=int)
     p.add_argument('--chars', type=int)
+    p.add_argument('--station-fallback-limit', type=int, default=WorkflowConfig.station_fallback_limit,
+                   help='每个缺失站名允许整句翻译的最大任务数，0 关闭整句回退')
     p.add_argument('--model')
     p.add_argument('--endpoint', help='Already running loopback llama-server base URL, no /v1')
     p.add_argument('--binary', type=Path, default=BINARY)
@@ -61,6 +63,8 @@ def arguments(argv=None):
                    help='Explicitly disable cross-run reuse (overrides TSW_CN_REUSE_TM)')
     p.add_argument('--max-calls', type=int, default=20)
     args = p.parse_args(argv)
+    if args.station_fallback_limit < 0:
+        p.error('--station-fallback-limit 不能为负数')
 
     preset = PRESETS[args.mode]
     if not args.model and args.mode == '4060' and args.gguf != WEIGHTS:
@@ -117,6 +121,7 @@ def _build_workflow(args) -> TranslationWorkflow:
         allow_partial=bool(args.partial),
         batch_rows=PRESETS[args.mode]['rows'],
         max_batch_chars=args.chars,
+        station_fallback_limit=args.station_fallback_limit,
         max_workers=args.slots,
         dossier_enabled=bool(args.web_lookup),
         require_audit_file=False,
@@ -248,6 +253,9 @@ def main(argv=None):
             if wf.cfg.dossier_enabled:
                 wf.prepare_dossiers()
             tr = wf.run_translate()
+            if tr['blocked_stations']:
+                print('以下站名超过整句回退上限，请修正站名后续跑')
+                print(json.dumps(tr['blocked_stations'], ensure_ascii=False))
             if wf.cfg.review_enabled:
                 wf.review_client = cli
                 wf.run_review(tr['plan'])

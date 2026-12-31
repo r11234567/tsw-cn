@@ -121,7 +121,9 @@ AI_REVIEW_ENABLED = True
 AI_REVIEW_SCOPE = 'risky'      # 'risky' | 'prose' | 'all'
 AI_REVIEW_TIERED = True
 GEMMA_FAST_REVIEW = True
-AI_REVIEW_ARBITER_ENABLED = True  # 控制常规筛查。必审提案和已排队的裁决始终处理。
+AI_REVIEW_ARBITER_ENABLED = True  # 常规仲裁筛查
+ALLOW_SHARED_ARBITER = None  # 默认跟随常规仲裁开关。False 时须另配 arbiter_client 才会请求裁决。
+STATION_FALLBACK_LIMIT = 50  # 每个未译站名允许整句回退的最大关联任务数
 LONG_PROSE_POLISH_ENABLED = False
 REVIEW_STAGE_PROPOSALS = True
 DOSSIER_ENABLED = False
@@ -189,6 +191,8 @@ CFG = WorkflowConfig(
     review_tiered=AI_REVIEW_TIERED,
     review_fast=GEMMA_FAST_REVIEW,
     arbiter_enabled=AI_REVIEW_ARBITER_ENABLED,
+    allow_shared_arbiter=ALLOW_SHARED_ARBITER,
+    station_fallback_limit=STATION_FALLBACK_LIMIT,
     polish_enabled=LONG_PROSE_POLISH_ENABLED,
     stage_proposals=REVIEW_STAGE_PROPOSALS,
     include_binary_patches=INCLUDE_BINARY_PATCHES,
@@ -249,7 +253,7 @@ if REVIEW_ONLY:
     print('REVIEW_ONLY=True，跳过阶段 5a')
 else:
     TR_RESULT = WF.run_translate()
-    print('阶段 5a 完成:', {'remaining': TR_RESULT['remaining'], 'confirmed_stubborn': TR_RESULT['confirmed_stubborn']})
+    print('阶段 5a 完成:', {k: TR_RESULT[k] for k in ('remaining', 'confirmed_stubborn', 'blocked_stations', 'budget_blocked')})
 ''').strip()
 
 REVIEW_CELL = dedent('''

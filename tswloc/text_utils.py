@@ -1504,6 +1504,22 @@ class TermSpan:
     tier: int = 1
 
 
+SLOT_CONTEXT_VERSION = 1
+
+
+def input_context_coverage(strings: dict) -> dict[str, int]:
+    """Count source IDs, including slot-scoped neighbors in schema-2 snapshots."""
+    slots = neighbors = 0
+    for rec in strings.values():
+        contexts = rec.get('slot_ctx') or {}
+        if not isinstance(contexts, dict):
+            contexts = {}
+        slots += bool(contexts)
+        neighbors += bool(rec.get('neighbors') or any(
+            isinstance(c, dict) and c.get('neighbors') for c in contexts.values()))
+    return {'slot_strings': slots, 'neighbor_strings': neighbors}
+
+
 def is_ambiguous_short_control(source: str, stopwords: set[str] | None = None) -> bool:
     s = (source or '').strip()
     if not s or len(s) > 20 or '\n' in s or '\r' in s:
@@ -1517,6 +1533,20 @@ def is_ambiguous_short_control(source: str, stopwords: set[str] | None = None) -
     if low in _AMBIGUOUS_SHORT_CONTROL_WORDS:
         return True
     return len(words) == 1 and bool(is_polysemous_ctx_term(s))
+
+
+def nearby_sources(source: str, pos: int, size: int, source_at: Callable[[int], str],
+                   *, is_mod: bool = False) -> list[str]:
+    """Weak evidence from at most two rows either side in the same source table."""
+    result = []
+    for index in range(max(0, pos - 2), min(size, pos + 3)):
+        if index == pos:
+            continue
+        neighbor = str(source_at(index) or '').strip()
+        if (neighbor and neighbor != source and len(neighbor) <= 40
+                and neighbor not in result and is_translatable(neighbor, is_mod=is_mod)):
+            result.append(neighbor)
+    return result
 
 
 def _build_term_pattern(term: str) -> re.Pattern[str]:

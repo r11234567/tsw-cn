@@ -11,6 +11,7 @@ import subprocess
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
@@ -20,7 +21,8 @@ from tools.official_sources import build_reference, resolve_fixes
 from tools.rail_terms import build_terms
 from tools.filter_official import dump_csv
 from tswloc.rules_engine import RulesEngine
-from tswloc.text_utils import HAN, TOKEN, infer_text_role, is_ambiguous_short_control, is_translatable, text_sha16
+from tswloc.text_utils import (HAN, TOKEN, SLOT_CONTEXT_VERSION, infer_text_role, input_context_coverage,
+                               is_ambiguous_short_control, is_translatable, nearby_sources, text_sha16)
 
 ROOT = Path(__file__).resolve().parent
 REPAK = ROOT / 'tools' / 'repak.exe'
@@ -64,19 +66,11 @@ DLC_UNLISTED_TEXT = re.compile(
 VEHICLE_MENU = re.compile(r'/(?:RVD|FRM|Livery|LiveryEditor)/|/(?:RVD|FRM)_[^/]+\.uexp$', re.I)
 
 
-def _neighbors_at(en_items, idx: int, cur_src: str, *, is_mod: bool = False) -> list[str]:
+def _neighbors_at(en_items, idx: int, cur_src: str, *, is_mod: bool = False, stopwords=None) -> list[str]:
     """Weak context from the same ordered localization table, never a different file."""
-    if not is_ambiguous_short_control(cur_src):
+    if not is_ambiguous_short_control(cur_src, stopwords):
         return []
-    out = []
-    for ni in range(max(0, idx - 2), min(len(en_items), idx + 3)):
-        if ni == idx:
-            continue
-        neighbor = str(en_items[ni][1][1] or '').strip()
-        if (neighbor and neighbor != cur_src and len(neighbor) <= 40
-                and neighbor not in out and is_translatable(neighbor, is_mod=is_mod)):
-            out.append(neighbor)
-    return out
+    return nearby_sources(cur_src, idx, len(en_items), lambda i: en_items[i][1][1], is_mod=is_mod)
 
 
 def menu_donors(asset, slots, catalog, source):
@@ -565,6 +559,7 @@ def main(argv=None):
     # Load kb/ + RulesEngine early so policy thresholds & P1 checks run through the single source of truth.
     active_kb = load_kb(args.kb_dir) if (args.kb_dir and args.kb_dir.is_dir()) else load_kb()
     rules_engine = RulesEngine(active_kb)
+    neighbors_at = partial(_neighbors_at, stopwords=rules_engine.prompt_stopwords)
 
     dlc_selection_cfg: dict = {}
     if not args.trust_official and not args.no_dlc_selection:
@@ -1026,7 +1021,7 @@ def main(argv=None):
                         counts['literal'] += 1
                     else:
                         german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
-                        sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord, neighbors=_neighbors_at(en_items, seq_idx, source))
+                        sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord, neighbors=neighbors_at(en_items, seq_idx, source))
                         entries_out.append([key, h, None, sid])
                         audit_force_pairs.add((pak_name, sid))
                         if fix_tags:
@@ -1047,7 +1042,7 @@ def main(argv=None):
                     counts['stock_corrected'] += 1
                 elif key in fix_keys:
                     german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
-                    sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord, neighbors=_neighbors_at(en_items, seq_idx, source))
+                    sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord, neighbors=neighbors_at(en_items, seq_idx, source))
                     entries_out.append([key, h, None, sid])
                     if m_info:
                         slot_key_modules[key] = [m_name, m_ord]
@@ -1065,7 +1060,7 @@ def main(argv=None):
                             counts['literal'] += 1
                         else:
                             german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
-                            sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord, neighbors=_neighbors_at(en_items, seq_idx, source))
+                            sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord, neighbors=neighbors_at(en_items, seq_idx, source))
                             entries_out.append([key, h, None, sid])
                             if m_info:
                                 slot_key_modules[key] = [m_name, m_ord]
@@ -1082,7 +1077,7 @@ def main(argv=None):
                                 counts['stock_p1_autohealed'] += 1
                             else:
                                 german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
-                                sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord, neighbors=_neighbors_at(en_items, seq_idx, source))
+                                sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord, neighbors=neighbors_at(en_items, seq_idx, source))
                                 entries_out.append([key, h, None, sid])
                                 audit_force_pairs.add((pak_name, sid))
                                 audit_force_meta.setdefault(f'{pak_name}::{sid}', {
@@ -1101,7 +1096,7 @@ def main(argv=None):
                     counts['literal'] += 1
                 elif is_unlocalized or args.dlc_scope == 'all-gaps' or (oz is not None and oz[0] != h):
                     german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
-                    sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord, neighbors=_neighbors_at(en_items, seq_idx, source))
+                    sid = register_string(source, 'dlc', pak_name, german, key, slot=slot, seq=seq_idx, mod=m_name, mod_ord=m_ord, neighbors=neighbors_at(en_items, seq_idx, source))
                     entries_out.append([key, h, None, sid])
                     if m_info:
                         slot_key_modules[key] = [m_name, m_ord]
@@ -1409,7 +1404,7 @@ def main(argv=None):
                         german = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
                         sid = register_string(
                             source, 'mod', mod_name, german, key, slot=slot, seq=seq_idx,
-                            neighbors=_neighbors_at(en_items, seq_idx, source, is_mod=True),
+                            neighbors=neighbors_at(en_items, seq_idx, source, is_mod=True),
                         )
                         rows.append([key, h, None, sid])
                         if bad_tags:
@@ -1533,6 +1528,7 @@ def main(argv=None):
         'vehicle_aliases': vehicle_aliases,
         'official_donors': donors,
         'schema': 2,
+        'slot_context_version': SLOT_CONTEXT_VERSION,
         'reference_v4': reference_summary,
         'dlc_selection': {
             'mode': 'trust_official' if args.trust_official else ('audit_driven' if audit_driven_mode else 'zero_trust'),
@@ -1588,6 +1584,7 @@ def main(argv=None):
         'mod_paks': len(selected_mod_paks) if include_mods else 0,
         'active_mod_paks': active_mod_names if include_mods else None,
         'stats': {
+            **input_context_coverage(strings_map),
             'unique_strings': len(strings_map),
             'dlc_strings': sum('dlc' in r['scopes'] for r in strings_map.values()),
             'mod_strings': sum('mod' in r['scopes'] for r in strings_map.values()),

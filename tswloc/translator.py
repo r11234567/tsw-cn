@@ -4,7 +4,7 @@ Layer 4 (L4): may import only L1-L3 (`kb_loader`, `text_utils`, `rules_engine`, 
 """
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 from typing import Any, Callable
 
 from .dossier import format_dossier_block, load_dossier
@@ -216,9 +216,29 @@ def run_preview(
         src = item_meta[sid]['source']
         raw = merged_acc.get(sid, '')
         zh = _restore_candidate(src, raw, saved_maps.get(sid, [])) or raw
-        zh = rules.normalize_post(restore_line_endings(src, normalize_zh_punctuation(src, zh)), item_meta[sid]['pak'], source=src)
+        zh = rules.final_translation(src, zh, item_meta[sid]['pak'])
         out.append({'sid': sid, 'pak': item_meta[sid]['pak'], 'role': item_meta[sid]['role'], 'source': src, 'zh': zh})
     return out
+
+
+def _blocked_station_fallbacks(module_groups, item_meta, resolved, stations, limit):
+    """Count each unresolved service once per scoped endpoint, before dispatch."""
+    counts = Counter()
+    names = {}
+    for ids in module_groups.values():
+        for wid in ids:
+            meta = item_meta[wid]
+            svc, loc = meta.get('service_parts'), meta.get('track_parts')
+            if wid in resolved or not (svc or loc):
+                continue
+            if meta.get('station_keys') is None:
+                places = (svc['origin'], svc['destination']) if svc else loc.get('places', ())
+                meta['station_keys'] = {name: text_sha16(f'{meta["region"]}::{name}') for name in places}
+            for name, key in meta['station_keys'].items():
+                if not stations.get(key):
+                    names[key] = name
+                    counts[key] += 1
+    return {key: {'source': names[key], 'rows': count} for key, count in counts.items() if count > limit}
 
 
 def run_stage2_translate(
@@ -229,6 +249,7 @@ def run_stage2_translate(
     storage: RunStorage,
     client: OpenAICompatClient,
     station_zh: dict[str, str] | None = None,
+    station_fallback_limit: int = 50,
     dossiers: dict[str, dict[str, Any]] | None = None,
     dossier_enabled: bool = False,
     batch_rows: int = 24,
@@ -249,6 +270,8 @@ def run_stage2_translate(
     item_meta: dict[str, dict[str, Any]] = plan.get('item_meta') or {}
     module_groups = {k: list(ids) for k, ids in (plan.get('module_groups') or {}).items()}
     match_terms_for = plan.get('match_terms_for')
+    blocked_stations = _blocked_station_fallbacks(module_groups, item_meta, resolved, st_map, station_fallback_limit)
+    deferred = 0
 
     translated_count = 0
     failed_items: list[dict[str, Any]] = []
@@ -349,12 +372,11 @@ def run_stage2_translate(
             src = meta['source']
             svc, loc = meta.get('service_parts'), meta.get('track_parts')
             if wid not in resolved and (svc or loc):
-                keys = meta.get('station_keys')
-                if keys is None:
-                    places = (svc['origin'], svc['destination']) if svc else loc.get('places', ())
-                    keys = {name: text_sha16(f'{meta["region"]}::{name}') for name in places}
-                    meta['station_keys'] = keys
+                keys = meta['station_keys']
                 deps = {sk: st_map.get(sk) or None for sk in keys.values()}
+                if not blocked_stations.keys().isdisjoint(deps):
+                    deferred += 1
+                    continue
                 meta['station_dependencies'] = deps
                 if not all(deps.values()):
                     meta.update(station_fallback=True, low_station=True)
@@ -365,7 +387,7 @@ def run_stage2_translate(
                 raw = (assemble_service(src, svc, places[svc['origin']], places[svc['destination']])
                        if svc else assemble_location_track(src, loc, places))
                 if raw:
-                    zh = rules.normalize_post(raw, meta['pak'], source=src)
+                    zh = rules.final_translation(src, raw, meta['pak'])
                     if not rules.check_p1(src, zh, stage='translate_hard') and not rules.translation_blockers(src, zh):
                         layer = 'station_assembled' if svc else 'track_assembled'
                         _commit(wid, layer, zh)
@@ -400,7 +422,7 @@ def run_stage2_translate(
             if zh is None:
                 return ['marker_restore']
             before = restore_line_endings(src, normalize_zh_punctuation(src, zh))
-            zh = rules.normalize_post(before, m['pak'], source=src)
+            zh = rules.final_translation(src, before, m['pak'])
             if not zh or not zh.strip():
                 return ['empty']
             final[wid] = (zh, before)
@@ -470,5 +492,7 @@ def run_stage2_translate(
     return {
         'translated': translated_count,
         'assembled': assembled_count,
+        'blocked_stations': blocked_stations,
+        'station_deferred': deferred,
         'failed': failed_items,
     }

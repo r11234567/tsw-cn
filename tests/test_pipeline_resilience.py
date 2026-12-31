@@ -94,14 +94,17 @@ class PipelineResilience(unittest.TestCase):
         plan = wf.run_translate(client=self.client(lambda _: ['打开乘客车门']))['plan']
         with patch.object(wf.rules, 'detect_suspicious_review_changes', side_effect=AssertionError):
             result = wf.run_review(plan, client=self.client(lambda rows: [
-                'OK' if 'old' in r else ['请开启乘客车门', '语义调整'] for r in rows]))
+                self.fail('unexpected shared judge') if 'old' in r else ['请开启乘客车门', '语义调整'] for r in rows]))
+        self.assertEqual(result['arbiter']['deferred'], 1)
+        self.assertEqual(result['arbiter']['client'], 'unconfigured')
         self.assertEqual(result['unresolved'], 1)
         self.assertTrue(wf.storage.pending_arbitrations())
         with self.assertRaises(RuntimeError):
             wf.run_pack(plan, allow_partial=True)
         resumed = TranslationWorkflow(wf.cfg)
         calls = []
-        result = resumed.run_review(client=self.client(lambda batch: calls.extend(batch) or [{'verdict': 'ACCEPT_NEW'}]))
+        result = resumed.run_review(client=self.client(lambda _: self.fail('unexpected critic request')),
+                                    arbiter_client=self.client(lambda batch: calls.extend(batch) or [{'verdict': 'ACCEPT_NEW'}]))
         self.assertEqual(result['unresolved'], 0)
         self.assertEqual(len(calls), 1)
         self.assertIn('old', calls[0])
