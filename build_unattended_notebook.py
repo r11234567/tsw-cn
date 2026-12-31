@@ -26,7 +26,7 @@ SCOPE = 'all'
 INPUT_ZIP = 'AUTO_LATEST'
 RUN_TAG = 'studio-v10-clean-Q5_K_M'
 
-# 同一 RUN_TAG 和输入包自动续跑。跨批次复用默认关闭，取消下面两行注释即可开启。
+# 同一 RUN_TAG 和输入包自动续跑。取消下面两行注释可跨批次、跨 ZIP 复用通过复检的译文。
 # import os
 # os.environ['TSW_CN_REUSE_TM'] = '1'
 REUSE_OFFICIAL_TM = None
@@ -37,7 +37,7 @@ AI_REVIEW_ENABLED = True
 AI_REVIEW_SCOPE = 'risky'
 AI_REVIEW_TIERED = True
 GEMMA_FAST_REVIEW = True
-AI_REVIEW_ARBITER_ENABLED = True
+AI_REVIEW_ARBITER_ENABLED = True  # 控制常规筛查。必审提案和已排队的裁决始终处理。
 LONG_PROSE_POLISH_ENABLED = False
 REVIEW_STAGE_PROPOSALS = True
 INCLUDE_BINARY_PATCHES = True

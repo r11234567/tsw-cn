@@ -14,7 +14,7 @@ from .llm_client import (
     OpenAICompatClient, ResponseProtocolError, StallWatchdog, aligned_response,
     run_parallel_batches,
 )
-from .planner import model_context, station_provenance
+from .planner import model_context, station_fallback_issues, tm_provenance
 from .rules_engine import RulesEngine
 from .storage import RunStorage
 from .text_utils import (
@@ -353,6 +353,9 @@ def run_review_stage(
                     pak_name=c['pak'],
                     stage_semantic=stage_proposals,
                 )
+                fallback_issues = station_fallback_issues(item_meta[wid], new_zh)
+                if fallback_issues:
+                    decision, reason = 'reject', '|'.join(fallback_issues)
                 if decision == 'allow_direct':
                     zh_final = rules.normalize_post(normalize_zh_punctuation(c['source'], new_zh.strip(' ')), c['pak'], source=c['source'])
                     if not zh_final.strip() or not is_valid_translation(c['source'], zh_final):
@@ -399,10 +402,11 @@ def run_review_stage(
     # Write ahead of review completion. A flagged direct edit remains a draft
     # until the independent arbiter commits it, including after process restart.
     flagged = rules.detect_suspicious_review_changes(change_rows) if queue_arbitration else []
-    if queue_arbitration:
-        screened = {row['tm_key'] for row in flagged}
-        flagged.extend({**row, 'flags': ['mandatory_proposal']} for row in change_rows
-                       if row['mandatory_keys'] and row['status'] == 'staged' and row['tm_key'] not in screened)
+    # Screening ordinary edits is optional. A mandatory proposal always
+    # needs a durable consumer, even with discretionary screening disabled.
+    screened = {row['tm_key'] for row in flagged}
+    flagged.extend({**row, 'flags': ['mandatory_proposal']} for row in change_rows
+                   if row['mandatory_keys'] and row['status'] == 'staged' and row['tm_key'] not in screened)
     if flagged:
         storage.update_arbitrations(pending=flagged)
         waiting = {f['tm_key'] for f in flagged}
@@ -421,7 +425,7 @@ def run_review_stage(
 
     if tm_updates:
         for row in tm_updates:
-            row.update(station_provenance(plan['item_meta'][row['wid']]))
+            row.update(tm_provenance(plan['item_meta'][row['wid']], plan.get('match_terms_for')))
         storage.append_ai_tm(tm_updates)
     if proposal_rows:
         storage.append_proposals(proposal_rows)
@@ -507,17 +511,28 @@ def run_arbiter_stage(
         ]
         raw = client.complete(prompt, json.dumps(payload, ensure_ascii=False), temperature=0.15)
         answers = aligned_response(raw, [f['wid'] for f in chunk])
-        decisions = []
+        decisions, invalid = [], []
         for f, ans in zip(chunk, answers):
-            if f['mandatory_keys'] and ans == 'OK':
-                raise ResponseProtocolError('mandatory arbitration requires an explicit decision')
-            decisions.append((f, _arbiter_verdict(ans, f['old_zh'], f['new_zh'])))
-        return decisions
+            try:
+                if f['mandatory_keys'] and ans == 'OK':
+                    raise ResponseProtocolError('mandatory arbitration requires an explicit decision')
+                decisions.append((f, _arbiter_verdict(ans, f['old_zh'], f['new_zh'])))
+            except ResponseProtocolError as exc:
+                if not f['mandatory_keys']:
+                    raise
+                invalid.append((f, str(exc)))
+        return decisions, invalid
 
-    def _persist(decisions):
+    def _persist(result):
+        decisions, invalid = result
         storage.update_arbitrations(pending=[{**f, 'decision': list(d)} for f, d in decisions])
+        for f, reason in invalid:
+            storage.append_failure_event('arbiter_verdict', reason, {'wid': f['wid']})
+            blocked.extend({'key': mk, 'wid': f['wid'], 'sid': f['sid'], 'status': 'invalid_verdict',
+                            'reason': reason} for mk in f['mandatory_keys'])
 
-    batches = run_parallel_batches(chunks, _work, max_workers=max_workers, watchdog=watchdog, on_result=_persist)
+    results = run_parallel_batches(chunks, _work, max_workers=max_workers, watchdog=watchdog, on_result=_persist)
+    batches = [decisions for decisions, _ in results]
     replay = []
     for f in flagged:
         if 'decision' in f:
@@ -541,6 +556,9 @@ def run_arbiter_stage(
                     f['source'], old_zh, target_zh, row_terms=contexts[wid].get('terms', {}),
                     pak_name=ctx, stage_semantic=stage_proposals and not f['mandatory_keys'],
                 )
+                fallback_issues = station_fallback_issues(plan['item_meta'][wid], target_zh)
+                if fallback_issues:
+                    dec, reason = 'reject', '|'.join(fallback_issues)
                 if dec == 'allow_direct' and not rules.check_p1(f['source'], target_zh, stage='pack_gate'):
                     final_zh = rules.normalize_post(normalize_zh_punctuation(f['source'], target_zh.strip(' ')), ctx, source=f['source'])
                     if not final_zh.strip() or not is_valid_translation(f['source'], final_zh):
@@ -581,10 +599,12 @@ def run_arbiter_stage(
 
     # Journal the accepted decision first. A restart between the TM and
     # completion writes can replay it without asking the model a second time.
-    storage.update_arbitrations(pending=flagged)
+    # Invalid verdicts have no decision and stay queued for the next review.
+    decided = [f for f in flagged if 'decision' in f]
+    storage.update_arbitrations(pending=decided)
     if tm_updates:
         for row in tm_updates:
-            row.update(station_provenance(plan['item_meta'][row['wid']]))
+            row.update(tm_provenance(plan['item_meta'][row['wid']], plan.get('match_terms_for')))
         storage.append_ai_tm(tm_updates)
     if proposal_rows:
         storage.append_proposals(proposal_rows)
@@ -594,7 +614,7 @@ def run_arbiter_stage(
         storage.append_review_done(review_done_sync)
     storage.merge_mandatory_audit_state(upserts=blocked, resolved_keys=resolved_keys)
     storage.write_arbiter_csv(records)
-    storage.update_arbitrations(completed=[f['tm_key'] for f in flagged])
+    storage.update_arbitrations(completed=[f['tm_key'] for f in decided])
     plan['resolved_layers'] = resolved
     plan['resolved_scoped'] = resolved_scoped
     plan['resolved_slot_scoped'] = resolved_slot_scoped
@@ -737,7 +757,7 @@ def run_polish_stage(
 
     if tm_updates:
         for row in tm_updates:
-            row.update(station_provenance(plan['item_meta'][row['wid']]))
+            row.update(tm_provenance(plan['item_meta'][row['wid']], plan.get('match_terms_for')))
         storage.append_ai_tm(tm_updates)
     if proposal_rows:
         storage.append_proposals(proposal_rows)
@@ -784,7 +804,7 @@ def run_review_and_arbiter(
         max_workers=max_workers, watchdog=watchdog,
     )
     arb = {'flagged': 0, 'accepted': 0, 'reverted': 0, 'rewritten': 0, 'staged': 0}
-    if arbiter_enabled:
+    if arbiter_enabled or storage.pending_arbitrations():
         arb = run_arbiter_stage(
             plan, kb=kb, rules=rules, storage=storage,
             client=arbiter_client or client,

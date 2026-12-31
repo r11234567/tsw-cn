@@ -5,6 +5,7 @@ Layer 3 (L3): may import only L1-L2 (`text_utils`, `kb_loader`, `rules_engine`, 
 from __future__ import annotations
 
 import csv
+import json
 import re
 from collections import Counter, defaultdict
 from pathlib import PurePosixPath
@@ -331,8 +332,55 @@ def valid_station(source: str, record: dict, rules: RulesEngine | None) -> bool:
 def station_provenance(meta: dict) -> dict:
     if 'station_dependencies' not in meta:
         return {}
-    return {key: meta[key] for key in ('station_keys', 'station_dependencies', 'station_draft')
+    return {key: meta[key] for key in ('station_keys', 'station_dependencies', 'station_draft', 'station_fallback')
             if key in meta}
+
+
+def require_station_review(meta: dict, required: dict) -> None:
+    """A provisional endpoint or a superseded editorial draft needs a fresh verdict."""
+    stem, sid = meta.get('slot_stem'), meta['sid']
+    keys = []
+    for pak in meta.get('paks') or [meta['pak']]:
+        key = f'{pak}@{stem}::{sid}' if stem else f'{pak}::{sid}'
+        keys.append(key)
+        required[key] = {'pak': pak, 'slot_stem': stem or '', 'sid': sid, 'source': meta['source'],
+                         'wid': meta['wid'], 'tm_key': meta['tm_key']}
+    meta.update(is_audit_force=True, mandatory_keys=keys)
+
+
+def station_fallback_issues(meta: dict, zh: str) -> list[str]:
+    """Apply the same constraints to provisional rows at generation, resume and release."""
+    if not meta.get('station_fallback'):
+        return []
+    issues = []
+    if any(name and name not in zh for name in meta['station_dependencies'].values()):
+        issues.append('known_station_missing')
+    service = meta.get('service_parts') or decompose_service(meta['source'])
+    if service and service['prefix'].strip() not in zh:
+        issues.append('service_prefix_missing')
+    return issues
+
+
+def tm_provenance(meta: dict, match_terms_for) -> dict:
+    """Bind imports to local translation evidence, independent of ZIP layout and unrelated terms."""
+    context = model_context(meta, match_terms_for)
+    identity = [meta.get('region'), meta.get('slot_stem'), meta.get('isolation_scope'), meta.get('is_audit_force'),
+                meta.get('context_ambiguous'), context]
+    return {**station_provenance(meta), 'role': meta.get('role'), 'mod': meta.get('module'),
+            'context_hash': text_sha16(json.dumps(identity, sort_keys=True, ensure_ascii=False))}
+
+
+def _compatible_import(record: dict, meta: dict, match_terms_for) -> bool:
+    if record.get('pak') != meta['pak'] or meta['is_audit_force'] or meta.get('stations'):
+        return False
+    if record.get('context_hash'):
+        return record['context_hash'] == tm_provenance(meta, match_terms_for)['context_hash']
+    # Pre-fingerprint checkpoints only recorded module and role for model output.
+    # Do not infer missing context for isolated controls, audited text or edits.
+    return (record.get('layer') == 'ai_llm' and record.get('role') == meta['role']
+            and record.get('mod') == meta['module'] and not meta['isolate_tm']
+            and not meta['context_ambiguous'] and not meta['references']
+            and not match_terms_for(meta['source'], meta['region'], meta['pak']))
 
 
 def model_context(meta: dict[str, Any], match_terms_for=None) -> dict[str, Any]:
@@ -349,7 +397,11 @@ def model_context(meta: dict[str, Any], match_terms_for=None) -> dict[str, Any]:
             context['terms'] = terms
     if meta.get('station_dependencies'):
         context['station_terms'] = {atom: meta['station_dependencies'][key]
-                                    for atom, key in meta['station_keys'].items()}
+                                    for atom, key in meta['station_keys'].items() if meta['station_dependencies'][key]}
+    if meta.get('station_fallback'):
+        context['region'] = region
+        context['unresolved_stations'] = [name for name, key in meta['station_keys'].items()
+                                          if not meta['station_dependencies'][key]]
     if meta.get('station_draft'):
         context['station_draft'] = meta['station_draft']
     if meta.get('module') and meta['module'] != 'default':
@@ -399,9 +451,8 @@ def build_work_plan(
     all_owners = sid_paks
     if scope != 'all' or canary_paks or pilot_paks or exclude_dlc_paks or exclude_mod_paks:
         _, all_owners, _ = _collect_selected_sids(strings, dlc_tables, mod_tables, scope='all')
-    ai_tm = storage.load_ai_tm(reuse_all_runs=reuse_all_runs)
+    ai_tm, station_tm = storage.load_tm_candidates(reuse_all_runs=reuse_all_runs)
     pending_edits = storage.pending_arbitrations()
-    station_tm = storage.load_station_tm(reuse_all_runs=reuse_all_runs)
     # Recompute dictionary locks from the current input. A saved lock is
     # not an independent human/model translation and might now be out of scope.
     station_tm = {k: v for k, v in station_tm.items() if v.get('source') != 'locked_dict'}
@@ -648,12 +699,15 @@ def build_work_plan(
                     )
                     if verified and valid_station(station, {'s': station, 'zh': verified}, rules):
                         locked_stations[station_key] = verified
-                    if station_key in locked_stations or (record and not valid_station(station, record, rules)):
+                    skip_import = record and storage.is_cross_input(record) and (
+                        is_forced or record.get('region') != region)
+                    if station_key in locked_stations or skip_import or (record and not valid_station(station, record, rules)):
                         station_tm.pop(station_key, None)
                         record = None
-                    elif record and record.get('run') != storage.run_tag:
+                    elif record and not storage.is_current_tm(record):
                         reused_stations[station_key] = {
                             'k': station_key, 's': station, 'zh': record['zh'], 'region': region, 'reused_from': record['run'],
+                            'reused_input_sha': record.get('input_sha'),
                         }
                 if record and assess_station_confidence(station, record.get('zh', ''))[0] == 'low':
                     low_station = True
@@ -718,6 +772,9 @@ def build_work_plan(
 
             # 2. Current-run AI TM (preserves critic/arbiter revisions across plan()/pack() restarts)
             tm_rec = ai_tm.get(tm_key) or (None if isolate_tm else ai_tm.get(sid))
+            cross_input = bool(tm_rec and storage.is_cross_input(tm_rec))
+            if cross_input and not _compatible_import(tm_rec, item_meta[wid], match_terms_for):
+                tm_rec = None
             if (tm_rec and tm_rec.get('layer') == 'ai_llm'
                     and (tm_rec.get('role', role_here) != role_here
                          or (tm_rec.get('pak') == pak_name and tm_rec.get('mod', module) != module))):
@@ -731,29 +788,35 @@ def build_work_plan(
                            or (stations and tm_rec.get('layer') == 'ai_tm' and tm_rec.get('reused_from'))):
                 deps = {sk: locked_stations.get(sk) or station_tm.get(sk, {}).get('zh')
                         for sk in station_keys.values()}
-                stale = (tm_rec.get('station_keys') != station_keys or not all(deps.values())
+                provisional = bool(tm_rec.get('station_fallback') and not all(deps.values())
+                                   and storage.is_current_tm(tm_rec))
+                stale = (tm_rec.get('station_keys') != station_keys or (not provisional and not all(deps.values()))
                          or tm_rec.get('station_dependencies') != deps)
                 draft = tm_rec.get('station_draft')
                 if stale and tm_rec.get('layer') in ('ai_review_direct', 'ai_review_arbiter', 'long_prose_polish'):
                     draft = tm_rec.get('zh')
                 if stale and tm_key in pending_edits:
                     draft = pending_edits[tm_key].get('new_zh') or draft
-                if draft:
+                if draft or (provisional and not stale):
                     # A human override already won above. Keep an editorial revision
                     # as evidence and require review of the newly assembled candidate.
                     is_forced = True
-                    mandatory_keys = [f'{pk}@{slot_stem_scope}::{sid}' if slot_stem_scope else f'{pk}::{sid}'
-                                      for pk in target_paks]
-                    item_meta[wid].update(station_draft=draft, is_audit_force=True, mandatory_keys=mandatory_keys)
+                    require_station_review(item_meta[wid], required_mandatory)
+                    mandatory_keys = item_meta[wid]['mandatory_keys']
+                    if draft:
+                        item_meta[wid]['station_draft'] = draft
                 if stale:
                     tm_rec = None
                 else:
                     item_meta[wid]['station_dependencies'] = deps
-            is_historical_tm = bool(tm_rec and tm_rec.get('run') != storage.run_tag)
+                    if provisional:
+                        item_meta[wid].update(station_fallback=True, low_station=True)
+            is_historical_tm = bool(tm_rec and not storage.is_current_tm(tm_rec))
             if tm_rec:
                 zh_cached = tm_rec.get('zh')
                 if (tm_rec.get('s', None if is_historical_tm else src) != src
                         or not is_valid_translation(src, zh_cached)
+                        or station_fallback_issues(item_meta[wid], zh_cached)
                         or (is_historical_tm and (force_all or any(pk.lower() in force_paks_low for pk in target_paks)))):
                     tm_rec = None
                 elif rules:
@@ -787,13 +850,18 @@ def build_work_plan(
                 _record_resolved('curated_override', cur_hit)
                 continue
 
-            # 4. Explicitly enabled historical reused AI TM
-            if tm_rec and is_historical_tm:
+            def _adopt_history():
                 cache_hits['reused'] += 1
                 reused[tm_key] = {'k': tm_key, 'sid': sid, 'wid': wid, 's': src, 'zh': zh_cached,
                                   'pak': pak_name, 'layer': tm_rec.get('layer') or 'ai_tm',
-                                  **station_provenance(item_meta[wid]), 'reused_from': tm_rec['run']}
+                                  **tm_provenance(item_meta[wid], match_terms_for), 'reused_from': tm_rec['run'],
+                                  'reused_input_sha': tm_rec.get('input_sha')}
                 _record_resolved('ai_tm', zh_cached)
+
+            # Same-input history retains reviewed revisions. Imports from a
+            # different ZIP must first yield to all current deterministic layers.
+            if tm_rec and not cross_input:
+                _adopt_history()
                 continue
 
             # 5. Exact tiered dictionary lookup (L3 > L2 > L1; ambiguous short controls only allow L3)
@@ -825,6 +893,10 @@ def build_work_plan(
             composed_form = try_compose_formation(src, dict_cache[(region, pak_name)])
             if composed_form and not is_forced:
                 _record_resolved('formation_composed', composed_form)
+                continue
+
+            if tm_rec:
+                _adopt_history()
                 continue
 
             # 8. Official memory (permanently disabled by default in v10)

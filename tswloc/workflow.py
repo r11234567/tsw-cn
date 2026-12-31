@@ -370,6 +370,7 @@ class TranslationWorkflow:
         self._adopt_reused(plan)
         self.confirmed_stubborn = False
         stall_rounds = 0
+        budget_blocked = set()
         wd = self._make_watchdog()
 
         for rnd in range(1, max(1, self.cfg.max_heal_rounds) + 1):
@@ -382,7 +383,7 @@ class TranslationWorkflow:
                 max_workers=self.active_max_workers, watchdog=wd, reuse_all_runs=self.reuse_drive_tm,
             )
             self.low_conf_stations.update(r['key'] for r in st_audit if r.get('confidence') == 'low')
-            run_stage2_translate(
+            result = run_stage2_translate(
                 plan, kb=self.kb, rules=self.rules, storage=self.storage, client=cli,
                 station_zh=self.station_zh, dossiers=self.dossiers,
                 dossier_enabled=self.cfg.dossier_enabled,
@@ -395,8 +396,11 @@ class TranslationWorkflow:
             )
             plan = self.plan()
             rem_after = self._remaining_ids(plan)
+            budget_blocked = {f['id'] for f in result['failed'] if f.get('defect') == 'context_budget_exceeded'} & rem_after
             self._log(f'round {rnd}: remaining_after={len(rem_after)}')
             if not rem_after:
+                break
+            if rem_after == budget_blocked:
                 break
             if rem_after == rem_before:
                 self.confirmed_stubborn = True
@@ -411,7 +415,13 @@ class TranslationWorkflow:
             else:
                 stall_rounds = 0
 
-        return {'plan': plan, 'remaining': len(self._remaining_ids(plan)), 'confirmed_stubborn': self.confirmed_stubborn}
+        if budget_blocked:
+            # Configuration limits are not failed model translations. Do not
+            # authorize the automatic partial-release path for these records.
+            self.confirmed_stubborn = False
+            self._log(f'context_budget_exceeded: {len(budget_blocked)}，请增加 context_tokens 后续跑')
+        return {'plan': plan, 'remaining': len(self._remaining_ids(plan)), 'confirmed_stubborn': self.confirmed_stubborn,
+                'budget_blocked': sorted(budget_blocked)}
 
     def run_review(
         self,
@@ -629,6 +639,7 @@ class TranslationWorkflow:
                 on_recover(action, reason)
 
         try:
+            budget_blocked = []
             if review_only:
                 plan = self.plan()
                 self.confirmed_stubborn = False
@@ -649,6 +660,7 @@ class TranslationWorkflow:
                     on_recover=_notify_recover,
                 )
                 plan = tr['plan']
+                budget_blocked = tr.get('budget_blocked', [])
 
             _ensure('review', slots_state['review'])
             rev = self._run_with_recovery(
@@ -660,7 +672,7 @@ class TranslationWorkflow:
 
             # Post-review heal: explicitly switch back to translate model, then re-switch to review model
             rem_final = len(self._remaining_ids(plan))
-            if rem_final > 0 and not self.confirmed_stubborn and not review_only:
+            if rem_final > len(budget_blocked) and not self.confirmed_stubborn and not review_only:
                 self._log(f'post_review_heal remaining={rem_final}')
                 _ensure('translate', slots_state['translate'])
                 tr2 = self._run_with_recovery(
@@ -670,6 +682,7 @@ class TranslationWorkflow:
                     on_recover=_notify_recover,
                 )
                 plan = tr2['plan']
+                budget_blocked = tr2.get('budget_blocked', [])
                 _ensure('review', slots_state['review'])
                 rev = self._run_with_recovery(
                     'post_review_recheck', 'review', lambda: self.run_review(plan, client=self.review_client),
@@ -680,6 +693,11 @@ class TranslationWorkflow:
                 rem_final = len(self._remaining_ids(plan))
 
             if not self.cfg.allow_partial:
+                if budget_blocked:
+                    raise RuntimeError(
+                        f'仍有 {len(budget_blocked)} 条原文超过上下文预算，已保存其他进度。'
+                        f'请增加模型上下文及 context_tokens 后续跑。示例 {budget_blocked[:3]}'
+                    )
                 self.storage.verify_mandatory_audit_gate(require_file=True)
             allow_partial = bool(self.cfg.allow_partial or (
                 self.confirmed_stubborn and 0 < rem_final <= self.cfg.stubborn_fallback_max

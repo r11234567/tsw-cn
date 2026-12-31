@@ -180,17 +180,30 @@ class RunStorage:
     def _matches_input_sha(self, rec: dict[str, Any]) -> bool:
         return str(rec.get('input_sha') or '') == self.input_sha
 
-    def _filter_run(self, rows: list[dict[str, Any]], *, reuse_all_runs: bool = False,
-                    station: bool = False) -> list[dict[str, Any]]:
-        current, history = [], []
-        for row in rows:
-            if self._matches_input_sha(row) and row.get('run') == self.run_tag:
+    def is_current_tm(self, rec: dict[str, Any]) -> bool:
+        return rec.get('run') == self.run_tag and self._matches_input_sha(rec)
+
+    def is_cross_input(self, rec: dict[str, Any]) -> bool:
+        return bool(rec.get('input_sha')) and not self._matches_input_sha(rec)
+
+    def _tm_index(self, path: Path, *, reuse_all_runs: bool, include_imports: bool = False) -> dict[str, dict]:
+        """Raw cross-input candidates are only for planner admission, never replay or release."""
+        current, history, imports = [], [], []
+        for row in self._read_jsonl_safe(path):
+            if self.is_current_tm(row):
                 current.append(row)
-            elif reuse_all_runs and row.get('run') and row.get('run') != self.run_tag:
-                if self._matches_input_sha(row) or (station and not row.get('input_sha') and row.get('s')):
+            elif reuse_all_runs and row.get('run'):
+                legacy_station = (path == self.station_tm_path and row['run'] != self.run_tag
+                                  and not row.get('input_sha') and row.get('s'))
+                if self._matches_input_sha(row) or legacy_station:
                     history.append(row)
-        # Last write wins within a batch. Current edits always outrank imports.
-        return history + current
+                elif include_imports and self.input_sha and row.get('input_sha') and row.get('s'):
+                    imports.append(row)
+        return {str(r['k']): r for group in (imports, history, current) for r in group if r.get('k')}
+
+    def load_tm_candidates(self, *, reuse_all_runs: bool) -> tuple[dict, dict]:
+        return (self._tm_index(self.ai_tm_path, reuse_all_runs=reuse_all_runs, include_imports=True),
+                self._tm_index(self.station_tm_path, reuse_all_runs=reuse_all_runs, include_imports=True))
 
     def _filter_done(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return [
@@ -257,12 +270,7 @@ class RunStorage:
 
     # --- Translation Memory ---
     def load_ai_tm(self, *, reuse_all_runs: bool = False) -> dict[str, dict[str, Any]]:
-        out: dict[str, dict[str, Any]] = {}
-        for rec in self._filter_run(self._read_jsonl_safe(self.ai_tm_path), reuse_all_runs=reuse_all_runs):
-            k = str(rec.get('k') or '')
-            if k:
-                out[k] = rec
-        return out
+        return self._tm_index(self.ai_tm_path, reuse_all_runs=reuse_all_runs)
 
     def append_ai_tm(self, rows: list[dict[str, Any]]) -> None:
         tagged = [
@@ -278,12 +286,7 @@ class RunStorage:
 
     # --- Station Cache ---
     def load_station_tm(self, *, reuse_all_runs: bool = False) -> dict[str, dict[str, Any]]:
-        out: dict[str, dict[str, Any]] = {}
-        for rec in self._filter_run(self._read_jsonl_safe(self.station_tm_path), reuse_all_runs=reuse_all_runs, station=True):
-            k = str(rec.get('k') or '')
-            if k:
-                out[k] = rec
-        return out
+        return self._tm_index(self.station_tm_path, reuse_all_runs=reuse_all_runs)
 
     def append_station_tm(self, rows: list[dict[str, Any]]) -> None:
         tagged = [

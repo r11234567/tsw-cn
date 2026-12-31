@@ -4,14 +4,15 @@ Layer 4 (L4): may import only L1-L3 (`kb_loader`, `text_utils`, `rules_engine`, 
 """
 from __future__ import annotations
 
-import json
 from collections import deque
 from typing import Any, Callable
 
 from .dossier import format_dossier_block, load_dossier
 from .kb_loader import KnowledgeBase
-from .planner import model_context, station_provenance, valid_station
-from .llm_client import OpenAICompatClient, StallWatchdog, run_parallel_batches, translate_with_bisect
+from .planner import (model_context, require_station_review, station_fallback_issues,
+                      station_provenance, tm_provenance, valid_station)
+from .llm_client import (OpenAICompatClient, StallWatchdog, TranslationBudget, estimate_tokens,
+                         run_parallel_batches, translate_with_bisect)
 from .rules_engine import RulesEngine
 from .storage import RunStorage
 from .text_utils import (
@@ -92,6 +93,8 @@ def run_stage1_stations(
 
         def _val(row: dict[str, Any], zh: str) -> list[str]:
             src = row['src']
+            if 'examples' in row and any(c.isdigit() and c not in src for c in zh):
+                return ['station_copied_number']
             for candidate in (zh, rules.normalize_post(zh.strip(), source=src)):
                 if not valid_station(src, {'s': src, 'zh': candidate}, rules):
                     return rules.hard_rejection_reasons(src, candidate, mode='station') or ['invalid_station']
@@ -129,6 +132,25 @@ def run_stage1_stations(
             storage.append_station_tm(to_save)
 
         run_parallel_batches(chunks, _work, max_workers=max_workers, watchdog=watchdog, on_result=_persist)
+
+        # Retry each missing atom with concrete route examples before expanding
+        # a single station failure into potentially thousands of full rows.
+        missing = set(queue).difference(station_zh)
+        if missing:
+            examples = {sk: [] for sk in missing}
+            for meta in plan.get('item_meta', {}).values():
+                for sk in meta.get('station_keys', {}).values():
+                    if sk in examples and len(examples[sk]) < 3:
+                        examples[sk].append(meta['source'])
+
+            def _rescue(sk):
+                row = {'id': sk, 'src': station_texts[sk], 'region': station_regions.get(sk, 'global'),
+                       'paks': station_owners.get(sk, [])[:4], 'examples': examples[sk]}
+                prompt = sys_prompt + '\nexamples 是包含该地点的班次或股道原文。仅返回 src 地点的中文名，勿复制班次或编号。'
+                return translate_with_bisect(client, prompt, [row], validator=_val, max_depth=0)
+
+            run_parallel_batches([sk for sk in queue if examples.get(sk)], _rescue,
+                                 max_workers=max_workers, watchdog=watchdog, on_result=_persist)
 
     for sk, src in sorted(station_texts.items()):
         zh = station_zh.get(sk, '')
@@ -249,6 +271,7 @@ def run_stage2_translate(
         for ids in module_groups.values():
             ids.sort(key=lambda w: (item_meta[w].get('seq') or 0, w))
     caps = {'cab_ui': 24, 'timetable': 24, 'objective': 12, 'dialogue': 10, 'lore': 6, 'general': 16}
+    budget = TranslationBudget(context_tokens, max_batch_chars, token_counter or estimate_tokens)
 
     def _safe_history(wid, zh, terms):
         m = item_meta[wid]
@@ -260,6 +283,7 @@ def run_stage2_translate(
     def _stream(groups, dossier_block):
         for role, ids in groups.items():
             prompt = kb.render_role_system_prompt(role, dossier_block=dossier_block)
+            base_prompt = kb.render_role_system_prompt(role) if dossier_block else prompt
             history = deque(maxlen=max(0, rolling_window))
             cap = min(max(1, batch_rows), caps.get(role, 16))
             pos = 0
@@ -289,36 +313,20 @@ def run_stage2_translate(
                     row = {'id': wid, 'src': masked, **model_context(meta, match_terms_for)}
                     if history and not batch and not meta.get('context_ambiguous'):
                         row['recent_module_translations'] = list(history)
-                    if not fits_request(prompt, batch + [row]):
+                    if not budget.fits(prompt, batch + [row]):
                         if batch:
                             break
-                        row.pop('recent_module_translations', None)
-                        # A single indivisible source may exceed the soft character
-                        # cap. Never truncate protected text to make it fit.
-                        if not fits_request(prompt, [row], single=True):
-                            raise ValueError(f'Stage 2 context budget exceeded for {wid}')
+                        # Isolate long rows. The client budgets singletons including retry evidence.
+                        limit = 1
                     maps[wid] = saved
                     batch.append(row)
                     pos += 1
                 if batch:
-                    yield prompt, batch, maps
+                    yield prompt, base_prompt, batch, maps
                     for row in batch:
                         wid = row['id']
                         if wid in accepted_context:
                             history.append({'src': item_meta[wid]['source'][:120], 'zh': resolved[wid][1][:120]})
-
-    def fits_request(prompt, rows, single=False):
-        body = json.dumps(rows, ensure_ascii=False)
-        if not single and max_batch_chars > 0 and len(body) > max_batch_chars:
-            return False
-        # UTF-8 bytes are a conservative fallback for byte-level tokenizers.
-        count = token_counter or (lambda s: len(s.encode('utf-8')))
-        reserve = 2048
-        if not single:
-            estimate = sum(32 + len(str(r['id'])) + len(r['src']) for r in rows)
-            if estimate > reserve:
-                return False
-        return count(prompt) + count(body) + reserve + 256 <= context_tokens
 
     def _commit(wid, layer, zh):
         meta = item_meta[wid]
@@ -346,12 +354,13 @@ def run_stage2_translate(
                     places = (svc['origin'], svc['destination']) if svc else loc.get('places', ())
                     keys = {name: text_sha16(f'{meta["region"]}::{name}') for name in places}
                     meta['station_keys'] = keys
-                if not all(st_map.get(sk) for sk in keys.values()):
-                    # A failed station must remain retryable. A free-form LLM
-                    # translation would otherwise detach it from its endpoints.
-                    failed_items.append({'id': wid, 'defect': 'missing_station'})
+                deps = {sk: st_map.get(sk) or None for sk in keys.values()}
+                meta['station_dependencies'] = deps
+                if not all(deps.values()):
+                    meta.update(station_fallback=True, low_station=True)
+                    require_station_review(meta, plan.setdefault('required_mandatory', {}))
+                    groups.setdefault(meta['role'], []).append(wid)
                     continue
-                meta['station_dependencies'] = {sk: st_map[sk] for sk in keys.values()}
                 places = {name: st_map[sk] for name, sk in keys.items()}
                 raw = (assemble_service(src, svc, places[svc['origin']], places[svc['destination']])
                        if svc else assemble_location_track(src, loc, places))
@@ -377,7 +386,7 @@ def run_stage2_translate(
         streams.append(_stream(groups, block))
 
     def _run_batch(job):
-        stream, (prompt, batch, maps) = job
+        stream, (prompt, base_prompt, batch, maps) = job
         retried = set()
         final = {}
 
@@ -396,10 +405,12 @@ def run_stage2_translate(
                 return ['empty']
             final[wid] = (zh, before)
             bad = rules.translation_blockers(src, zh, row.get('terms'))
+            bad.extend(station_fallback_issues(m, zh))
             bad.extend(h.rule_id for h in rules.check_p1(src, zh, stage='translate_hard'))
             return list(dict.fromkeys(bad))
 
-        accepted, failed = translate_with_bisect(client, prompt, batch, validator=validate)
+        accepted, failed = translate_with_bisect(client, prompt, batch, validator=validate,
+                                                 budget=budget, base_prompt=base_prompt)
         saved, trusted = [], []
         for row in batch:
             wid = row['id']
@@ -408,8 +419,7 @@ def run_stage2_translate(
             m = item_meta[wid]
             zh, before = final[wid]
             record = {'k': m['tm_key'], 'sid': m.get('sid', wid), 'wid': wid, 's': m['source'],
-                      'zh': zh, 'layer': 'ai_llm', 'pak': m['pak'], 'role': m['role'], 'mod': m['module'],
-                      **station_provenance(m)}
+                      'zh': zh, 'layer': 'ai_llm', 'pak': m['pak'], **tm_provenance(m, match_terms_for)}
             if before != zh:
                 record['before_normalize'] = before
             saved.append(record)

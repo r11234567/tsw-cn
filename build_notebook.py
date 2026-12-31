@@ -97,7 +97,7 @@ INPUT_ZIP = 'AUTO_LATEST'      # 'AUTO_LATEST' 或具体文件名，如 'TSW7-Fu
 RUN_TAG = 'studio-v10-clean-Q5_K_M'
 
 # --- 缓存隔离与策略（None 表示严格继承输入包内嵌 kb/policies/dlc_selection.json） ---
-# 同一 RUN_TAG 和输入包自动续跑。跨批次复用默认关闭，取消下面两行注释即可开启。
+# 同一 RUN_TAG 和输入包自动续跑。取消下面两行注释可跨批次、跨 ZIP 复用通过复检的译文。
 # import os
 # os.environ['TSW_CN_REUSE_TM'] = '1'
 REUSE_OFFICIAL_TM = None
@@ -121,7 +121,7 @@ AI_REVIEW_ENABLED = True
 AI_REVIEW_SCOPE = 'risky'      # 'risky' | 'prose' | 'all'
 AI_REVIEW_TIERED = True
 GEMMA_FAST_REVIEW = True
-AI_REVIEW_ARBITER_ENABLED = True
+AI_REVIEW_ARBITER_ENABLED = True  # 控制常规筛查。必审提案和已排队的裁决始终处理。
 LONG_PROSE_POLISH_ENABLED = False
 REVIEW_STAGE_PROPOSALS = True
 DOSSIER_ENABLED = False

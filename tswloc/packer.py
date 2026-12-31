@@ -20,7 +20,7 @@ from typing import Any, Callable
 import requests
 
 from .locres import build_locmeta_bytes, read as read_locres, save as save_locres
-from .planner import valid_station
+from .planner import station_fallback_issues, valid_station
 from .rules_engine import RulesEngine
 from .storage import RunStorage, can_prune_stale
 from .text_utils import HAN, check_table_term_consistency, is_translatable, normalize_zh_punctuation, text_sha16
@@ -233,13 +233,21 @@ def pack_and_archive(
                 if resolved[wid][0] in ('station_assembled', 'track_assembled') and meta.get('station_keys'):
                     raise RuntimeError(f'Missing station dependencies: {wid}')
                 continue
+            # A full-row fallback is valid only while exactly those stations
+            # are still absent and its mandatory verdict covers the final text.
+            provisional = (meta.get('station_fallback') and meta.get('mandatory_keys')
+                           and all(k in expected_mandatory for k in meta['mandatory_keys']))
+            issues = station_fallback_issues(meta, resolved[wid][1])
+            if issues:
+                raise RuntimeError(f'Invalid station fallback: {wid} / {issues}')
             for name, sk in meta['station_keys'].items():
                 if sk not in checked:
                     rec = stations.get(sk, {})
                     checked[sk] = locks.get(sk) or (
                         rec['zh'] if rec.get('source') != 'locked_dict' and valid_station(name, rec, rules) else None
                     )
-                if not checked[sk] or meta['station_dependencies'].get(sk) != checked[sk]:
+                if (sk not in meta['station_dependencies'] or meta['station_dependencies'][sk] != checked[sk]
+                        or (not checked[sk] and not provisional)):
                     raise RuntimeError(f'Stale station dependency: {wid} / {name}，请重新运行翻译以更新拼装结果')
         pending = storage.pending_arbitrations()
         waiting = [wid for wid, meta in plan['item_meta'].items() if meta['tm_key'] in pending]

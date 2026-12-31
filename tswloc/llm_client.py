@@ -18,6 +18,7 @@ import tempfile
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
+from dataclasses import dataclass
 from importlib.util import find_spec
 from pathlib import Path
 from typing import Any, Callable
@@ -309,6 +310,50 @@ def aligned_response(raw: str, ids: list[str]) -> list[Any]:
     return [by_id[key] for key in expected]
 
 
+DEFAULT_OUTPUT_TOKENS = 2048
+
+
+def estimate_tokens(text: str) -> int:
+    """Heuristic for backends without a tokenizer. Budget extra for JSON and identifiers."""
+    ascii_count = len(text) if text.isascii() else sum(c.isascii() for c in text)
+    return (ascii_count + 1) // 2 + 2 * (len(text) - ascii_count)
+
+
+@dataclass(frozen=True)
+class TranslationBudget:
+    context_tokens: int
+    max_batch_chars: int
+    count: Callable[[str], int] = estimate_tokens
+    output_tokens: int = DEFAULT_OUTPUT_TOKENS
+    template_margin: int = 256
+
+    def fits(self, prompt: str, rows: list[dict], *, single: bool = False) -> bool:
+        body = json.dumps(rows, ensure_ascii=False)
+        if not single:
+            if self.max_batch_chars > 0 and len(body) > self.max_batch_chars:
+                return False
+            if sum(32 + len(str(r['id'])) + len(r['src']) for r in rows) > self.output_tokens:
+                return False
+        return self.count(prompt) + self.count(body) + self.output_tokens + self.template_margin <= self.context_tokens
+
+    @staticmethod
+    def variants(prompt: str, base_prompt: str, row: dict):
+        """Relax only the batch size and optional evidence, never source or terminology."""
+        yield prompt, row
+        for field in ('recent_module_translations', 'neighbors', 'prev_bad'):
+            if field in row:
+                row = {k: v for k, v in row.items() if k != field}
+                yield prompt, row
+        if prompt != base_prompt:
+            yield base_prompt, row
+        if 'ref' in row:
+            yield base_prompt, {k: v for k, v in row.items() if k not in ('ref', 'ref_scope')}
+
+    def fit_single(self, prompt: str, base_prompt: str, row: dict) -> tuple[str, dict] | None:
+        return next(((p, r) for p, r in self.variants(prompt, base_prompt, row)
+                     if self.fits(p, [r], single=True)), None)
+
+
 class OpenAICompatClient:
     """Lightweight OpenAI-compatible client (supports mock transport and CommercialClient wrapping)."""
 
@@ -335,7 +380,7 @@ class OpenAICompatClient:
         user_content: str,
         *,
         temperature: float = 0.2,
-        max_tokens: int = 2048,
+        max_tokens: int = DEFAULT_OUTPUT_TOKENS,
         extra: dict[str, Any] | None = None,
     ) -> str:
         if self._transport is not None:
@@ -660,6 +705,8 @@ def translate_with_bisect(
     rows: list[dict[str, Any]],
     *,
     validator: Callable[[dict[str, Any], str], list[str]] | None = None,
+    budget: TranslationBudget | None = None,
+    base_prompt: str = '',
     max_depth: int = 3,
     _depth: int = 0,
     _retry_hint: str = '',
@@ -671,16 +718,37 @@ def translate_with_bisect(
         return accepted, failed
 
     payload_rows = [{**rows[0], 'retry_hint': _retry_hint}] if (len(rows) == 1 and _retry_hint) else rows
+    if budget and len(payload_rows) == 1:
+        fitted = budget.fit_single(system_prompt, base_prompt or system_prompt, payload_rows[0])
+        if fitted is None:
+            return {}, [{'id': rows[0]['id'], 'defect': 'context_budget_exceeded'}]
+        system_prompt, row = fitted
+        payload_rows = [row]
     try:
         outputs = client.translate_batch(system_prompt, payload_rows)
-    except ResponseProtocolError:
-        # A mismatched multi-row response can be retried in smaller groups.
-        # A single bad protocol response is never a stubborn translation.
-        if len(rows) <= 1 or _depth >= max_depth or getattr(client, '_commercial', None) is not None:
+    except (ResponseProtocolError, requests.HTTPError) as exc:
+        if getattr(client, '_commercial', None) is not None:
+            raise
+        if isinstance(exc, requests.HTTPError):
+            # A backend tokenizer may disagree with the estimate. Only retry
+            # explicit size errors, never authentication, server or schema failures.
+            resp = exc.response
+            if (not budget or resp is None or resp.status_code not in (400, 413)
+                    or not re.search(r'context[_ ](?:size|length|window)|exceed_context|too many tokens', resp.text, re.I)):
+                raise
+            if len(rows) == 1:
+                minimal_prompt, minimal_row = list(budget.variants(system_prompt, base_prompt or system_prompt,
+                                                                  payload_rows[0]))[-1]
+                if (minimal_prompt, minimal_row) == (system_prompt, payload_rows[0]):
+                    return {}, [{'id': rows[0]['id'], 'defect': 'context_budget_exceeded'}]
+                return translate_with_bisect(client, minimal_prompt, [minimal_row], validator=validator,
+                                             max_depth=max_depth, _depth=_depth, budget=budget)
+        elif len(rows) <= 1 or _depth >= max_depth:
             raise
         mid = len(rows) // 2
-        a1, f1 = translate_with_bisect(client, system_prompt, rows[:mid], validator=validator, max_depth=max_depth, _depth=_depth + 1)
-        a2, f2 = translate_with_bisect(client, system_prompt, rows[mid:], validator=validator, max_depth=max_depth, _depth=_depth + 1)
+        options = dict(validator=validator, max_depth=max_depth, _depth=_depth + 1, budget=budget, base_prompt=base_prompt)
+        a1, f1 = translate_with_bisect(client, system_prompt, rows[:mid], **options)
+        a2, f2 = translate_with_bisect(client, system_prompt, rows[mid:], **options)
         return {**a1, **a2}, f1 + f2
 
     bad_rows: list[tuple[dict[str, Any], str, str]] = []
@@ -697,7 +765,7 @@ def translate_with_bisect(
             a_r, f_r = translate_with_bisect(
                 client, system_prompt, [retry_row],
                 validator=validator, max_depth=max_depth,
-                _depth=_depth + 1, _retry_hint=defect,
+                _depth=_depth + 1, _retry_hint=defect, budget=budget, base_prompt=base_prompt,
             )
             accepted.update(a_r)
             failed.extend(f_r)
