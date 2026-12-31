@@ -40,6 +40,7 @@ GEMMA_FAST_REVIEW = True
 AI_REVIEW_ARBITER_ENABLED = True  # 控制常规筛查。必审提案和已排队的裁决始终处理。
 LONG_PROSE_POLISH_ENABLED = False
 REVIEW_STAGE_PROPOSALS = True
+MAX_BATCH_CHARS = 3800  # 初译与审校共用的多条请求 JSON 字符上限
 INCLUDE_BINARY_PATCHES = True
 MERGE_PREVIOUS_MODS = True
 STRICT_P1_GATE = True
@@ -107,6 +108,7 @@ CFG = WorkflowConfig(
     stubborn_fallback_max=UNATTENDED_STUBBORN_FALLBACK_MAX,
     max_workers=_FORCED_SLOTS,
     context_tokens=GPU_PROFILE['ctx_per_slot'],
+    max_batch_chars=MAX_BATCH_CHARS,
     review_max_workers=GPU_PROFILE['review_slots'],
     release_prefix=UNATTENDED_RELEASE_PREFIX,
 )

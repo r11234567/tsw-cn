@@ -23,7 +23,8 @@ from zipfile import BadZipFile, ZipFile
 
 from .dossier import build_dossier, format_dossier_block, load_dossier
 from .kb_loader import KnowledgeBase, load_kb
-from .llm_client import OpenAICompatClient, StallWatchdog, capture_gpu_snapshot, decide_recovery_action, is_budget_stop_error
+from .llm_client import (OpenAICompatClient, StallWatchdog, TranslationBudget, capture_gpu_snapshot,
+                         decide_recovery_action, estimate_tokens, is_budget_stop_error)
 from .packer import pack_and_archive
 from .planner import build_work_plan
 from .reviewer import run_review_and_arbiter
@@ -460,6 +461,8 @@ class TranslationWorkflow:
             arbiter_enabled=self.cfg.arbiter_enabled,
             polish_enabled=self.cfg.polish_enabled,
             stage_proposals=self.cfg.stage_proposals,
+            budget=TranslationBudget(self.cfg.context_tokens, self.cfg.max_batch_chars,
+                                     self.cfg.token_counter or estimate_tokens),
             batch_rows=self.cfg.review_batch_rows,
             arbiter_batch_rows=self.cfg.arbiter_batch_rows,
             polish_batch_rows=self.cfg.polish_batch_rows,

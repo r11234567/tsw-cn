@@ -319,6 +319,15 @@ def estimate_tokens(text: str) -> int:
     return (ascii_count + 1) // 2 + 2 * (len(text) - ascii_count)
 
 
+def is_context_overflow(exc: requests.HTTPError) -> bool:
+    """Only split size failures. Other 400s can indicate a broken request schema."""
+    resp = exc.response
+    return resp is not None and (resp.status_code == 413 or (
+        resp.status_code == 400 and bool(re.search(
+            r'context[_ ](?:size|length|window)|exceed_context|too many tokens|prompt is too long',
+            resp.text, re.I))))
+
+
 @dataclass(frozen=True)
 class TranslationBudget:
     context_tokens: int
@@ -332,7 +341,9 @@ class TranslationBudget:
         if not single:
             if self.max_batch_chars > 0 and len(body) > self.max_batch_chars:
                 return False
-            if sum(32 + len(str(r['id'])) + len(r['src']) for r in rows) > self.output_tokens:
+            # Editors may return a full rewrite of the current or original draft.
+            if sum(32 + len(str(r['id'])) + max(len(r['src']), len(r.get('cur', '')), len(r.get('old', '')))
+                   for r in rows) > self.output_tokens:
                 return False
         return self.count(prompt) + self.count(body) + self.output_tokens + self.template_margin <= self.context_tokens
 
@@ -347,11 +358,21 @@ class TranslationBudget:
         if prompt != base_prompt:
             yield base_prompt, row
         if 'ref' in row:
-            yield base_prompt, {k: v for k, v in row.items() if k not in ('ref', 'ref_scope')}
+            row = {k: v for k, v in row.items() if k not in ('ref', 'ref_scope')}
+            yield base_prompt, row
+        if 'prev_note' in row:
+            yield base_prompt, {k: v for k, v in row.items() if k != 'prev_note'}
 
     def fit_single(self, prompt: str, base_prompt: str, row: dict) -> tuple[str, dict] | None:
         return next(((p, r) for p, r in self.variants(prompt, base_prompt, row)
                      if self.fits(p, [r], single=True)), None)
+
+    def after_overflow(self, prompt: str, base_prompt: str, row: dict) -> tuple[str, dict] | None:
+        """One last single-row request without optional context, never repeat a rejected payload."""
+        lean_prompt, lean_row = list(self.variants(prompt, base_prompt, row))[-1]
+        if (lean_prompt, lean_row) != (prompt, row) and self.fits(lean_prompt, [lean_row], single=True):
+            return lean_prompt, lean_row
+        return None
 
 
 class OpenAICompatClient:
@@ -732,15 +753,13 @@ def translate_with_bisect(
         if isinstance(exc, requests.HTTPError):
             # A backend tokenizer may disagree with the estimate. Only retry
             # explicit size errors, never authentication, server or schema failures.
-            resp = exc.response
-            if (not budget or resp is None or resp.status_code not in (400, 413)
-                    or not re.search(r'context[_ ](?:size|length|window)|exceed_context|too many tokens', resp.text, re.I)):
+            if not budget or not is_context_overflow(exc):
                 raise
             if len(rows) == 1:
-                minimal_prompt, minimal_row = list(budget.variants(system_prompt, base_prompt or system_prompt,
-                                                                  payload_rows[0]))[-1]
-                if (minimal_prompt, minimal_row) == (system_prompt, payload_rows[0]):
+                minimal = budget.after_overflow(system_prompt, base_prompt or system_prompt, payload_rows[0])
+                if minimal is None:
                     return {}, [{'id': rows[0]['id'], 'defect': 'context_budget_exceeded'}]
+                minimal_prompt, minimal_row = minimal
                 return translate_with_bisect(client, minimal_prompt, [minimal_row], validator=validator,
                                              max_depth=max_depth, _depth=_depth, budget=budget)
         elif len(rows) <= 1 or _depth >= max_depth:

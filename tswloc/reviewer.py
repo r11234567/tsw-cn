@@ -7,12 +7,14 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from typing import Any
+from typing import Any, Callable
+
+import requests
 
 from .kb_loader import KnowledgeBase
 from .llm_client import (
     OpenAICompatClient, ResponseProtocolError, StallWatchdog, aligned_response,
-    run_parallel_batches,
+    TranslationBudget, is_context_overflow, run_parallel_batches,
 )
 from .planner import model_context, station_fallback_issues, tm_provenance
 from .rules_engine import RulesEngine
@@ -27,19 +29,80 @@ from .text_utils import (
 )
 
 
-def _editor_batches(plan: dict[str, Any], items: list[dict], size: int, prompt: str):
-    """Share a verified system block only among rows from its package."""
+_DEFAULT_BUDGET = TranslationBudget(8192, 3800)
+
+
+def _editor_batches(plan, items, size, prompt, budget, make_row):
+    """Measure the actual wire rows, including the per-package system block."""
     blocks = plan.get('review_dossiers', {})
     groups: dict[str, list[dict]] = {}
     for item in items:
         pak = plan['item_meta'][item['wid']]['pak']
         groups.setdefault(blocks.get(pak, ''), []).append(item)
     size = max(1, size)
-    batches = []
     for block, group in groups.items():
         system = prompt + '\n\n' + block if block else prompt
-        batches.extend((system, group[i:i + size]) for i in range(0, len(group), size))
-    return batches
+        chunk, payload = [], []
+        for item in group:
+            row = make_row(item)
+            if chunk and (len(chunk) >= size or not budget.fits(system, payload + [row])):
+                yield system, chunk, payload
+                chunk, payload = [], []
+            chunk.append(item)
+            payload.append(row)
+        if chunk:
+            yield system, chunk, payload
+
+
+def _run_editor_batches(plan, items, size, prompt, *, budget: TranslationBudget,
+                        make_row: Callable, execute: Callable, persist: Callable,
+                        stage: str, storage: RunStorage, client: OpenAICompatClient,
+                        max_workers: int, watchdog: StallWatchdog | None):
+    """Split on confirmed overflow only. Persist each parsed child on the coordinator."""
+    jobs = list(_editor_batches(plan, items, size, prompt, budget, make_row))
+    skipped = []
+
+    def work(job):
+        system, chunk, payload = job
+        if len(chunk) == 1:
+            fitted = budget.fit_single(system, prompt, payload[0])
+            if fitted is None:
+                return job, None
+            system, row = fitted
+            payload = [row]
+        try:
+            return job, execute(system, chunk, payload)
+        except requests.HTTPError as exc:
+            if getattr(client, '_commercial', None) is not None or not is_context_overflow(exc):
+                raise
+            return (system, chunk, payload), None
+
+    def on_result(pair):
+        (system, chunk, payload), result = pair
+        if result is not None:
+            persist(result)
+            return
+        # The same live-list scheduler as Stage 2. No worker mutates the queue
+        # or writes a checkpoint after an interrupt or watchdog timeout.
+        if len(chunk) > 1:
+            mid = len(chunk) // 2
+            jobs.extend(((system, chunk[:mid], payload[:mid]), (system, chunk[mid:], payload[mid:])))
+            return
+        minimal = budget.after_overflow(system, prompt, payload[0])
+        if minimal is not None:
+            lean_prompt, lean_row = minimal
+            jobs.append((lean_prompt, chunk, [lean_row]))
+            return
+        skipped.append(chunk[0])
+        storage.append_failure_event(stage, 'context_budget_exceeded', {'wid': chunk[0]['wid']})
+
+    pairs = run_parallel_batches(jobs, work, max_workers=max_workers, watchdog=watchdog, on_result=on_result)
+    return [result for _, result in pairs if result is not None], skipped
+
+
+def _budget_failures(skipped):
+    return [{'key': key, 'wid': item['wid'], 'sid': item['sid'], 'status': 'context_budget_exceeded'}
+            for item in skipped for key in item['mandatory_keys']]
 
 
 class _ReviewCheckpoint:
@@ -255,6 +318,7 @@ def run_review_stage(
     fast_review: bool = True,
     stage_proposals: bool = True,
     batch_rows: int = 10,
+    budget: TranslationBudget = _DEFAULT_BUDGET,
     queue_arbitration: bool = False,
     tier1_min_chars: int = 80,
     tier1_min_words: int = 12,
@@ -297,19 +361,17 @@ def run_review_stage(
     tm_updates: list[dict[str, Any]] = []
 
     replies = _ReviewCheckpoint(storage, 'critic', client)
+    budget_blocked = []
     for tier_name, prompt_name, tier_items in batches_by_tier:
         if not tier_items:
             continue
         sys_prompt = kb.render_prompt(prompt_name)
-        chunks = _editor_batches(plan, tier_items, batch_rows, sys_prompt)
 
-        def _work(batch):
-            prompt, chunk = batch
-            req_payload = [
-                {'id': c['wid'], 'src': c['source'], 'cur': c['zh'], 'reasons': c['reasons'],
-                 'hint': c['hint'], **c['context']}
-                for c in chunk
-            ]
+        def _row(c):
+            return {'id': c['wid'], 'src': c['source'], 'cur': c['zh'], 'reasons': c['reasons'],
+                    'hint': c['hint'], **c['context']}
+
+        def _work(prompt, chunk, req_payload):
             raw, checkpoint = replies.request(prompt, req_payload, 0.2)
             try:
                 return chunk, _parse_review_response(raw, chunk), None, checkpoint
@@ -321,9 +383,13 @@ def run_review_stage(
                     raise ResponseProtocolError(str(exc)) from exc
                 return chunk, None, exc, None
 
-        for chunk, parsed_map, exc, _ in run_parallel_batches(
-            chunks, _work, max_workers=max_workers, watchdog=watchdog, on_result=replies.persist,
-        ):
+        results, skipped = _run_editor_batches(
+            plan, tier_items, batch_rows, sys_prompt, budget=budget, make_row=_row, execute=_work,
+            persist=replies.persist, stage=prompt_name, storage=storage, client=client,
+            max_workers=max_workers, watchdog=watchdog)
+        budget_blocked.extend(c['wid'] for c in skipped)
+        upserts.extend(_budget_failures(skipped))
+        for chunk, parsed_map, exc, _ in results:
             if exc is not None:
                 for c in chunk:
                     if c['is_mandatory']:
@@ -440,7 +506,8 @@ def run_review_stage(
     plan['resolved_slot_scoped'] = resolved_slot_scoped
 
     return {
-        'reviewed': len(candidates),
+        'reviewed': len(candidates) - len(budget_blocked),
+        'budget_blocked': budget_blocked,
         'tier0': len(tier0),
         'tier1': len(tier1),
         'ok': ok_count,
@@ -461,6 +528,7 @@ def run_arbiter_stage(
     client: OpenAICompatClient,
     stage_proposals: bool = True,
     batch_rows: int = 4,
+    budget: TranslationBudget = _DEFAULT_BUDGET,
     max_workers: int = 1,
     watchdog: StallWatchdog | None = None,
 ) -> dict[str, Any]:
@@ -485,7 +553,7 @@ def run_arbiter_stage(
             raise RuntimeError(f'仲裁待办与当前译文不一致，拒绝覆盖: {wid}')
         flagged.append({**f, 'wid': wid, 'paks': meta['paks']})
     if not flagged:
-        return {'flagged': 0, 'accepted': 0, 'reverted': 0, 'rewritten': 0, 'staged': 0}
+        return {'flagged': 0, 'accepted': 0, 'reverted': 0, 'rewritten': 0, 'staged': 0, 'budget_blocked': []}
 
     sys_prompt = kb.render_prompt('arbiter')
     contexts = {f['wid']: model_context(plan['item_meta'][f['wid']], plan.get('match_terms_for'))
@@ -500,15 +568,12 @@ def run_arbiter_stage(
     blocked = []
 
     todo = [f for f in flagged if 'decision' not in f]
-    chunks = _editor_batches(plan, todo, batch_rows, sys_prompt)
 
-    def _work(batch):
-        prompt, chunk = batch
-        payload = [
-            {'id': f['wid'], 'src': f['source'], 'old': f['old_zh'], 'cur': f['new_zh'],
-             'prev_note': f.get('note', ''), 'flags': f.get('flags', []), **contexts[f['wid']]}
-            for f in chunk
-        ]
+    def _row(f):
+        return {'id': f['wid'], 'src': f['source'], 'old': f['old_zh'], 'cur': f['new_zh'],
+                'prev_note': f.get('note', ''), 'flags': f.get('flags', []), **contexts[f['wid']]}
+
+    def _work(prompt, chunk, payload):
         raw = client.complete(prompt, json.dumps(payload, ensure_ascii=False), temperature=0.15)
         answers = aligned_response(raw, [f['wid'] for f in chunk])
         decisions, invalid = [], []
@@ -531,7 +596,11 @@ def run_arbiter_stage(
             blocked.extend({'key': mk, 'wid': f['wid'], 'sid': f['sid'], 'status': 'invalid_verdict',
                             'reason': reason} for mk in f['mandatory_keys'])
 
-    results = run_parallel_batches(chunks, _work, max_workers=max_workers, watchdog=watchdog, on_result=_persist)
+    results, skipped = _run_editor_batches(
+        plan, todo, batch_rows, sys_prompt, budget=budget, make_row=_row, execute=_work,
+        persist=_persist, stage='arbiter', storage=storage, client=client,
+        max_workers=max_workers, watchdog=watchdog)
+    blocked.extend(_budget_failures(skipped))
     batches = [decisions for decisions, _ in results]
     replay = []
     for f in flagged:
@@ -620,6 +689,7 @@ def run_arbiter_stage(
     plan['resolved_slot_scoped'] = resolved_slot_scoped
     return {
         'flagged': len(flagged),
+        'budget_blocked': [f['wid'] for f in skipped],
         'accepted': counts['ACCEPT_NEW'],
         'reverted': counts['KEEP_OLD'],
         'rewritten': counts['REWRITE'],
@@ -679,6 +749,8 @@ def run_polish_stage(
     client: OpenAICompatClient,
     stage_proposals: bool = True,
     batch_rows: int = 4,
+    budget: TranslationBudget = _DEFAULT_BUDGET,
+    skip_ids: frozenset[str] = frozenset(),
     min_chars: int = 80,
     min_words: int = 12,
     general_min_chars: int = 140,
@@ -691,8 +763,9 @@ def run_polish_stage(
         min_chars=min_chars, min_words=min_words,
         general_min_chars=general_min_chars, general_min_words=general_min_words,
     )
+    candidates = [c for c in candidates if c['wid'] not in skip_ids]
     if not candidates:
-        return {'polished': 0, 'direct': 0, 'staged': 0}
+        return {'polished': 0, 'direct': 0, 'staged': 0, 'budget_blocked': []}
 
     sys_prompt = kb.render_prompt('polish')
     resolved = dict(plan.get('resolved_layers') or {})
@@ -707,18 +780,20 @@ def run_polish_stage(
     staged = 0
 
     replies = _ReviewCheckpoint(storage, 'polish', client)
-    chunks = _editor_batches(plan, candidates, batch_rows, sys_prompt)
 
-    def _work(batch):
-        prompt, chunk = batch
-        payload = [{'id': c['wid'], 'src': c['source'], 'cur': c['zh'], **c['context']} for c in chunk]
+    def _row(c):
+        return {'id': c['wid'], 'src': c['source'], 'cur': c['zh'], **c['context']}
+
+    def _work(prompt, chunk, payload):
         raw, checkpoint = replies.request(prompt, payload, 0.35)
         items = aligned_response(raw, [c['wid'] for c in chunk])
         return [(c, _parse_single_review_item(item)) for c, item in zip(chunk, items)], checkpoint
 
-    for batch, _ in run_parallel_batches(
-        chunks, _work, max_workers=max_workers, watchdog=watchdog, on_result=replies.persist,
-    ):
+    results, skipped = _run_editor_batches(
+        plan, candidates, batch_rows, sys_prompt, budget=budget, make_row=_row, execute=_work,
+        persist=replies.persist, stage='polish', storage=storage, client=client,
+        max_workers=max_workers, watchdog=watchdog)
+    for batch, _ in results:
         for c, (kind, new_zh, note) in batch:
             new_zh = restore_edge_tabs(c['source'], new_zh)
             if kind == 'OK' or new_zh.strip(' ') == c['zh'].strip(' '):
@@ -771,7 +846,8 @@ def run_polish_stage(
     plan['resolved_layers'] = resolved
     plan['resolved_scoped'] = resolved_scoped
     plan['resolved_slot_scoped'] = resolved_slot_scoped
-    return {'polished': len(records), 'direct': direct, 'staged': staged}
+    return {'polished': len(records), 'direct': direct, 'staged': staged,
+            'budget_blocked': [c['wid'] for c in skipped]}
 
 
 def run_review_and_arbiter(
@@ -792,6 +868,7 @@ def run_review_and_arbiter(
     batch_rows: int = 10,
     arbiter_batch_rows: int = 4,
     polish_batch_rows: int = 4,
+    budget: TranslationBudget = _DEFAULT_BUDGET,
     low_conf_stations: set[str] | None = None,
     max_workers: int = 1,
     watchdog: StallWatchdog | None = None,
@@ -799,7 +876,7 @@ def run_review_and_arbiter(
     rev = run_review_stage(
         plan, kb=kb, rules=rules, storage=storage, client=client,
         scope=scope, tiered=tiered, fast_review=fast_review, queue_arbitration=arbiter_enabled,
-        stage_proposals=stage_proposals, batch_rows=batch_rows,
+        stage_proposals=stage_proposals, batch_rows=batch_rows, budget=budget,
         low_conf_stations=low_conf_stations,
         max_workers=max_workers, watchdog=watchdog,
     )
@@ -808,7 +885,7 @@ def run_review_and_arbiter(
         arb = run_arbiter_stage(
             plan, kb=kb, rules=rules, storage=storage,
             client=arbiter_client or client,
-            stage_proposals=stage_proposals, batch_rows=arbiter_batch_rows,
+            stage_proposals=stage_proposals, batch_rows=arbiter_batch_rows, budget=budget,
             max_workers=max_workers, watchdog=watchdog,
         )
     pol = {'polished': 0, 'direct': 0, 'staged': 0}
@@ -816,11 +893,13 @@ def run_review_and_arbiter(
         pol = run_polish_stage(
             plan, kb=kb, rules=rules, storage=storage,
             client=polish_client or arbiter_client or client,
-            stage_proposals=stage_proposals, batch_rows=polish_batch_rows,
+            stage_proposals=stage_proposals, batch_rows=polish_batch_rows, budget=budget,
+            skip_ids=frozenset(rev['budget_blocked']),
             max_workers=max_workers, watchdog=watchdog,
         )
     return {
         'reviewed': rev['reviewed'],
+        'budget_blocked': sorted({wid for stage in (rev, arb, pol) for wid in stage.get('budget_blocked', ())}),
         'ok': rev['ok'],
         'direct_commits': rev['direct_commits'],
         'staged_proposals': rev['staged_proposals'] + arb['staged'] + pol['staged'],
