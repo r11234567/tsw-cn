@@ -733,6 +733,44 @@ def build_work_plan(
                         }
                 if record and assess_station_confidence(station, record.get('zh', ''))[0] == 'low':
                     low_station = True
+            key_de: dict[str, str] = {}
+            if isinstance(local.get('key_de'), dict):
+                key_de.update({str(k): str(v) for k, v in local['key_de'].items()})
+            elif not slot_stem_scope and len(by_pak[pak_name]) > 1:
+                slot_des = {str(sc.get('de') or '').strip() for sc in by_pak[pak_name].values() if str(sc.get('de') or '').strip()}
+                if any(isinstance(sc.get('key_de'), dict) for sc in by_pak[pak_name].values()) or len(slot_des) > 1:
+                    for _st, _sc in sorted(by_pak[pak_name].items()):
+                        if isinstance(_sc.get('key_de'), dict):
+                            key_de.update({str(k): str(v) for k, v in _sc['key_de'].items()})
+                        elif _sc.get('de'):
+                            key_de[f'{_st}:default'] = str(_sc['de'])
+            if key_de:
+                refs['key_ref'] = dict(key_de)
+            service_evidence = None
+            service_ctx = 'not_applicable'
+            service_conflict = False
+            if rules:
+                svc_ev = {
+                    'role': role_here,
+                    'pak': pak_name,
+                    'slot_stem': slot_stem_scope,
+                    'de_ref': '' if refs.get('ref_scope') == 'shared' else refs.get('ref', ''),
+                    'ref_scope': refs.get('ref_scope', ''),
+                    'key_de': key_de,
+                }
+                service_ctx = rules.classify_service_context(src, svc_ev)
+                if service_ctx != 'not_applicable':
+                    service_evidence = svc_ev
+                    if service_ctx == 'brake' and isinstance(refs.get('audit_force_meta'), dict) and '指服务/班次而非制动' in refs['audit_force_meta'].get('reason', ''):
+                        refs.pop('audit_force_meta', None)
+                    elif service_ctx == 'conflict':
+                        service_conflict = True
+                        if not is_forced:
+                            mandatory_keys = sorted(
+                                (f'{pk}@{slot_stem_scope}::{sid}' if slot_stem_scope else f'{pk}::{sid}')
+                                for pk in target_paks
+                            )
+                            is_forced = True
             item_meta[wid] = {
                 'references': refs, 'stations': stations, 'station_keys': station_keys, 'low_station': low_station,
                 'wid': wid,
@@ -756,6 +794,11 @@ def build_work_plan(
                 'mandatory_keys': mandatory_keys,
                 'source': src,
             }
+            if service_evidence is not None:
+                item_meta[wid]['service_evidence'] = service_evidence
+                item_meta[wid]['service_context'] = service_ctx
+            if service_conflict:
+                item_meta[wid]['service_conflict'] = True
 
             def _record_resolved(layer_name: str, zh_val: str) -> None:
                 zh_val = restore_edge_tabs(src, zh_val)
@@ -846,7 +889,7 @@ def build_work_plan(
                     # mapping. Check the emitted form as well, just as pack does.
                     final = rules.final_translation(src, zh_cached, pak_name)
                     terms = match_terms_for(src, region, pak_name) if not HAN.search(zh_cached) else None
-                    if any(rules.translation_blockers(src, candidate, terms)
+                    if any(rules.translation_blockers(src, candidate, terms, evidence=item_meta[wid].get('service_evidence'))
                            or rules.check_p1(src, candidate, stage='translate_hard')
                            or rules.check_p1(src, candidate, stage='pack_gate')
                            for candidate in dict.fromkeys((zh_cached, final))):
@@ -865,11 +908,26 @@ def build_work_plan(
             cur_allowed = bool(
                 cur_hit
                 and _is_valid_dict_value(src, cur_hit)
+                and not service_conflict
                 and (not is_ambig_short or cur_scope in ('by_pak', 'flat_l3'))
                 and (not (is_forced and refs.get('ref')) or cur_scope in ('by_pak', 'flat_l3'))
             )
             if cur_allowed and not item_meta[wid].get('station_draft'):
                 _record_resolved('curated_override', cur_hit)
+                continue
+
+            # 4. Exact tiered dictionary lookup (L3 > L2 > L1; approved dict_exact beats same-input other-run TM)
+            dict_hit = dict_cache[(region, pak_name)].get(src)
+            in_l3 = src in l3_cache[(region, pak_name)]
+            dict_allowed = bool(
+                dict_hit
+                and _is_valid_dict_value(src, dict_hit)
+                and not service_conflict
+                and (in_l3 or not is_ambig_short)
+                and (in_l3 or not (is_forced and refs.get('ref')))
+            )
+            if dict_allowed and not item_meta[wid].get('station_draft'):
+                _record_resolved('dict_exact', dict_hit)
                 continue
 
             def _adopt_history():
@@ -880,23 +938,10 @@ def build_work_plan(
                                   'reused_input_sha': tm_rec.get('input_sha')}
                 _record_resolved('ai_tm', zh_cached)
 
-            # Same-input history retains reviewed revisions. Imports from a
-            # different ZIP must first yield to all current deterministic layers.
+            # 5. Same-input history retains reviewed revisions when no approved dict_exact matched.
+            # Imports from a different ZIP must first yield to all current deterministic layers.
             if tm_rec and not cross_input:
                 _adopt_history()
-                continue
-
-            # 5. Exact tiered dictionary lookup (L3 > L2 > L1; ambiguous short controls only allow L3)
-            dict_hit = dict_cache[(region, pak_name)].get(src)
-            in_l3 = src in l3_cache[(region, pak_name)]
-            dict_allowed = bool(
-                dict_hit
-                and _is_valid_dict_value(src, dict_hit)
-                and (in_l3 or not is_ambig_short)
-                and (in_l3 or not (is_forced and refs.get('ref')))
-            )
-            if dict_allowed and not item_meta[wid].get('station_draft'):
-                _record_resolved('dict_exact', dict_hit)
                 continue
 
             # 6. Glossary exact match (respects use_glossary_exact, excludes forced & ambiguous short controls)

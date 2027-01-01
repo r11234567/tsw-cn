@@ -24,8 +24,12 @@ def terms(path=SOURCE):
                     or (domain != 'station' and is_polysemous_ctx_term(en))):
                 raise ValueError(f'重复、歧义或无效术语 {en}')
             result[en.casefold()] = (domain,en,zh)
-        if len(result)>180:
-            raise ValueError('新增术语超过 180 条，请先审查重叠和适用范围')
+        general_count = sum(1 for dom, _en, _zh in result.values() if dom != 'station')
+        station_count = len(result) - general_count
+        if general_count > 180:
+            raise ValueError('新增通用铁路术语超过 180 条，请先审查重叠和适用范围')
+        if station_count > 1000:
+            raise ValueError('新增专用站名超过 1000 条，请先审查重叠和适用范围')
         return result
 
 

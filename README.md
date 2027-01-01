@@ -107,7 +107,7 @@ python -B eval/score_golden.py
 |---|---|
 |[tswloc](tswloc/)|提取后的翻译、审核、状态管理及打包核心|
 |[kb](kb/)|提示词、示例、规则、策略和[词典](kb/dictionaries/)|
-|[词典清洗待办与验收](docs/dictionary-cleanup.md)|按优先级列出漏义、站名覆盖、固定译文差异和复测方法|
+|[词典清洗待办与验收](docs/dictionary-cleanup.md)|站名缺口与优先级、L3 覆盖、短句和歧义词、固定中文及[覆盖核验工具](tools/audit_dictionary_coverage.py)|
 |[data](data/)|官方修复、重译清单、按键决策和参考来源策略|
 |[tools](tools/)|本机安装、基准测试、官中审计和 PAK 核对工具|
 |[tests](tests/)|现行回归、打包回读和历史兼容测试|

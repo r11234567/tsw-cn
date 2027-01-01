@@ -263,7 +263,7 @@ def select_review_candidates(
             reasons = [h.rule_id for h in hits]
         if scope == 'prose' and low_station:
             reasons.append('sel_low_confidence_station')
-        hints = rules.audit_translation(src, zh)
+        hints = rules.audit_translation(src, zh, evidence=meta.get('service_evidence'))
         if scope == 'risky' and any(h in ('check_regulator_not_throttle', 'check_head_shunt') for h in hints):
             reasons.append('context_sensitive_term')
         if is_forced and 'audit_force' not in reasons:
@@ -418,6 +418,7 @@ def run_review_stage(
                     row_terms=c.get('terms') or {},
                     pak_name=c['pak'],
                     stage_semantic=stage_proposals,
+                    evidence=item_meta.get(wid, {}).get('service_evidence'),
                 )
                 fallback_issues = station_fallback_issues(item_meta[wid], new_zh)
                 if fallback_issues:
@@ -629,6 +630,7 @@ def run_arbiter_stage(
                 dec, reason = rules.evaluate_writeback(
                     f['source'], old_zh, target_zh, row_terms=contexts[wid].get('terms', {}),
                     pak_name=ctx, stage_semantic=stage_proposals and not f['mandatory_keys'],
+                    evidence=plan['item_meta'].get(wid, {}).get('service_evidence'),
                 )
                 fallback_issues = station_fallback_issues(plan['item_meta'][wid], target_zh)
                 if fallback_issues:
@@ -725,7 +727,7 @@ def select_long_prose_polish_candidates(
         if not pair:
             continue
         layer, zh = pair
-        if layer in ('literal', 'manual_override', 'curated_override', 'track_assembled', 'formation_composed'):
+        if layer in ('literal', 'manual_override', 'curated_override', 'dict_exact', 'track_assembled', 'formation_composed'):
             continue
         zh = rules.final_translation(meta['source'], zh, meta['pak'])
         prior = done.get(meta['tm_key'])
@@ -811,6 +813,7 @@ def run_polish_stage(
             dec, reason = rules.evaluate_writeback(
                 c['source'], c['zh'], new_zh, row_terms=c['context'].get('terms', {}),
                 pak_name=c['pak'], stage_semantic=stage_proposals,
+                evidence=plan['item_meta'].get(c['wid'], {}).get('service_evidence'),
             )
             if dec == 'allow_direct' and not rules.check_p1(c['source'], new_zh, stage='pack_gate'):
                 zh_final = rules.final_translation(c['source'], new_zh.strip(' '), c['pak'])

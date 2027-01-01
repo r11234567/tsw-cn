@@ -1621,8 +1621,10 @@
     {
       "id": "domain_bad_116",
       "enabled": true,
+      "operator": "service_brake_context",
       "stages": [
-        "translate_hard"
+        "translate_hard",
+        "extract_official"
       ],
       "action": "block",
       "scope": "global",
@@ -1630,7 +1632,13 @@
       "src_flags": "I",
       "bad_zh_regex": "服务",
       "bad_zh_flags": "",
-      "message": "制动档位 Service {%}/{Service} 应译作“常用制动”，严禁译作“服务”"
+      "brake_bad_zh_regex": "班次",
+      "brake_bad_zh_flags": "",
+      "de_brake_regex": "\\b(?:Bremsleistung|Bremsen|Bremse|Betriebsbrems\\w*)\\b",
+      "de_brake_flags": "I",
+      "approved_brake_keys": [],
+      "approved_train_service_keys": [],
+      "message": "制动档位 Service {%}/{Service} 应译作“常用制动”，严禁译作“服务”，且在明确制动语境下禁止误译为“班次”"
     },
     {
       "id": "domain_bad_117",

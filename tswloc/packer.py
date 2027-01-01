@@ -279,8 +279,34 @@ def pack_and_archive(
     qa_counts: Counter[str] = Counter()
     table_qa_rows: dict[tuple[str, str], list[tuple[str, str, str]]] = defaultdict(list)
 
+    meta_by_slot_sid: dict[tuple[str, str, str], dict[str, Any]] = {}
+    meta_by_pak_sid: dict[tuple[str, str], dict[str, Any]] = {}
+    for _m in (plan.get('item_meta') or {}).values():
+        _sid = _m.get('sid', '')
+        _stem = _m.get('slot_stem', '')
+        if _stem:
+            meta_by_slot_sid[(_m.get('pak', ''), _stem, _sid)] = _m
+        else:
+            for _pk in (_m.get('paks') or [_m.get('pak', '')]):
+                meta_by_pak_sid[(_pk, _sid)] = _m
+
+    def _fixed_evidence(pak_name: str, slot: str, key: str, src: str) -> dict[str, Any] | None:
+        if not src:
+            return None
+        sid = text_sha16(src)
+        rec = strings.get(sid) or {}
+        stem = Path(slot).stem if slot else ''
+        sc = ((rec.get('slot_ctx') or {}).get(f'{pak_name}::{stem}') or {}) if stem else {}
+        de_val = ''
+        if isinstance(sc.get('key_de'), dict) and key in sc['key_de']:
+            de_val = str(sc['key_de'][key] or '')
+        elif sc.get('de'):
+            de_val = str(sc['de'])
+        return {'pak': pak_name, 'slot': slot, 'loc_key': key, 'de_ref': de_val}
+
     def _record_p1(pak_name: str, slot: str, key: str, src: str, zh: str, *,
-                   fixed: bool = False, raw: str | None = None) -> list[str]:
+                   fixed: bool = False, raw: str | None = None,
+                   evidence: dict[str, Any] | None = None) -> list[str]:
         nonlocal release_blocked
         if src and is_translatable(src) and not zh.strip():
             raise RuntimeError(f'Empty translation: {pak_name}/{slot}/{key}')
@@ -289,7 +315,7 @@ def pack_and_archive(
         if fixed and src:
             # A legacy snapshot may still contain an unreviewed fixed value
             # that current extraction would route to mandatory review.
-            extra = rules.fixed_review_tags(src, zh)
+            extra = rules.fixed_review_tags(src, zh, evidence=_fixed_evidence(pak_name, slot, key, src))
         elif src:
             for candidate in dict.fromkeys((raw if raw is not None else zh, zh)):
                 terms = None
@@ -297,7 +323,7 @@ def pack_and_archive(
                     matcher = plan.get('match_terms_for')
                     region = regions.get(pak_name, '')
                     terms = matcher(src, region, pak_name) if matcher and region else None
-                extra.extend(rules.translation_blockers(src, candidate, terms))
+                extra.extend(rules.translation_blockers(src, candidate, terms, evidence=evidence))
             extra = list(dict.fromkeys(extra))
         if extra:
             release_blocked = True
@@ -312,9 +338,10 @@ def pack_and_archive(
             table_qa_rows[(pak_name, slot)].append((key, src, zh))
         return hits
 
-    def _record_qa(pak_name: str, slot: str, key: str, src: str, zh: str, raw: str | None) -> None:
-        recorded = _record_p1(pak_name, slot, key, src, zh, raw=raw)
-        issues = [tag for tag in rules.audit_translation(src, zh) if tag not in recorded]
+    def _record_qa(pak_name: str, slot: str, key: str, src: str, zh: str, raw: str | None,
+                   evidence: dict[str, Any] | None = None) -> None:
+        recorded = _record_p1(pak_name, slot, key, src, zh, raw=raw, evidence=evidence)
+        issues = [tag for tag in rules.audit_translation(src, zh, evidence=evidence) if tag not in recorded]
         if issues:
             for tag in issues:
                 qa_counts[tag] += 1
@@ -352,7 +379,8 @@ def pack_and_archive(
             if preserve:
                 _record_p1(pak_name, slot, key, src, zh, fixed=True)
             else:
-                _record_qa(pak_name, slot, key, src, zh, raw)
+                m_here = meta_by_slot_sid.get((pak_name, slot_stem, sid)) or meta_by_pak_sid.get((pak_name, sid))
+                _record_qa(pak_name, slot, key, src, zh, raw, evidence=(m_here or {}).get('service_evidence'))
             return key, h, src, zh
         missing_rows.append({'scope': kind, 'pak': pak_name, 'slot': slot, 'key': key, 'hash': h, 'source': src, 'zh': ''})
         qa_counts['untranslated'] += 1

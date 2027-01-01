@@ -27,17 +27,12 @@ Door Close,车门关闭
 Energised,通电
 Fast,快
 Hold,保持
-Isolated,隔离
 MR,主风缸
 BC,制动缸
 EQ,均衡缸
-Off,关闭
-On,打开
 Secondman,副司机
 Sand,撒砂
-Set,设置
 Reverser,反向器
-Neutral,中立
 Day Running,日间运行
 Day Running Lights,日间行车灯
 Night Running,夜间运行
@@ -52,7 +47,6 @@ Doors Close,车门关闭
 Doors Open,车门打开
 Doors Release,车门解锁
 Vigilance,警惕
-Released,已缓解
 Train Stop Override,列车停车超控
 Train Lights Off,列车照明关闭
 Train Lights On,列车照明开启
@@ -60,7 +54,8 @@ Decrease Brightness,降低亮度
 Increase Brightness,增加亮度
 Decrease Volume,减少音量
 Increase Volume,增加音量
-Sit In Passenger Seat,坐在座椅上
+Sit In Passenger Seat,坐到乘客座位上
+Sit in Passenger Seat,坐到乘客座位上
 Sit in Driver's Seat,坐在驾驶座上
 Sit in First Class Seat,坐在一等座座位上
 Coupled Test,连挂测试
@@ -72,11 +67,9 @@ P{PowerPos},P{PowerPos}
 Hill Start,坡道启动
 Intermittent,间歇
 Slow,慢
-High,高
-Low,低
 Open Doors,打开车门
 Proceed at Restricted Speed.,依照限速行驶
-Proceed as signals indicate.,根据信号指示行驶
+Proceed as signals indicate.,依照信号指示行驶
 Used a Cab Door,使用驾驶室门
 Used the Cab Light,使用驾驶室灯
 Used the Door Unlock,使用车门解锁
@@ -97,8 +90,6 @@ Denied. Wait for signal to change.,已拒绝，请等待信号改变
 Denied. Your train appears to be off path.,已拒绝，你的列车似乎偏离了预定轨道
 Proceed as signals indicate,依照信号指示行驶
 Proceed at Restricted Speed,依照限速行驶
-Reverse,向后
-Forward,向前
 THROTTLE,牵引手柄
 MASTER KEY,主控钥匙
 Make your way to the cab,前往驾驶室
@@ -120,7 +111,6 @@ Open the Passenger Doors,打开乘客车门
 Guard Key,列车长钥匙
 Guard Panel,列车长面板
 Electric Multiple Unit,电力动车组
-Normal,普通
 Saloon Light Off,客室照明关闭
 Saloon Lighting On,客室照明开启
 {BrakePos} Brake,{BrakePos} 制动
@@ -181,3 +171,12 @@ TransPennine Express,奔宁快线
 TPE,奔宁快线
 Birmingham Int,伯明翰国际
 Leamington Spa,利明顿温泉
+PAUSE MENU,暂停菜单
+INTERACTIVE ELEMENTS,交互元素
+EXTERNAL CAMERA,外部视角
+INTERNAL CAMERA,内部视角
+Used the Horn,已鸣笛
+Used the Window Wipers,已使用车窗雨刷
+You applied all the Route Maps!,你已张贴所有线路图！
+Headout Right,右车窗探出视角
+Headout Left,左车窗探出视角

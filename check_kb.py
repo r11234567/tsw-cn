@@ -142,6 +142,8 @@ def _check_rules(kb, errors: list[str]) -> tuple[list[tuple[dict, re.Pattern | N
             for pat_key, flag_key in (
                 ('src_regex', 'src_flags'),
                 ('bad_zh_regex', 'bad_zh_flags'),
+                ('brake_bad_zh_regex', 'brake_bad_zh_flags'),
+                ('de_brake_regex', 'de_brake_flags'),
                 ('phrasal_strip_regex', ''),
                 ('harmless_paren_regex', ''),
                 ('right_only_src_regex', 'src_flags'),
@@ -268,6 +270,21 @@ def _audit_dicts(kb, repo_root: Path, errors: list[str]) -> None:
             if str(reg).lower() not in valid_regions:
                 errors.append(f'[dict:routes.{sec}] invalid region {reg!r} for {k!r}')
 
+    # 1b. rail_terms.tsv validation & exact station sync with routes.json
+    rt_path = (kb.root or (repo_root / 'kb')) / 'dictionaries' / 'rail_terms.tsv'
+    if rt_path.is_file():
+        from tools.rail_terms import terms as load_rail_terms
+        try:
+            load_rail_terms(rt_path)
+        except ValueError as exc:
+            errors.append(f'[dict:rail_terms.tsv] {exc}')
+    tsv_stations = set((tiered.get('stations') or {}).keys())
+    route_stations = set(((routes or {}).get('stations') or {}).keys())
+    if tsv_stations - route_stations:
+        errors.append(f'[dict:stations_sync] in rail_terms.tsv but missing from routes.json: {sorted(tsv_stations - route_stations)[:20]}')
+    if route_stations - tsv_stations:
+        errors.append(f'[dict:stations_sync] in routes.json but missing from rail_terms.tsv: {sorted(route_stations - tsv_stations)[:20]}')
+
     # 2. Check all dictionary maps against P1, fixed-text domain gate, canonical terms & non-HAN deadlocks
     all_maps: list[tuple[str, dict[str, str]]] = [
         ('L1_global', d['L1']),
@@ -276,6 +293,16 @@ def _audit_dicts(kb, repo_root: Path, errors: list[str]) -> None:
         ('glossary', glossary),
         ('curated_overrides', {k: v for k, v in curated.items() if isinstance(v, str)}),
     ]
+    if isinstance(curated.get('by_region'), dict):
+        for reg, smap in sorted(curated['by_region'].items()):
+            if str(reg).lower() not in valid_regions:
+                errors.append(f'[dict:curated_overrides/by_region] invalid region {reg!r}')
+            if isinstance(smap, dict):
+                all_maps.append((f'curated_overrides/by_region/{reg}', smap))
+    if isinstance(curated.get('by_pak'), dict):
+        for pak, smap in sorted(curated['by_pak'].items()):
+            if isinstance(smap, dict):
+                all_maps.append((f'curated_overrides/by_pak/{pak}', smap))
     for reg, mp in sorted(d['L2'].items()):
         all_maps.append((f'L2/{reg}', mp))
     for pak, mp in sorted(d['L3'].items()):

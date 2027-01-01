@@ -298,6 +298,528 @@ class TestDictionaryRemediation(unittest.TestCase):
             self.assertEqual(packed_res[slot_a]['/a1'][1], '关闭')
             self.assertEqual(packed_res[slot_b]['/b1'][1], '断开')
 
+    def test_extra_safe_no_han_codes_parsed_and_scoped(self) -> None:
+        self.assertIn('SOS', self.rules.extra_safe_no_han_codes)
+        self.assertIn('ZDS', self.rules.extra_safe_no_han_codes)
+        self.assertIn('TAV', self.rules.extra_safe_no_han_codes)
+        self.assertIn('SAT', self.rules.extra_safe_no_han_codes)
+        self.assertIn('VAC', self.rules.extra_safe_no_han_codes)
+        self.assertNotIn('codes', self.rules.extra_safe_no_han_codes)
+        self.assertNotIn('enabled', self.rules.extra_safe_no_han_codes)
+        self.assertNotIn('description', self.rules.extra_safe_no_han_codes)
+        self.assertEqual(self.rules.audit_translation('ZDS', 'ZDS'), [])
+        self.assertEqual(self.rules.audit_translation('SAT', 'SAT'), [])
+        self.assertEqual(self.rules.audit_translation('TAV', 'TAV'), [])
+        self.assertEqual(self.rules.audit_translation('VAC', 'VAC'), [])
+        self.assertEqual(self.rules.audit_translation('SOS', 'SOS'), [])
+        self.assertIn('untranslated', self.rules.audit_translation('open window', 'open window'))
+        # Multi-word phrase containing an extra safe token must NOT be exempted wholesale
+        self.assertIn('no_han', self.rules.audit_translation('mph limit', 'mph limit'))
+
+    def test_non_han_audit_and_blockers_aligned(self) -> None:
+        from tswloc.text_utils import HAN
+
+        approved = [
+            ('TSO', 'TSO'),
+            ('FCA', 'FCA'),
+            ('TGV', 'TGV'),
+            ('HKA', 'HKA'),
+            ('Railjet', 'Railjet'),
+            ('GBRf', 'GBRf'),
+            ('Gbrf', 'GBRf'),
+            ('GB Railfreight', 'GBRf'),
+            ('RABe 523', 'RABe 523'),
+            ('TGV Réseau', 'TGV Réseau'),
+            ('B{BrakeText}', 'B{BrakeText}'),
+        ]
+        for src, tgt in approved:
+            self.assertEqual(self.rules.audit_translation(src, tgt), [], f'audit {src!r} -> {tgt!r}')
+            self.assertEqual(self.rules.translation_blockers(src, tgt), [], f'blockers {src!r} -> {tgt!r}')
+
+        # Every unique non-HAN pair across effective dictionaries must pass audit_translation cleanly
+        pairs: dict[tuple[str, str], str] = {}
+        for label, d in [
+            ('glossary', self.eff['glossary']),
+            ('curated', self.eff['curated_overrides']),
+            ('L1', self.eff['tiered_dicts']['L1']),
+        ]:
+            for k, v in d.items():
+                if isinstance(v, str) and not HAN.search(v):
+                    pairs.setdefault((k, v), label)
+        for reg, d in self.eff['tiered_dicts']['L2'].items():
+            for k, v in d.items():
+                if isinstance(v, str) and not HAN.search(v):
+                    pairs.setdefault((k, v), f'L2/{reg}')
+        for pak, d in self.eff['tiered_dicts']['L3'].items():
+            for k, v in d.items():
+                if isinstance(v, str) and not HAN.search(v):
+                    pairs.setdefault((k, v), f'L3/{pak}')
+        for (k, v), label in pairs.items():
+            self.assertEqual(self.rules.audit_translation(k, v), [], f'[{label}] {k!r} -> {v!r}')
+
+        # Anti-echo negatives must still be caught
+        for src, tgt in [
+            ('STOP', 'STOP'),
+            ('WAIT', 'WAIT'),
+            ('Car 10', 'Car 10'),
+            ('open window', 'open window'),
+            ('mph limit', 'mph limit'),
+        ]:
+            self.assertTrue(self.rules.audit_translation(src, tgt), f'expected audit issue for {src!r} -> {tgt!r}')
+        self.assertIn('missing_han', self.rules.translation_blockers('GB Railfreight service to Crewe', 'GBRf'))
+
+    def test_wave1_phrases_variants_and_ambiguous_removals(self) -> None:
+        from tswloc.text_utils import try_compose_formation
+
+        glossary = self.eff['glossary']
+        de_at = self.eff['tiered_dicts']['L2']['de_at']
+        curated = self.eff['curated_overrides']
+
+        # Passenger seat / driver / first class / generic seat
+        self.assertEqual(glossary.get('Sit In Passenger Seat'), '坐到乘客座位上')
+        self.assertEqual(glossary.get('Sit in Passenger Seat'), '坐到乘客座位上')
+        self.assertEqual(glossary.get("Sit in Driver's Seat"), '坐在驾驶座上')
+        self.assertEqual(glossary.get('Sit in First Class Seat'), '坐在一等座座位上')
+        self.assertNotIn('Sit in Seat', glossary)
+
+        # Signal indication wording & punctuation (all '.'-ending glossary prompts omit trailing '。')
+        self.assertEqual(glossary.get('Proceed as signals indicate.'), '依照信号指示行驶')
+        self.assertEqual(glossary.get('Proceed as signals indicate'), '依照信号指示行驶')
+        dot_entries = {k: v for k, v in glossary.items() if k.endswith('.')}
+        self.assertTrue(dot_entries)
+        for k, v in dot_entries.items():
+            self.assertFalse(v.endswith('。'), f'unexpected trailing period in {k!r} -> {v!r}')
+
+        # 11 removed ambiguous short words must not be in glossary and must remain pending
+        removed = ('Released', 'Low', 'Off', 'Isolated', 'Forward', 'Reverse', 'High', 'Neutral', 'Normal', 'On', 'Set')
+        for word in removed:
+            self.assertNotIn(word, glossary)
+        with tempfile.TemporaryDirectory() as tmp:
+            st = RunStorage(Path(tmp), run_tag='wave1-amb', input_sha='0000000000000000')
+            strings = {}
+            entries = []
+            for idx, word in enumerate([*removed, 'Sit in Seat', 'Sit In Passenger Seat', 'Sit in Passenger Seat']):
+                sid = text_sha16(word)
+                strings[sid] = {'s': word, 'paks': ['BRClass805'], 'scopes': ['dlc']}
+                entries.append([f'k{idx}', idx + 1, None, sid])
+            plan = build_work_plan(
+                strings, {'slot': {'pak': 'BRClass805', 'entries': entries}}, {'mods': {}},
+                storage=st, rules=self.rules, glossary=glossary,
+                tiered_dicts=self.eff['tiered_dicts'], curated_overrides=curated,
+                routes=self.eff['routes'],
+            )
+            pending_sources = {plan['item_meta'][wid]['source'] for wid in plan['individual_queue']}
+            for word in (*removed, 'Sit in Seat'):
+                self.assertIn(word, pending_sources)
+            self.assertEqual(plan['resolved_scoped'][('BRClass805', text_sha16('Sit In Passenger Seat'))], '坐到乘客座位上')
+            self.assertEqual(plan['resolved_scoped'][('BRClass805', text_sha16('Sit in Passenger Seat'))], '坐到乘客座位上')
+
+        # ÖBB 5022 space-style unification in de_at; flat curated_overrides migrated to L1/L2/L3 in Wave 2
+        self.assertEqual(de_at.get('ÖBB 5022 (Cityjet)'), '奥铁 5022 型 Cityjet')
+        self.assertEqual(de_at.get('ÖBB 5022 (CityShuttle)'), '奥铁 5022 型 CityShuttle')
+        self.assertEqual(de_at.get('ÖBB 5022 CityShuttle'), '奥铁 5022 型 CityShuttle')
+        self.assertEqual(curated, {})
+        for src_5022 in (
+            'ÖBB 5022 CityShuttle x1 [Empty]',
+            'ÖBB 5022 CityShuttle x1 [Loaded]',
+            'ÖBB 5022 CityShuttle x2 [Empty]',
+            'ÖBB 5022 CityShuttle x2 [Loaded]',
+        ):
+            zh = try_compose_formation(src_5022, de_at)
+            self.assertIsNotNone(zh)
+            self.assertIn('奥铁 5022 型 CityShuttle', zh)
+            self.assertEqual(self.rules.translation_blockers(src_5022, zh), [])
+            self.assertEqual(self.rules.find_glossary_violations(src_5022, zh, de_at), [])
+
+        # S-Bahn Steiermark alignment & inheritance filter
+        self.assertEqual(de_at.get('S-Bahn Steiermark'), '施蒂利亚州城市快铁')
+        self.assertEqual(de_at.get('S-Bahn'), '城市快铁')
+        ch_inherited = self.rules.filter_inherited_dict('de_at', de_at)
+        self.assertNotIn('S-Bahn Steiermark', ch_inherited)
+        for src_4024 in (
+            'ÖBB 4024 CityShuttle Regiobahn/S-Bahn Steiermark [Empty]',
+            'ÖBB 4024 CityShuttle Regiobahn/S-Bahn Steiermark [Loaded]',
+            'ÖBB 4024 CityShuttle Regiobahn/S-Bahn Steiermark x2 [Empty]',
+            'ÖBB 4024 CityShuttle Regiobahn/S-Bahn Steiermark x2 [Loaded]',
+        ):
+            zh = try_compose_formation(src_4024, de_at)
+            self.assertIsNotNone(zh)
+            self.assertIn('施蒂利亚州城市快铁', zh)
+            self.assertEqual(self.rules.translation_blockers(src_4024, zh), [])
+            self.assertEqual(self.rules.find_glossary_violations(src_4024, zh, de_at), [])
+
+    def test_wave1_top50_stations_and_scope_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            st = RunStorage(Path(tmp), run_tag='wave1-st', input_sha='0000000000000000')
+            cases = [
+                ('BRClass805', '2T71: London Euston - Euston'),
+                ('BRClass805', '1H10: Manchester Piccadilly - Manchester Picc'),
+                ('BRClass805', '1B20: Birmingham New Street - Birmingham NS'),
+                ('BRClass805', '2K04: Milton Keynes Central - Milton Keynes'),
+                ('BRClass805', '1S01: Crewe to Crewe Electric Depot'),
+                ('BR145Expert', 'ICE 100 Dresden Hbf - Leipzig Hbf'),
+                ('BR145Expert', 'ICE 200 München Hbf - Meißen Triebischtal'),
+                ('Vorarlberg', 'S3 (5785) Bregenz to St. Margrethen'),
+                ('BerninaLine', 'S3 (5785) Bregenz to St. Margrethen'),
+                ('LiberecStaraPaka', 'Turnov kolej 7P - Semily kolej 1'),
+                ('BRClass805', '1X01: Turnov to Crewe'),
+                ('BRClass805', 'Tring'),
+                ('BRClass805', 'Nottingham'),
+            ]
+            strings = {}
+            entries = []
+            for idx, (pak, src) in enumerate(cases):
+                sid = text_sha16(src)
+                strings[sid] = {'s': src, 'paks': [pak], 'scopes': ['dlc']}
+                entries.append((pak, f'k{idx}', idx + 1, sid))
+            dlc_tables = {}
+            for pak, k, h, sid in entries:
+                dlc_tables.setdefault(f'{pak}.locres', {'pak': pak, 'entries': []})['entries'].append([k, h, None, sid])
+            plan = build_work_plan(
+                strings, dlc_tables, {'mods': {}}, storage=st, rules=self.rules,
+                tiered_dicts=self.eff['tiered_dicts'], curated_overrides=self.eff['curated_overrides'],
+                routes=self.eff['routes'],
+            )
+            locked = set(plan['locked_stations'].values())
+            for expected in (
+                '伦敦尤斯顿', '尤斯顿', '曼彻斯特皮卡迪利', '伯明翰新街',
+                '米尔顿凯恩斯中央', '米尔顿凯恩斯', '克鲁',
+                '德累斯顿总站', '莱比锡总站', '慕尼黑总站', '迈森特里比施塔尔',
+                '布雷根茨', '圣玛格丽腾', '图尔诺夫',
+            ):
+                self.assertIn(expected, locked)
+            # Depot must NOT be locked by bare station name Crewe
+            pending_atoms = {plan['station_texts'][sk] for sk in plan['station_queue']}
+            self.assertIn('Crewe Electric Depot', pending_atoms)
+            # Turnov must stay pending in UK package (region-scoped)
+            uk_turnov_keys = [
+                sk for sk in plan['station_queue']
+                if plan['station_texts'][sk] == 'Turnov' and plan['station_regions'][sk] == 'uk'
+            ]
+            self.assertEqual(len(uk_turnov_keys), 1)
+            # Bregenz <-> St. Margrethen cross-border works in both de_at and ch
+            for sk, atom in plan['station_texts'].items():
+                if atom in ('Bregenz', 'St. Margrethen'):
+                    self.assertIn(sk, plan['locked_stations'])
+
+            # Whitelisted pure-toponym UK single-word stations match in UK prose and standalone dict_exact
+            prose = (
+                'Drive from Shrewsbury via Crewe, Preston, Sheffield, Carlisle, '
+                'Leeds, Tring, Nottingham and Walsall to Doncaster and Edinburgh.'
+            )
+            hits = plan['match_terms_for'](prose, 'uk', 'BRClass805')
+            for st_name in (
+                'Crewe', 'Shrewsbury', 'Tring', 'Nottingham', 'Doncaster',
+                'Edinburgh', 'Carlisle', 'Walsall', 'Preston', 'Sheffield', 'Leeds',
+            ):
+                self.assertIn(st_name, hits)
+            self.assertEqual(plan['resolved_layers'][text_sha16('Tring')], ('dict_exact', '特灵'))
+            self.assertEqual(plan['resolved_layers'][text_sha16('Nottingham')], ('dict_exact', '诺丁汉'))
+            self.assertEqual(plan['resolved_scoped'][('BRClass805', text_sha16('Tring'))], '特灵')
+            self.assertEqual(plan['resolved_scoped'][('BRClass805', text_sha16('Nottingham'))], '诺丁汉')
+            # Conservative stations stay out of L2/uk so they cannot pollute prose
+            uk_l2 = self.eff['tiered_dicts']['L2']['uk']
+            for kept in ('Euston', 'Liverpool', 'York', 'Reading'):
+                self.assertNotIn(kept, uk_l2)
+            self.assertNotIn('Reading', plan['match_terms_for']('Reading Light', 'uk', 'BRClass805'))
+
+    def test_check_kb_catches_scoped_overrides_and_station_desync(self) -> None:
+        import shutil
+        import check_kb
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            kb_copy = tmp_root / 'kb'
+            shutil.copytree(ROOT / 'kb', kb_copy)
+
+            # Inject a bad entry inside curated_overrides.by_pak and an invalid region in by_region
+            co_path = kb_copy / 'dictionaries' / 'curated_overrides.json'
+            co = json.loads(co_path.read_text(encoding='utf-8'))
+            co['by_pak'] = {'BRClass805': {'Press Left Bumper': '按左缓冲键'}}
+            co['by_region'] = {'mars': {'Test': '测试'}}
+            co_path.write_text(json.dumps(co, ensure_ascii=False, indent=2), encoding='utf-8')
+
+            # Desync routes.json stations
+            rt_path = kb_copy / 'dictionaries' / 'routes.json'
+            rt = json.loads(rt_path.read_text(encoding='utf-8'))
+            rt['stations']['Fake Ghost Station'] = 'uk'
+            rt_path.write_text(json.dumps(rt, ensure_ascii=False, indent=2), encoding='utf-8')
+
+            kb_tmp = load_kb(kb_copy)
+            errs: list[str] = []
+            check_kb._audit_dicts(kb_tmp, tmp_root, errs)
+            joined = '\n'.join(errs)
+            self.assertIn('curated_overrides/by_pak/BRClass805', joined)
+            self.assertIn('curated_overrides/by_region', joined)
+            self.assertIn('Fake Ghost Station', joined)
+
+    def test_wave2_domain_bad_116_context_and_5stage_consistency(self) -> None:
+        from tswloc.packer import pack_and_archive
+
+        src = 'Service {Service}'
+        # Per-key rules: explicit brake blocks 班次 & allows 常用制动; unknown/Leistung/Zug do NOT auto-block 班次
+        ev_d20_a = {'pak': 'DSNClass20', 'loc_key': '/7DEC2DBF4FE4330F5A7BF6BB9CEB6595', 'role': 'cab_ui', 'de_ref': 'Bremsen {Service}'}
+        ev_d20_b = {'pak': 'DSNClass20', 'loc_key': '/8F75DFE84BAC0B363E9458A9F2FE0EF4', 'role': 'cab_ui', 'de_ref': 'Bremsleistung {Service}'}
+        ev_d31_a = {'pak': 'DSNClass31', 'loc_key': '/CE6416CB45E2BE9862D5EABAA9381DC3', 'role': 'cab_ui', 'de_ref': 'Bremsen {Service}'}
+        ev_d31_b = {'pak': 'DSNClass31', 'loc_key': '/EA3B39524785307E48463AA5B64BEB23', 'role': 'cab_ui', 'de_ref': 'Leistung {Service}'}
+        ev_hfp = {'pak': 'BRHeavyFreightPack', 'loc_key': '/ABD10C9549F04D3A1406C99628E3C4D3', 'role': 'cab_ui', 'de_ref': 'Zug {Service}'}
+        ev_train = {'role': 'cab_ui', 'approved_service_context': 'train_service'}
+
+        for ev_b in (ev_d20_a, ev_d20_b, ev_d31_a):
+            self.assertIn('domain_bad_116', self.rules.translation_blockers(src, '班次 {Service}', evidence=ev_b))
+            self.assertEqual(self.rules.translation_blockers(src, '常用制动 {Service}', evidence=ev_b), [])
+            self.assertEqual(self.rules.evaluate_writeback(src, '常用制动 {Service}', '班次 {Service}', evidence=ev_b)[0], 'reject')
+        for ev_u in (ev_d31_b, ev_hfp, None):
+            self.assertIn('domain_bad_116', self.rules.translation_blockers(src, '服务 {Service}', evidence=ev_u))
+            self.assertNotIn('domain_bad_116', self.rules.translation_blockers(src, '班次 {Service}', evidence=ev_u))
+            self.assertEqual(self.rules.translation_blockers(src, '常用制动 {Service}', evidence=ev_u), [])
+        self.assertEqual(self.rules.translation_blockers(src, '班次 {Service}', evidence=ev_train), [])
+        self.assertIn('domain_bad_116', self.rules.translation_blockers(src, '服务 {Service}', evidence=ev_train))
+        # Placeholder preservation for both {Service} and {%}
+        self.assertTrue(self.rules.translation_blockers(src, '常用制动', evidence=ev_d20_a))
+        self.assertIn('domain_bad_116', self.rules.translation_blockers('Service {%}', '班次 {%}', evidence={'role': 'cab_ui', 'de_ref': 'Bremsleistung {%}'}))
+        self.assertEqual(self.rules.translation_blockers('Service {%}', '常用制动 {%}', evidence={'role': 'cab_ui', 'de_ref': 'Bremsleistung {%}'}), [])
+        self.assertTrue(self.rules.translation_blockers('Service {%}', '常用制动 {Service}', evidence={'role': 'cab_ui', 'de_ref': 'Bremsleistung {%}'}))
+
+        # describe_defects emits readable message for fixed_review_tags id
+        msg = self.rules.describe_defects(src, '班次 {Service}', ['domain_bad_116'], evidence=ev_d20_a)
+        self.assertIn('常用制动', msg)
+
+        # DSNClass20 (all brake) vs DSNClass31 (mixed conflict) through planner -> translator -> packer
+        with tempfile.TemporaryDirectory() as tmp:
+            st = RunStorage(Path(tmp), run_tag='svc-ctx', input_sha='0000000000000000')
+            sid = text_sha16(src)
+            strings = {
+                sid: {
+                    's': src, 'paks': ['DSNClass20', 'DSNClass31'], 'scopes': ['dlc'], 'role': 'cab_ui',
+                    'slot_ctx': {
+                        'DSNClass20::DSN_BR_Class20': {
+                            'de': '', 'de_conflict': True, 'role': 'cab_ui',
+                            'key_de': {
+                                '/7DEC2DBF4FE4330F5A7BF6BB9CEB6595': 'Bremsen {Service}',
+                                '/8F75DFE84BAC0B363E9458A9F2FE0EF4': 'Bremsleistung {Service}',
+                            },
+                        },
+                        'DSNClass31::DSN_BR_Class31-1': {
+                            'de': '', 'de_conflict': True, 'role': 'cab_ui',
+                            'key_de': {
+                                '/CE6416CB45E2BE9862D5EABAA9381DC3': 'Bremsen {Service}',
+                                '/EA3B39524785307E48463AA5B64BEB23': 'Leistung {Service}',
+                            },
+                        },
+                    },
+                }
+            }
+            dlc_tables = {
+                'TS2Prototype/Plugins/DLC/DSN_BR_Class20/Content/DSN_BR_Class20.locres': {
+                    'pak': 'DSNClass20', 'entries': [
+                        ['/7DEC2DBF4FE4330F5A7BF6BB9CEB6595', 1463860688, None, sid],
+                        ['/8F75DFE84BAC0B363E9458A9F2FE0EF4', 1463860688, None, sid],
+                    ],
+                },
+                'TS2Prototype/Plugins/DLC/DSN_BR_Class31-1/Content/DSN_BR_Class31-1.locres': {
+                    'pak': 'DSNClass31', 'entries': [
+                        ['/CE6416CB45E2BE9862D5EABAA9381DC3', 1463860688, None, sid],
+                        ['/EA3B39524785307E48463AA5B64BEB23', 1463860688, None, sid],
+                    ],
+                },
+            }
+            # Inject bad cached 班次 {Service} for DSNClass20 -> planner must reject it
+            st.append_ai_tm([{'k': f'DSNClass20::{sid}', 'sid': sid, 's': src, 'zh': '班次 {Service}', 'pak': 'DSNClass20', 'role': 'cab_ui', 'layer': 'ai_llm'}])
+            plan = build_work_plan(
+                strings, dlc_tables, {'mods': {}}, storage=st, rules=self.rules,
+                tiered_dicts=self.eff['tiered_dicts'], curated_overrides=self.eff['curated_overrides'],
+                routes=self.eff['routes'],
+                audit_force_pairs={('DSNClass20', sid)},
+                audit_force_meta={f'DSNClass20::{sid}': {'reason': '语义错误，Service在此指服务/班次而非制动', 'prev_bad': '常用制动 {Service}'}},
+            )
+            m20 = plan['item_meta'][f'DSNClass20::{sid}']
+            m31 = plan['item_meta'][f'DSNClass31::{sid}']
+            self.assertEqual(m20['service_context'], 'brake')
+            self.assertNotIn('audit_force_meta', m20['references'])
+            self.assertIn('key_ref', m20['references'])
+            self.assertNotIn(f'DSNClass20::{sid}', plan['resolved_layers'])
+            self.assertEqual(m31['service_context'], 'conflict')
+            self.assertTrue(m31['is_audit_force'])
+            self.assertIn(f'DSNClass31::{sid}', m31['mandatory_keys'])
+            self.assertIn('key_ref', m31['references'])
+
+            # Translator rejects 班次 {Service} for DSNClass20 (and mock echoes exact requested ids)
+            def _bad_svc_transport(_sys_prompt, user_content, _params):
+                req_rows = json.loads(user_content)
+                out_rows = [{'id': r['id'], 'zh': '班次 {Service}'} for r in req_rows]
+                return json.dumps({'rows': out_rows}, ensure_ascii=False)
+
+            cli = OpenAICompatClient('', 'mock', transport=_bad_svc_transport)
+            res2 = run_stage2_translate(plan, kb=self.kb, rules=self.rules, storage=st, client=cli)
+            self.assertNotIn(f'DSNClass20::{sid}', plan['resolved_layers'])
+            self.assertTrue(res2['failed'])
+
+    def test_wave2_priority_reordering_6cell_matrix_and_polish_guard(self) -> None:
+        from tswloc.reviewer import select_long_prose_polish_candidates
+
+        src = 'ÖBB 5022 CityShuttle'
+        sid = text_sha16(src)
+        old_zh = '奥地利铁路 5022 型 CityShuttle'
+        dict_zh = '奥铁 5022 型 CityShuttle'
+        cur_with = {src: dict_zh}
+        cur_empty: dict = {}
+
+        def _run_cell(mode: str, curated: dict) -> tuple[str, str]:
+            with tempfile.TemporaryDirectory() as tmp:
+                st = RunStorage(Path(tmp), run_tag='cur-run', input_sha='1111111111111111')
+                tm_key = f'FTS_OEBB5022::{sid}'
+                if mode == 'other_run':
+                    st.ai_tm_path.parent.mkdir(parents=True, exist_ok=True)
+                    st.ai_tm_path.write_text(
+                        json.dumps({'k': tm_key, 'sid': sid, 's': src, 'zh': old_zh, 'run': 'old-run', 'input_sha': '1111111111111111', 'pak': 'FTS_OEBB5022', 'role': 'timetable', 'layer': 'ai_llm'}, ensure_ascii=False) + '\n',
+                        encoding='utf-8',
+                    )
+                elif mode == 'current_run':
+                    st.append_ai_tm([{'k': tm_key, 'sid': sid, 's': src, 'zh': old_zh, 'pak': 'FTS_OEBB5022', 'role': 'timetable', 'layer': 'ai_llm'}])
+                strings = {sid: {'s': src, 'paks': ['FTS_OEBB5022'], 'scopes': ['dlc'], 'role': 'timetable'}}
+                dlc_tables = {'FTS_OEBB5022.locres': {'pak': 'FTS_OEBB5022', 'entries': [['k1', 1, None, sid]]}}
+                plan = build_work_plan(
+                    strings, dlc_tables, {'mods': {}}, storage=st, rules=self.rules,
+                    tiered_dicts=self.eff['tiered_dicts'], curated_overrides=curated,
+                    routes=self.eff['routes'], reuse_all_runs=(mode == 'other_run'),
+                )
+                return plan['resolved_layers'][sid]
+
+        self.assertEqual(_run_cell('empty', cur_with), ('curated_override', dict_zh))
+        self.assertEqual(_run_cell('empty', cur_empty), ('dict_exact', dict_zh))
+        self.assertEqual(_run_cell('other_run', cur_with), ('curated_override', dict_zh))
+        # Wave 2 flip: approved dict_exact beats same-input other-run historical TM!
+        self.assertEqual(_run_cell('other_run', cur_empty), ('dict_exact', dict_zh))
+        self.assertEqual(_run_cell('current_run', cur_with), ('ai_tm', old_zh))
+        self.assertEqual(_run_cell('current_run', cur_empty), ('ai_tm', old_zh))
+
+        # No exact hit -> reuses valid historical TM; invalid current TM rejected; mandatory audit not skipped; polish skips dict_exact
+        with tempfile.TemporaryDirectory() as tmp:
+            st = RunStorage(Path(tmp), run_tag='cur-run', input_sha='1111111111111111')
+            no_hit = 'An ordinary sentence without dictionary match.'
+            s_nh = text_sha16(no_hit)
+            bad_cur = 'Open the circuit breaker before entering.'
+            s_bc = text_sha16(bad_cur)
+            forced_src = 'Forced Item Check'
+            s_fs = text_sha16(forced_src)
+            long_src = (
+                'This is a long synthetic railway route description with more than twenty words '
+                'designed strictly to verify that deterministic dict_exact resolutions are skipped '
+                'by the long prose polish stage without calling the model.'
+            )
+            s_lg = text_sha16(long_src)
+            st.ai_tm_path.parent.mkdir(parents=True, exist_ok=True)
+            st.ai_tm_path.write_text(
+                json.dumps({'k': s_nh, 'sid': s_nh, 's': no_hit, 'zh': '一条没有词典命中的普通句子。', 'run': 'old-run', 'input_sha': '1111111111111111', 'pak': 'FTS_OEBB5022', 'role': 'general', 'layer': 'ai_llm'}, ensure_ascii=False) + '\n',
+                encoding='utf-8',
+            )
+            st.append_ai_tm([{'k': s_bc, 'sid': s_bc, 's': bad_cur, 'zh': '进入前打开断路器。', 'pak': 'FTS_OEBB5022', 'role': 'objective', 'layer': 'ai_llm'}])
+            td_custom = {
+                'L1': dict(self.eff['tiered_dicts']['L1']),
+                'L2': {k: dict(v) for k, v in self.eff['tiered_dicts']['L2'].items()},
+                'L3': {**self.eff['tiered_dicts']['L3'], 'FTS_OEBB5022': {forced_src: '必审定译', long_src: '这是一段很长的确定性词典译文，应被长段润色阶段跳过。'}},
+            }
+            strings = {
+                s_nh: {'s': no_hit, 'paks': ['FTS_OEBB5022'], 'scopes': ['dlc'], 'role': 'general'},
+                s_bc: {'s': bad_cur, 'paks': ['FTS_OEBB5022'], 'scopes': ['dlc'], 'role': 'objective'},
+                s_fs: {'s': forced_src, 'paks': ['FTS_OEBB5022'], 'scopes': ['dlc'], 'role': 'general'},
+                s_lg: {'s': long_src, 'paks': ['FTS_OEBB5022'], 'scopes': ['dlc'], 'role': 'lore'},
+            }
+            dlc_tables = {'FTS_OEBB5022.locres': {'pak': 'FTS_OEBB5022', 'entries': [['k1', 1, None, s_nh], ['k2', 2, None, s_bc], ['k3', 3, None, s_fs], ['k4', 4, None, s_lg]]}}
+            plan = build_work_plan(
+                strings, dlc_tables, {'mods': {}}, storage=st, rules=self.rules,
+                tiered_dicts=td_custom, routes=self.eff['routes'], reuse_all_runs=True,
+                audit_force_pairs={('FTS_OEBB5022', s_fs)},
+            )
+            self.assertEqual(plan['resolved_layers'][s_nh], ('ai_tm', '一条没有词典命中的普通句子。'))
+            self.assertNotIn(s_bc, plan['resolved_layers'])
+            self.assertIn(f'FTS_OEBB5022::{s_fs}', plan['required_mandatory'])
+            self.assertEqual(plan['resolved_layers'][s_lg][0], 'dict_exact')
+            self.assertEqual(select_long_prose_polish_candidates(plan, storage=st, rules=self.rules), [])
+
+        # Regional difference preserved for Conductor
+        self.assertEqual(self.eff['tiered_dicts']['L2']['us']['Conductor'], '车长')
+        self.assertEqual(self.eff['tiered_dicts']['L3']['BirminghamShrewsbury']['Conductor'], '列车长')
+
+    def test_wave2_l1_boundaries_and_l3_isolation(self) -> None:
+        uk_d = {**self.eff['tiered_dicts']['L1'], **self.eff['tiered_dicts']['L2']['uk']}
+        us_d = {**self.eff['tiered_dicts']['L1'], **self.eff['tiered_dicts']['L2']['us']}
+        de_d = {**self.eff['tiered_dicts']['L1'], **self.eff['tiered_dicts']['L2']['de_at']}
+
+        # Possession: UK railway positive vs personal English negatives & non-UK isolation
+        self.assertEqual({s.term for s in match_term_spans('The route into the possession is now clear.', uk_d)}, {'Possession'})
+        self.assertEqual({s.term for s in match_term_spans('engineering possessions', uk_d)}, {'Possession'})
+        for neg in (
+            'Keep the ticket in your possession.',
+            'items in my possession',
+            'take possession of the cab',
+            'in possession of a key',
+        ):
+            self.assertNotIn('Possession', {s.term for s in match_term_spans(neg, uk_d)}, neg)
+        self.assertNotIn('Possession', {s.term for s in match_term_spans('engineering possession', us_d)})
+        self.assertNotIn('Possession', {s.term for s in match_term_spans('engineering possession', de_d)})
+
+        # Tunnel Portal shadows Portal in singular & plural
+        self.assertEqual(match_term_spans('Portal - Ashburys In', uk_d)[0].zh, '地图边界')
+        tp_s = match_term_spans('Enter the tunnel portal', uk_d)
+        tp_p = match_term_spans('Pass through both tunnel portals', uk_d)
+        self.assertEqual([(s.term, s.zh) for s in tp_s], [('Tunnel Portal', '隧道洞门')])
+        self.assertEqual([(s.term, s.zh) for s in tp_p], [('Tunnel Portal', '隧道洞门')])
+        self.assertEqual(self.rules.find_glossary_violations('Pass through both tunnel portals', '穿过两侧隧道洞门。', uk_d), [])
+
+        # Head Shunt & British Rail in non-UK lore
+        self.assertEqual({s.term for s in match_term_spans('Switch Line Head Shunt ', uk_d)}, {'Head Shunt'})
+        self.assertEqual({s.term: s.zh for s in match_term_spans('A British Rail heritage coach', us_d)}['British Rail'], '英国铁路')
+
+        # L3 package isolation (PrestonCrewe vs CreweManchester) + WCMLSouth forced station check
+        with tempfile.TemporaryDirectory() as tmp:
+            st = RunStorage(Path(tmp), run_tag='l3-iso', input_sha='0000000000000000')
+            s_sb = text_sha16('1A01: Springs Branch TMD to Crewe')
+            s_ls = text_sha16('1B01: Longsight Depot to Crewe')
+            s_pc = text_sha16('Pass Comm Override')
+            s_wc = text_sha16('1W01: Crewe to Tring')
+            strings = {
+                s_sb: {'s': '1A01: Springs Branch TMD to Crewe', 'paks': ['PrestonCrewe', 'CreweManchester'], 'scopes': ['dlc']},
+                s_ls: {'s': '1B01: Longsight Depot to Crewe', 'paks': ['PrestonCrewe', 'CreweManchester'], 'scopes': ['dlc']},
+                s_pc: {'s': 'Pass Comm Override', 'paks': ['PrestonCrewe', 'CreweManchester'], 'scopes': ['dlc'], 'role': 'cab_ui'},
+                s_wc: {'s': '1W01: Crewe to Tring', 'paks': ['WCMLSouth'], 'scopes': ['dlc']},
+            }
+            dlc_tables = {
+                'PC.locres': {'pak': 'PrestonCrewe', 'entries': [['k1', 1, None, s_sb], ['k2', 2, None, s_ls], ['k3', 3, None, s_pc]]},
+                'CM.locres': {'pak': 'CreweManchester', 'entries': [['k1', 1, None, s_sb], ['k2', 2, None, s_ls], ['k3', 3, None, s_pc]]},
+                'WC.locres': {'pak': 'WCMLSouth', 'entries': [['k1', 1, None, s_wc]]},
+            }
+            plan = build_work_plan(
+                strings, dlc_tables, {'mods': {}}, storage=st, rules=self.rules,
+                tiered_dicts=self.eff['tiered_dicts'], curated_overrides=self.eff['curated_overrides'],
+                routes=self.eff['routes'], audit_force_pairs={('WCMLSouth', s_wc)},
+            )
+            self.assertIn('斯普林斯布兰奇机务检修段', plan['locked_stations'].values())
+            self.assertIn('朗赛特车辆段', plan['locked_stations'].values())
+            # Springs Branch TMD locks ONLY in PrestonCrewe, stays pending in CreweManchester
+            self.assertTrue(any(plan['station_texts'][sk] == 'Springs Branch TMD' and not plan['station_paks'].get(sk) for sk in plan['station_queue']))
+            # Longsight Depot locks ONLY in CreweManchester, stays pending in PrestonCrewe
+            self.assertTrue(any(plan['station_texts'][sk] == 'Longsight Depot' and not plan['station_paks'].get(sk) for sk in plan['station_queue']))
+            # Pass Comm Override resolves ONLY in CreweManchester
+            self.assertEqual(plan['resolved_scoped'][('CreweManchester', s_pc)], '乘客紧急通讯超控')
+            self.assertNotIn(('PrestonCrewe', s_pc), plan['resolved_scoped'])
+            # Forced WCMLSouth service bypasses locked stations (single-owner wid == sid)
+            wc_meta = plan['item_meta'][s_wc]
+            self.assertTrue(all(sk not in plan['locked_stations'] for sk in wc_meta['station_keys'].values()))
+
+    def test_wave2_non_han_denominators_and_gbrf(self) -> None:
+        for src, tgt in (
+            ('GB Railfreight', 'GBRf'), ('Drs', 'DRS'), ('Gbrf', 'GBRf'),
+            ('AWS', 'AWS'), ('BP', 'BP'), ('DRA', 'DRA'), ('GSMR', 'GSM-R'),
+            ('18c', '18℃'), ('Vectron', 'Vectron'), ('Railjet', 'Railjet'),
+        ):
+            self.assertTrue(self.rules.is_valid_non_han_override(src, tgt), (src, tgt))
+            self.assertEqual(self.rules.translation_blockers(src, tgt), [], (src, tgt))
+            self.assertEqual(self.rules.audit_translation(src, tgt), [], (src, tgt))
+        self.assertIn('missing_han', self.rules.translation_blockers('GB Railfreight service to Crewe', 'GBRf'))
+        self.assertTrue(self.rules.audit_translation('STOP', 'STOP'))
+
 
 if __name__ == '__main__':
     unittest.main()

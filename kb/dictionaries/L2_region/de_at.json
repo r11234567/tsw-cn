@@ -19,8 +19,8 @@
   "RTS BR 204": "RTS 204 型机车",
   "SETG BR 204": "SETG 204 型机车",
   "STB BR 204": "STB 204 型机车",
-  "ÖBB 5022 (Cityjet)": "奥铁 5022 型（Cityjet）",
-  "ÖBB 5022 (CityShuttle)": "奥铁 5022 型（CityShuttle）",
+  "ÖBB 5022 (Cityjet)": "奥铁 5022 型 Cityjet",
+  "ÖBB 5022 (CityShuttle)": "奥铁 5022 型 CityShuttle",
   "ÖBB 5022 CityShuttle": "奥铁 5022 型 CityShuttle",
   "ÖBB 4024": "奥铁 4024 型动车组",
   "ÖBB 4124": "奥铁 4124 型动车组",
@@ -135,5 +135,13 @@
   "Ludwigshafen (Rhein) Hbf": "莱茵河畔路德维希港总站",
   "Halle (Saale)": "萨勒河畔哈勒",
   "Halle (Saale) Hbf": "萨勒河畔哈勒总站",
-  "Halle (Saale) Gbf": "萨勒河畔哈勒货运站"
+  "Halle (Saale) Gbf": "萨勒河畔哈勒货运站",
+  "S-Bahn Steiermark": "施蒂利亚州城市快铁",
+  "ÖBB 4024 CityShuttle Regiobahn/S-Bahn Steiermark": "奥铁 4024 型动车组 CityShuttle 区域列车/施蒂利亚州城市快铁",
+  "Dresden Hbf": "德累斯顿总站",
+  "München Hbf": "慕尼黑总站",
+  "Leipzig Hbf": "莱比锡总站",
+  "Meißen Triebischtal": "迈森特里比施塔尔",
+  "Bludenz": "布卢登茨",
+  "Bregenz": "布雷根茨"
 }

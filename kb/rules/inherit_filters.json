@@ -11,7 +11,7 @@
       "flags": "I"
     },
     "de_at": {
-      "pattern": "^(?:DB\\b|BR\\s+\\d|RBH\\b|MBS\\b|RCC\\b|RTS\\b|SETG\\b|STB\\b|ÖBB\\b|VOR$|VVT$|VMOBIL$|SBN$|Neckartalbahn$|Almtalbahn$|Grünau im Almtal$|Cityjet$|CityShuttle$|Railjet$|Regional-Express$|Regionalbahn$|PZB\\b|Wachsam$|Frei$|Befehl\\s+40$|Hp\\s+\\d|Vr\\s+\\d|Sh\\s+\\d|Ks\\s+\\d|Zs\\s+\\d|Ne\\s+\\d|Lf\\s+\\d|Zugart\\s+[OMU]$)",
+      "pattern": "^(?:DB\\b|BR\\s+\\d|RBH\\b|MBS\\b|RCC\\b|RTS\\b|SETG\\b|STB\\b|ÖBB\\b|VOR$|VVT$|VMOBIL$|SBN$|Neckartalbahn$|Almtalbahn$|Grünau im Almtal$|Cityjet$|CityShuttle$|Railjet$|Regional-Express$|Regionalbahn$|PZB\\b|Wachsam$|Frei$|Befehl\\s+40$|Hp\\s+\\d|Vr\\s+\\d|Sh\\s+\\d|Ks\\s+\\d|Zs\\s+\\d|Ne\\s+\\d|Lf\\s+\\d|Zugart\\s+[OMU]$|S-Bahn Steiermark$)",
       "flags": "I"
     }
   }

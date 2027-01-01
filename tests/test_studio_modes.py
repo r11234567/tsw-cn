@@ -108,7 +108,10 @@ class Modes(unittest.TestCase):
 
     def test_dictionary_and_station_scope(self):
         selected = rail_terms.terms()
-        self.assertTrue(100<=len(selected)<=180)
+        general_n = sum(1 for dom, _en, _zh in selected.values() if dom != 'station')
+        station_n = len(selected) - general_n
+        self.assertTrue(100 <= general_n <= 180)
+        self.assertTrue(50 <= station_n <= 1000)
         self.ns['ZIP_DICTIONARIES'] = {'stations':{'Reading':'雷丁'}}
         src = '1A01 London Paddington to Reading'
         sid = text_ops.text_sha16(src)

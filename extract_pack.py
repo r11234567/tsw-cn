@@ -743,11 +743,19 @@ def main(argv=None):
             clean_de = german if german and german != source else ''
             existing_sc = sc_map.get(sc_key)
             if existing_sc is None:
-                sc_map[sc_key] = {'de': clean_de, 'role': role, 'seq': seq, 'ns': ns}
+                sc_data = {'de': clean_de, 'role': role, 'seq': seq, 'ns': ns}
+                if key_str:
+                    sc_data['_all_key_de'] = {key_str: clean_de}
                 if neighbors:
-                    sc_map[sc_key]['neighbors'] = list(neighbors)
+                    sc_data['neighbors'] = list(neighbors)
+                sc_map[sc_key] = sc_data
             else:
-                if existing_sc.get('de') and clean_de and existing_sc['de'] != clean_de:
+                if key_str:
+                    all_kd = existing_sc.setdefault('_all_key_de', {})
+                    all_kd[key_str] = clean_de
+                    if len(set(all_kd.values())) > 1:
+                        existing_sc.update(de='', de_conflict=True)
+                elif existing_sc.get('de') and clean_de and existing_sc['de'] != clean_de:
                     existing_sc.update(de='', de_conflict=True)
                 elif not existing_sc.get('de') and clean_de and not existing_sc.get('de_conflict'):
                     existing_sc['de'] = clean_de
@@ -1013,7 +1021,10 @@ def main(argv=None):
                 m_name, m_ord = (m_info[0], m_info[1]) if m_info else ('', None)
                 is_audit_ret = (pak_name, slot, key) in audit_retranslate_exact
                 fixed = exact_fixes.get((slot, key))
-                fix_tags = (rules_engine.fixed_review_tags(source, rules_engine.normalize_post(fixed, pak_name, source=source))
+                german_here = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
+                role_here = infer_text_role(source, Path(slot).stem, _extract_ns(key, pak_name))
+                ev_here = {'role': role_here, 'de_ref': german_here, 'pak': pak_name, 'slot': slot, 'loc_key': key}
+                fix_tags = (rules_engine.fixed_review_tags(source, rules_engine.normalize_post(fixed, pak_name, source=source), evidence=ev_here)
                             if fixed is not None else [])
                 if is_overhaul or is_audit_ret or fix_tags:
                     if not is_translatable(source):
@@ -1070,7 +1081,7 @@ def main(argv=None):
                         oz_norm = rules_engine.normalize_post(oz[1], pak_name, source=source)
                         p1_bad = (rules_engine.check_p1_tags(source, oz_norm, stage='extract_official')
                                   if is_trusted_ref or kick_official_p1 else [])
-                        bad_tags = list(dict.fromkeys(p1_bad + rules_engine.fixed_review_tags(source, oz_norm)))
+                        bad_tags = list(dict.fromkeys(p1_bad + rules_engine.fixed_review_tags(source, oz_norm, evidence=ev_here)))
                         if bad_tags:
                             if not is_translatable(source):
                                 entries_out.append([key, h, source, None])
@@ -1389,9 +1400,12 @@ def main(argv=None):
                     matched = oz is not None and oz[0] == h
                     bad_tags = []
                     if matched:
+                        german_here = de_tbl[key][1] if key in de_tbl and de_tbl[key][0] == h else ''
+                        role_here = infer_text_role(source, Path(slot).stem, _extract_ns(key, mod_name))
+                        ev_here = {'role': role_here, 'de_ref': german_here, 'pak': mod_name, 'slot': slot, 'loc_key': key}
                         normalized = rules_engine.normalize_post(oz[1], mod_name, source=source)
                         for candidate in dict.fromkeys((oz[1], normalized)):
-                            bad_tags.extend(rules_engine.fixed_review_tags(source, candidate))
+                            bad_tags.extend(rules_engine.fixed_review_tags(source, candidate, evidence=ev_here))
                             bad_tags.extend(rules_engine.check_p1_tags(source, candidate, stage='extract_official'))
                             bad_tags.extend(rules_engine.check_p1_tags(source, candidate, stage='pack_gate'))
                     if matched and not bad_tags and (HAN.search(oz[1]) or not translatable):
@@ -1451,6 +1465,15 @@ def main(argv=None):
                 'literal': counts['literal'],
                 'native_review': counts['native_review'],
             })
+
+    # Finalize per-key German evidence on conflicted slots before serializing strings.json
+    for rec in strings_map.values():
+        for sc in (rec.get('slot_ctx') or {}).values():
+            all_kd = sc.pop('_all_key_de', None)
+            if isinstance(all_kd, dict) and len(set(all_kd.values())) > 1:
+                sc['de'] = ''
+                sc['de_conflict'] = True
+                sc['key_de'] = all_kd
 
     # 7. Write reports and content-addressed ZIP
     binary_patches: dict[str, bytes] = {}

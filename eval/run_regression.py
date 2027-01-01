@@ -53,10 +53,12 @@ def run_regression(cases: list[dict]) -> tuple[dict, list[dict]]:
         expect = set(c['expect_bad_caught_by'])
         stats['total'] += 1
 
+        ev = c.get('evidence')
+
         # 1) Good-control check (must not false-positive)
         if c['expect_good_clean'] and good_zh:
             p1_g = text_ops.check_hard_p1_issues(src, good_zh)
-            hard_g = text_ops.hard_rejection_reasons(src, good_zh)
+            hard_g = text_ops.hard_rejection_reasons(src, good_zh, evidence=ev)
             if p1_g or hard_g:
                 stats['good_false_positive'] += 1
                 failures.append({
@@ -73,7 +75,7 @@ def run_regression(cases: list[dict]) -> tuple[dict, list[dict]]:
 
         # 2) Bad-case detection check
         p1_b = text_ops.check_hard_p1_issues(src, bad_zh)
-        hard_b = text_ops.hard_rejection_reasons(src, bad_zh)
+        hard_b = text_ops.hard_rejection_reasons(src, bad_zh, evidence=ev)
         rg_b = []
         if good_zh and bad_zh:
             flagged = text_ops.detect_suspicious_review_changes([

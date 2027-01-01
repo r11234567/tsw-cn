@@ -67,20 +67,20 @@ def restore_template(source: str, literals: list[str], target_pattern: str):
     )
 
 
-def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general') -> list[str]:
-    return get_default_rules_engine().hard_rejection_reasons(source, target, mode=mode)
+def hard_rejection_reasons(source: str, target: str, *, mode: str = 'general', evidence: dict | None = None) -> list[str]:
+    return get_default_rules_engine().hard_rejection_reasons(source, target, mode=mode, evidence=evidence)
 
 
-def is_acceptable_translation(source: str, target: str, *, mode: str = 'general') -> bool:
-    return get_default_rules_engine().is_acceptable_translation(source, target, mode=mode)
+def is_acceptable_translation(source: str, target: str, *, mode: str = 'general', evidence: dict | None = None) -> bool:
+    return get_default_rules_engine().is_acceptable_translation(source, target, mode=mode, evidence=evidence)
 
 
-def describe_defects(source: str, target: str, reasons: list[str] | None = None) -> str:
-    return get_default_rules_engine().describe_defects(source, target, reasons)
+def describe_defects(source: str, target: str, reasons: list[str] | None = None, *, evidence: dict | None = None) -> str:
+    return get_default_rules_engine().describe_defects(source, target, reasons, evidence=evidence)
 
 
-def audit_translation(source: str, target: str, *, hard_reasons: list[str] | None = None) -> list[str]:
-    return get_default_rules_engine().audit_translation(source, target, hard_reasons=hard_reasons)
+def audit_translation(source: str, target: str, *, hard_reasons: list[str] | None = None, evidence: dict | None = None) -> list[str]:
+    return get_default_rules_engine().audit_translation(source, target, hard_reasons=hard_reasons, evidence=evidence)
 
 
 def filter_inherited_region_dict(parent_region: str, parent_dict: dict[str, str]) -> dict[str, str]:

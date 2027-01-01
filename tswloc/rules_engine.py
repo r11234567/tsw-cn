@@ -11,12 +11,14 @@ import difflib
 import re
 from collections import Counter
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
 
 from .kb_loader import KnowledgeBase, compile_flags, load_kb
 from .text_utils import (
     HAN,
     NUMBER,
+    RAIL_CODE_RE,
     TOKEN,
     _DECADE_OR_CURRENCY_RE,
     _DOOR_RELEASE_EXEMPT_RE,
@@ -209,8 +211,20 @@ _VERBATIM_RAIL_TOKENS = frozenset({
     'AFB', 'KVB', 'TVM', 'VACMA', 'ATS', 'ATS-P', 'ATS-S', 'ACSES', 'ATC', 'PTC', 'Integra-Signum', 'Signum',
     'ZMS', 'ZWS', 'MFA', 'DMSL', 'LVZ', 'TRS', 'BNSF', 'DRS', 'JNA', 'DIRFT', 'ČKD',
     'BoBo', 'CoCo', 'Wascosa', 'VTG', 'ERMEWA', 'GATX', 'Dako', 'Nacco', 'Touax',
+    'GBRf', 'TGV', 'JR', 'OUIGO', 'Railjet', 'Cityjet', 'CityShuttle',
+    'Vectron', 'Allegra', 'Koploper', 'ICMm', 'Arriva',
+    'ATS-Sn', 'ATS-Ps', 'ATS-ST', 'ATS-PT',
+    'ATB-EG', 'ATB-NG', 'ATB-Vv', 'Signum-ZUB',
+    'SNG', 'SLT', 'VIRM', 'DDZ', 'ICNG',
+    'Mk1', 'Mk2', 'Mk3', 'Mk4', 'Mk5',
+    'TSO', 'BSO', 'BFK', 'FCA', 'FNA', 'HKA', 'HOA', 'IZA', 'HYA', 'KWA',
+    'HAA', 'HEA', 'TTA', 'TEA', 'FEA', 'FSA', 'VGA', 'PCA', 'JHA', 'IOA',
+    'MBA', 'BBA', 'PGA',
 })
 _VERBATIM_RAIL_TOKENS_NORM = frozenset(_WS_HYPHEN_RE.sub('', k).casefold() for k in _VERBATIM_RAIL_TOKENS)
+_VERBATIM_ROLLING_STOCK_RE = re.compile(
+    r"(?:(?:RABe|Re)\s+\d{2,4}|(?:Ge|ABe)\s+\d+/\d+(?:\s+(?:I|II|III|IV))?|Mat\s*'\d{2}|TVM-\d{3}|TGV(?:\s+(?:Duplex|Réseau|POS))?|Nova\s+\d+)"
+)
 
 _PROTECTED_TRAIN_CODES = ('IC', 'NJ', 'TEE', 'ECS', 'FKA', 'FCA', 'FNA', 'HOA', 'JNA', 'HKA', 'GBRf')
 _PROTECTED_BRAND_NAMES = (
@@ -475,7 +489,8 @@ def _op_unknown_acronym_or_paren(rule: dict[str, Any], ctx: dict[str, Any]) -> b
     if re.search(r'\([^)]{2,24}\)', cleaned):
         return True
     safe_acronyms: set[str] = ctx.get('safe_acronyms', set())
-    return any(tok not in safe_acronyms for tok in re.findall(r'\b[A-Z]{2,5}\b', cleaned))
+    extra_safe_codes = {str(x).upper() for x in (ctx.get('extra_safe_no_han_codes') or ())}
+    return any(tok not in safe_acronyms and tok not in extra_safe_codes for tok in re.findall(r'\b[A-Z]{2,5}\b', cleaned))
 
 
 def _op_glossary_violation(rule: dict[str, Any], ctx: dict[str, Any]) -> bool:
@@ -647,9 +662,53 @@ def _op_english_regression(rule: dict[str, Any], ctx: dict[str, Any]) -> bool:
     return bool(HAN.search(old_zh) and not HAN.search(new_zh) and (len(src.strip()) >= 6 or ' ' in src.strip()))
 
 
+_SERVICE_PLACEHOLDER_RE = re.compile(r'^Service\s+\{(?:%|Service)\}$', re.I)
+_DEFAULT_DE_BRAKE_RE = re.compile(r'\b(?:Bremsleistung|Bremsen|Bremse|Betriebsbrems\w*)\b', re.I)
+
+
+def _match_approved_service_key(entries: Any, pak: str, slot: str, loc_key: str) -> bool:
+    if not entries or not pak or not loc_key:
+        return False
+    pak_low = pak.removeprefix('TS2Prototype-WindowsNoEditor-').casefold()
+    slot_low = slot.replace('\\', '/').casefold()
+    for ent in entries:
+        if not isinstance(ent, dict):
+            continue
+        e_pak = str(ent.get('pak') or '').strip().removeprefix('TS2Prototype-WindowsNoEditor-').casefold()
+        if not e_pak or e_pak != pak_low:
+            continue
+        e_slot = str(ent.get('slot') or '').strip().replace('\\', '/').casefold()
+        if e_slot and slot_low and e_slot not in slot_low and Path(e_slot).stem != Path(slot_low).stem:
+            continue
+        e_key = str(ent.get('loc_key') or ent.get('key') or '').strip()
+        e_pref = str(ent.get('key_prefix') or '').strip()
+        # Never match by package alone — require an explicit key or key_prefix.
+        if e_key and loc_key == e_key:
+            return True
+        if e_pref and loc_key.startswith(e_pref):
+            return True
+    return False
+
+
+def _op_service_brake_context(rule: dict[str, Any], ctx: dict[str, Any]) -> bool:
+    src_pat = rule.get('_compiled_src')
+    if src_pat is not None and not src_pat.search(ctx.get('source', '')):
+        return False
+    zh = ctx.get('zh', '')
+    bad_pat = rule.get('_compiled_bad')
+    if bad_pat is not None and bad_pat.search(zh):
+        return True
+    brake_bad = rule.get('_compiled_brake_bad')
+    if brake_bad is not None and brake_bad.search(zh):
+        eng: RulesEngine | None = ctx.get('engine')
+        return bool(eng and eng.classify_service_context(ctx.get('source', ''), ctx.get('evidence')) == 'brake')
+    return False
+
+
 OPERATOR_REGISTRY: dict[str, Callable[[dict[str, Any], dict[str, Any]], bool]] = {
     'token_invariant': _op_token_invariant,
     'regex_pair': _op_regex_pair,
+    'service_brake_context': _op_service_brake_context,
     'coupling_polarity': _op_coupling_polarity,
     'circuit_breaker_open': _op_circuit_breaker,
     'circuit_breaker_close': _op_circuit_breaker,
@@ -683,6 +742,15 @@ def _compile_rule_entry(entry: dict[str, Any]) -> dict[str, Any]:
         r['_compiled_src'] = re.compile(r['src_regex'], compile_flags(r.get('src_flags', '')))
     if r.get('bad_zh_regex'):
         r['_compiled_bad'] = re.compile(r['bad_zh_regex'], compile_flags(r.get('bad_zh_flags', '')))
+    if r.get('brake_bad_zh_regex'):
+        r['_compiled_brake_bad'] = re.compile(r['brake_bad_zh_regex'], compile_flags(r.get('brake_bad_zh_flags', '')))
+    if r.get('de_brake_regex'):
+        r['_compiled_de_brake'] = re.compile(r['de_brake_regex'], compile_flags(r.get('de_brake_flags', '')))
+    if r.get('bad_zh_regex') and r.get('brake_bad_zh_regex'):
+        comb_flags = compile_flags(r.get('bad_zh_flags', '')) | compile_flags(r.get('brake_bad_zh_flags', ''))
+        r['_compiled_fast_bad'] = re.compile(f"(?:{r['bad_zh_regex']})|(?:{r['brake_bad_zh_regex']})", comb_flags)
+    elif r.get('_compiled_bad') is not None:
+        r['_compiled_fast_bad'] = r['_compiled_bad']
     if r.get('right_only_src_regex'):
         r['_compiled_right'] = re.compile(r['right_only_src_regex'], re.I)
     if r.get('left_only_src_regex'):
@@ -704,6 +772,11 @@ class RulesEngine:
         self._p1_rules = [_compile_rule_entry(r) for r in (kb.rules.get('p1_blockers', {}).get('rules') or ()) if r.get('enabled', True)]
         self._hard_rules = [_compile_rule_entry(r) for r in (kb.rules.get('hard_reject', {}).get('rules') or ()) if r.get('enabled', True)]
         self._domain_bad_rules = [r for r in self._hard_rules if str(r.get('id', '')).startswith('domain_bad_')]
+        self._domain_bad_by_id = {str(r.get('id', '')): r for r in self._domain_bad_rules}
+        self._service_brake_rule = next(
+            (r for r in self._domain_bad_rules if r.get('operator') == 'service_brake_context'),
+            None,
+        )
         self._policy_reject_rules = [r for r in self._hard_rules if str(r.get('id', '')).startswith('policy_reject_')]
         self._fixed_review_rules = [
             rule for rule in (*self._domain_bad_rules, *self._policy_reject_rules)
@@ -716,7 +789,15 @@ class RulesEngine:
         sw = kb.get_stopwords()
         self.prompt_stopwords: set[str] = {str(x).lower() for x in (sw.get('prompt_term_stopwords') or ())}
         self.safe_acronyms: set[str] = {str(x).upper() for x in (sw.get('known_safe_acronyms') or ())}
-        self.extra_safe_no_han_codes: set[str] = {str(x) for x in (sw.get('extra_safe_no_han_codes') or ())}
+        raw_extra = sw.get('extra_safe_no_han_codes')
+        if isinstance(raw_extra, dict):
+            extra_items = (raw_extra.get('codes') or ()) if raw_extra.get('enabled', True) else ()
+        else:
+            extra_items = raw_extra or ()
+        self.extra_safe_no_han_codes: set[str] = {str(x).strip() for x in extra_items if str(x).strip()}
+        self._extra_safe_no_han_norm: frozenset[str] = frozenset(
+            _WS_HYPHEN_RE.sub('', k).casefold() for k in self.extra_safe_no_han_codes
+        )
 
         pn = kb.get_post_normalize()
         self._global_exact: dict[str, str] = dict(pn.get('global_exact') or {})
@@ -753,6 +834,58 @@ class RulesEngine:
     def check_p1_tags(self, source: str, zh: str, *, stage: str = 'pack_gate') -> list[str]:
         return [_P1_RULE_TO_LEGACY_TAG.get(h.rule_id, h.rule_id) for h in self.check_p1(source, zh, stage=stage)]
 
+    def classify_service_context(self, source: str, evidence: dict[str, Any] | None = None) -> str:
+        """Classify Service {%}/{Service} strictly from explicit key or same-hash German evidence."""
+        if not _SERVICE_PLACEHOLDER_RE.fullmatch((source or '').strip()):
+            return 'not_applicable'
+        if not evidence:
+            return 'unknown'
+        explicit = str(evidence.get('approved_service_context') or '').strip()
+        if explicit in ('brake', 'train_service'):
+            return explicit
+        rule = self._service_brake_rule or {}
+        pak = str(evidence.get('pak') or '').strip()
+        slot = str(evidence.get('slot') or evidence.get('slot_stem') or '').strip()
+        loc_key = str(evidence.get('loc_key') or '').strip()
+        if _match_approved_service_key(rule.get('approved_train_service_keys'), pak, slot, loc_key):
+            return 'train_service'
+        if _match_approved_service_key(rule.get('approved_brake_keys'), pak, slot, loc_key):
+            return 'brake'
+        role = str(evidence.get('role') or '').strip()
+        if role and role != 'cab_ui':
+            return 'unknown'
+        de_pat = rule.get('_compiled_de_brake') or _DEFAULT_DE_BRAKE_RE
+
+        def _from_de(de_str: str) -> str:
+            return 'brake' if de_str and de_pat.search(de_str) else 'unknown'
+
+        key_de = evidence.get('key_de')
+        if loc_key and isinstance(key_de, dict) and key_de:
+            if loc_key in key_de:
+                return _from_de(str(key_de[loc_key] or ''))
+            pref_matches = [str(v or '') for k, v in key_de.items() if k.startswith(loc_key) or loc_key.startswith(k)]
+            if len(pref_matches) == 1:
+                return _from_de(pref_matches[0])
+        if not loc_key and isinstance(key_de, dict) and key_de:
+            classes = set()
+            for k, d in key_de.items():
+                if _match_approved_service_key(rule.get('approved_train_service_keys'), pak, slot, k):
+                    classes.add('train_service')
+                elif _match_approved_service_key(rule.get('approved_brake_keys'), pak, slot, k):
+                    classes.add('brake')
+                else:
+                    classes.add(_from_de(str(d or '')))
+            if classes == {'brake'}:
+                return 'brake'
+            if classes == {'train_service'}:
+                return 'train_service'
+            if len(classes) > 1:
+                return 'conflict'
+            return 'unknown'
+        if evidence.get('ref_scope') != 'shared':
+            return _from_de(str(evidence.get('de_ref') or ''))
+        return 'unknown'
+
     def check_hard_reject(
         self,
         source: str,
@@ -760,11 +893,12 @@ class RulesEngine:
         *,
         stage: str = 'translate_hard',
         include_p1: bool = True,
+        evidence: dict[str, Any] | None = None,
     ) -> list[RuleHit]:
         hits: list[RuleHit] = []
         if include_p1:
             hits.extend(self.check_p1(source, zh, stage=stage))
-        ctx = {'source': source or '', 'zh': zh or '', 'engine': self}
+        ctx = {'source': source or '', 'zh': zh or '', 'engine': self, 'evidence': evidence}
         for rule in self._hard_rules:
             if stage not in (rule.get('stages') or ()):
                 continue
@@ -777,10 +911,17 @@ class RulesEngine:
         ctx = {'source': source or '', 'zh': zh or '', 'engine': self}
         return any(self._eval_rule(r, ctx) for r in self._policy_reject_rules)
 
-    def check_fixed_text_domain_issues(self, source: str, zh: str, *, stage: str = 'extract_official') -> list[RuleHit]:
+    def check_fixed_text_domain_issues(
+        self,
+        source: str,
+        zh: str,
+        *,
+        stage: str = 'extract_official',
+        evidence: dict[str, Any] | None = None,
+    ) -> list[RuleHit]:
         """Evaluate high-confidence domain_bad_* and policy_reject_* rules on fixed official/patch text."""
         hits: list[RuleHit] = []
-        ctx = {'source': source or '', 'zh': zh or '', 'engine': self}
+        ctx = {'source': source or '', 'zh': zh or '', 'engine': self, 'evidence': evidence}
         for rule in (*self._domain_bad_rules, *self._policy_reject_rules):
             if stage not in (rule.get('stages') or ()):
                 continue
@@ -788,7 +929,7 @@ class RulesEngine:
                 hits.append(RuleHit(rule['id'], rule.get('action', 'block'), rule.get('message', ''), stage))
         return hits
 
-    def fixed_review_tags(self, source: str, zh: str) -> list[str]:
+    def fixed_review_tags(self, source: str, zh: str, *, evidence: dict[str, Any] | None = None) -> list[str]:
         """Unreviewed bilingual rows must pass both retention and translation rules.
 
         Translation-only findings request review, not a permanent veto on a
@@ -796,12 +937,12 @@ class RulesEngine:
         """
         if not source or not zh:
             return []
-        ctx = {'source': source.strip(), 'zh': zh.strip(), 'engine': self}
+        ctx = {'source': source.strip(), 'zh': zh.strip(), 'engine': self, 'evidence': evidence}
         tags = []
         for rule in self._fixed_review_rules:
             # Most pairs fail on the target. Avoid expensive source lookaheads
             # for the hundreds of thousands of retained bilingual entries.
-            bad = rule.get('_compiled_bad')
+            bad = rule.get('_compiled_fast_bad') or rule.get('_compiled_bad')
             if bad and not bad.search(ctx['zh']):
                 continue
             if self._eval_rule(rule, ctx):
@@ -859,22 +1000,33 @@ class RulesEngine:
             return True
         if t_s.isupper() and 2 <= len(t_s) <= 6 and t_s.isascii() and t_s.isalnum():
             return True
-        if t_s == s_s and re.fullmatch(
-            r"(?:(?:RABe|Re)\s+\d{2,4}|(?:Ge|ABe)\s+\d+/\d+(?:\s+(?:I|II|III|IV))?|Mat\s*'\d{2}|TVM-\d{3}|TGV(?:\s+(?:Duplex|Réseau|POS))?|Nova\s+\d+)",
-            t_s,
-        ):
+        if t_s == s_s and _VERBATIM_ROLLING_STOCK_RE.fullmatch(t_s):
             return True
         return False
 
-    def translation_blockers(self, source: str, zh: str, terms: dict[str, str] | None = None) -> list[str]:
+    def translation_blockers(
+        self,
+        source: str,
+        zh: str,
+        terms: dict[str, str] | None = None,
+        *,
+        evidence: dict[str, Any] | None = None,
+    ) -> list[str]:
         """Non-optional checks shared by generated text, TM reuse and release."""
-        tags = self.fixed_review_tags(source, zh)
-        tags.extend(self.hard_rejection_reasons(source, zh))
+        tags = self.fixed_review_tags(source, zh, evidence=evidence)
+        tags.extend(self.hard_rejection_reasons(source, zh, evidence=evidence))
         if self.missing_han(source, zh, terms):
             tags.append('missing_han')
         return list(dict.fromkeys(tags))
 
-    def hard_rejection_reasons(self, source: str, target: str, *, mode: str = 'general') -> list[str]:
+    def hard_rejection_reasons(
+        self,
+        source: str,
+        target: str,
+        *,
+        mode: str = 'general',
+        evidence: dict[str, Any] | None = None,
+    ) -> list[str]:
         if not is_valid_translation(source, target):
             return ['invalid_basic']
         reasons: list[str] = []
@@ -957,7 +1109,7 @@ class RulesEngine:
         ):
             reasons.append('tag_dropped')
         # Declarative domain_bad_* rules sourced exclusively from kb/rules/hard_reject.json
-        ctx = {'source': ss, 'zh': zs, 'engine': self}
+        ctx = {'source': ss, 'zh': zs, 'engine': self, 'evidence': evidence}
         for rule in self._domain_bad_rules:
             if self._eval_rule(rule, ctx):
                 reasons.append('domain_mistranslation')
@@ -968,13 +1120,27 @@ class RulesEngine:
             reasons.append('sentence_dropped')
         return reasons
 
-    def is_acceptable_translation(self, source: str, target: str, *, mode: str = 'general') -> bool:
-        return not self.hard_rejection_reasons(source, target, mode=mode)
+    def is_acceptable_translation(
+        self,
+        source: str,
+        target: str,
+        *,
+        mode: str = 'general',
+        evidence: dict[str, Any] | None = None,
+    ) -> bool:
+        return not self.hard_rejection_reasons(source, target, mode=mode, evidence=evidence)
 
-    def describe_defects(self, source: str, target: str, reasons: list[str] | None = None) -> str:
-        tags = reasons if reasons is not None else self.hard_rejection_reasons(source, target)
+    def describe_defects(
+        self,
+        source: str,
+        target: str,
+        reasons: list[str] | None = None,
+        *,
+        evidence: dict[str, Any] | None = None,
+    ) -> str:
+        tags = reasons if reasons is not None else self.hard_rejection_reasons(source, target, evidence=evidence)
         parts: list[str] = []
-        ctx = {'source': source or '', 'zh': target or '', 'engine': self}
+        ctx = {'source': source or '', 'zh': target or '', 'engine': self, 'evidence': evidence}
         for tag in tags:
             if tag == 'bare_foreign_word':
                 bad_toks = find_bare_foreign_words(source, target)[:6]
@@ -986,13 +1152,22 @@ class RulesEngine:
                 for rule in self._domain_bad_rules:
                     if self._eval_rule(rule, ctx):
                         parts.append(rule.get('message', ''))
+            elif tag in self._domain_bad_by_id:
+                parts.append(self._domain_bad_by_id[tag].get('message', tag))
             elif tag in _REASON_HINTS:
                 parts.append(_REASON_HINTS[tag])
             else:
                 parts.append(tag)
         return '；'.join(dict.fromkeys(p for p in parts if p))
 
-    def audit_translation(self, source: str, target: str, *, hard_reasons: list[str] | None = None) -> list[str]:
+    def audit_translation(
+        self,
+        source: str,
+        target: str,
+        *,
+        hard_reasons: list[str] | None = None,
+        evidence: dict[str, Any] | None = None,
+    ) -> list[str]:
         issues: list[str] = []
         if not isinstance(target, str) or not target.strip() or target.strip() == 'TBT':
             return ['untranslated']
@@ -1005,26 +1180,41 @@ class RulesEngine:
         has_han = bool(HAN.search(t_stripped))
         verbatim_exempt = False
         if not has_han or unchanged:
-            temp = _TEMP_SRC_RE.fullmatch(s_stripped)
-            temp_t = _TEMP_TGT_RE.fullmatch(t_stripped) if temp else None
-            same_temp = bool(temp and temp_t and temp_t.group(1) == temp.group(1))
-            ns_norm = _WS_HYPHEN_RE.sub('', s_stripped).casefold()
-            nt_norm = _WS_HYPHEN_RE.sub('', t_stripped).casefold()
-            same_rail = bool(ns_norm and ns_norm == nt_norm and (t_stripped in _VERBATIM_RAIL_TOKENS or nt_norm in _VERBATIM_RAIL_TOKENS_NORM))
-            if same_temp or same_rail:
+            if unchanged and not is_translatable(source):
                 verbatim_exempt = True
-            elif unchanged:
-                toks = t_stripped.split()
-                verbatim_exempt = bool(
-                    _UNIT_READING_RE.fullmatch(t_stripped)
-                    or _COMP_READING_RE.fullmatch(t_stripped)
-                    or is_verbatim_exempt_vehicle_code(source)
-                    or t_stripped in _VERBATIM_RAIL_TOKENS
-                    or all(tok in _VERBATIM_RAIL_TOKENS for tok in toks)
-                    or (any(tok in _VERBATIM_RAIL_TOKENS for tok in toks) and all(tok in _VERBATIM_RAIL_TOKENS or _VERBATIM_NUM_TOK_RE.fullmatch(tok) for tok in toks))
-                    or _WAGON_CODE_EXEMPT_RE.fullmatch(t_stripped)
-                    or _SJ_CODE_RE.fullmatch(t_stripped)
+            else:
+                temp = _TEMP_SRC_RE.fullmatch(s_stripped)
+                temp_t = _TEMP_TGT_RE.fullmatch(t_stripped) if temp else None
+                same_temp = bool(temp and temp_t and temp_t.group(1) == temp.group(1))
+                ns_norm = _WS_HYPHEN_RE.sub('', s_stripped).casefold()
+                nt_norm = _WS_HYPHEN_RE.sub('', t_stripped).casefold()
+                same_rail = bool(
+                    ns_norm
+                    and ns_norm == nt_norm
+                    and (
+                        t_stripped in _VERBATIM_RAIL_TOKENS
+                        or nt_norm in _VERBATIM_RAIL_TOKENS_NORM
+                        or t_stripped in self.extra_safe_no_han_codes
+                        or nt_norm in self._extra_safe_no_han_norm
+                    )
                 )
+                curated_op_abbr = s_stripped.casefold() == 'gb railfreight' and t_stripped == 'GBRf'
+                if same_temp or same_rail or curated_op_abbr:
+                    verbatim_exempt = True
+                elif unchanged:
+                    toks = t_stripped.split()
+                    verbatim_exempt = bool(
+                        _UNIT_READING_RE.fullmatch(t_stripped)
+                        or _COMP_READING_RE.fullmatch(t_stripped)
+                        or is_verbatim_exempt_vehicle_code(source)
+                        or RAIL_CODE_RE.fullmatch(t_stripped)
+                        or _VERBATIM_ROLLING_STOCK_RE.fullmatch(t_stripped)
+                        or t_stripped in _VERBATIM_RAIL_TOKENS
+                        or all(tok in _VERBATIM_RAIL_TOKENS for tok in toks)
+                        or (any(tok in _VERBATIM_RAIL_TOKENS for tok in toks) and all(tok in _VERBATIM_RAIL_TOKENS or _VERBATIM_NUM_TOK_RE.fullmatch(tok) for tok in toks))
+                        or _WAGON_CODE_EXEMPT_RE.fullmatch(t_stripped)
+                        or _SJ_CODE_RE.fullmatch(t_stripped)
+                    )
         if unchanged and is_translatable(source) and not verbatim_exempt:
             issues.append('untranslated')
         if TOKEN.findall(source) != TOKEN.findall(target):
@@ -1055,7 +1245,7 @@ class RulesEngine:
             non_space = [c for c in TOKEN.sub('', target) if not c.isspace()]
             if non_space and sum(c.isascii() and c.isalpha() for c in non_space) / len(non_space) > 0.65:
                 issues.append('high_latin_ratio')
-        hr = hard_reasons if hard_reasons is not None else self.hard_rejection_reasons(source, target)
+        hr = hard_reasons if hard_reasons is not None else self.hard_rejection_reasons(source, target, evidence=evidence)
         for tag in hr:
             if tag not in issues and tag != 'invalid_basic':
                 issues.append(tag)
@@ -1285,12 +1475,13 @@ class RulesEngine:
         row_terms: dict[str, str] | None = None,
         pak_name: str = '',
         stage_semantic: bool = True,
+        evidence: dict[str, Any] | None = None,
     ) -> tuple[str, str]:
         if not isinstance(new_zh, str) or not new_zh.strip():
             return 'reject', 'empty_translation'
         if old_zh and old_zh.strip() == new_zh.strip():
             return 'allow_direct', 'no_change'
-        blockers = self.translation_blockers(source, new_zh, row_terms)
+        blockers = self.translation_blockers(source, new_zh, row_terms, evidence=evidence)
         if blockers:
             return 'reject', '|'.join(blockers)
         ctx = {'source': source or '', 'old_zh': old_zh, 'new_zh': new_zh, 'terms': row_terms or {}, 'pak_name': pak_name, 'engine': self}

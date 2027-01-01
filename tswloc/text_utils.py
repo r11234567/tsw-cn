@@ -1100,7 +1100,7 @@ def try_compose_formation(source: str, term_lookup: dict[str, str]) -> str | Non
         ('MüNeX', 'MüNeX 客车'),
         ('Bpmmbdzf 286.3', 'Bpmmbdzf 286.3'),
         ('ÖBB 4024 CityShuttle', '奥铁 4024 型动车组 CityShuttle'),
-        ('ÖBB 4024 CityShuttle Regiobahn/S-Bahn Steiermark', '奥铁 4024 型动车组 CityShuttle Regiobahn/施蒂利亚州快铁'),
+        ('ÖBB 4024 CityShuttle Regiobahn/S-Bahn Steiermark', '奥铁 4024 型动车组 CityShuttle 区域列车/施蒂利亚州城市快铁'),
     ):
         low_lookup.setdefault(en.lower(), zh)
     segs = [seg.strip() for seg in s.split(' + ')]
@@ -1551,6 +1551,13 @@ def nearby_sources(source: str, pos: int, size: int, source_at: Callable[[int], 
 
 def _build_term_pattern(term: str) -> re.Pattern[str]:
     esc = re.escape(term)
+    if term.lower() == 'possession':
+        poss_guard_left = (
+            r'(?<!\bmy\s)(?<!\bhis\s)(?<!\bher\s)(?<!\bits\s)(?<!\bour\s)'
+            r'(?<!\byour\s)(?<!\btheir\s)(?<!\btake\s)(?<!\btook\s)'
+            r'(?<!\btaken\s)(?<!\btaking\s)(?<!\bpersonal\s)(?<!\bprivate\s)'
+        )
+        return re.compile(poss_guard_left + _WORD_BOUND_LEFT + esc + r's?' + _WORD_BOUND_RIGHT + r'(?!\s+of\b)', re.I)
     has_alpha = any(c.isalpha() for c in term)
     is_short_upper = 2 <= len(term) <= 5 and has_alpha and term.isupper()
     flags = 0 if is_short_upper else re.I

@@ -14,6 +14,39 @@ ROOT = Path(__file__).resolve().parents[1]
 REPAK = ROOT / 'tools' / 'repak.exe'
 
 
+_LEGACY_V9_CURATED_KEYS = frozenset({
+    'AWC Class 805', 'CD 750 Green', 'Cab', 'Cabin Lights On', 'Carlisle N.Y.',
+    'Class 165 GWR', 'Class 170/5 WMT', 'Class 70', 'Class 70 FL', 'Class 90 DB Blue',
+    'Class 90 DB Blue Light Engine', 'Cross City', 'DB BR 101', 'Doncaster R.M.T.',
+    'Electro-Motive', 'FKA', 'Felixstowe North F.L.T.', 'Freightliner',
+    'Freightliner Class 70', 'GB Railfreight', 'GBRf', 'Grampus - Medway Valley Line',
+    'Headlights', 'Henley-on-Thames', 'Hodkovice nad Mohelkou', 'Lawley Street F.L.T.', 'Liberec',
+    'Liberec - Stará Paka', 'London Gateway Frghtliner', 'M.C.T.',
+    'Manchester Airport Commuter', 'Medway Valley Line', 'Medway Valley: Strood - Tonbridge',
+    'Neckartalbahn', 'South Yorkshire Jn.', 'Southampton M.C.T.', 'Southeastern',
+    'Stará Paka', 'Strood', 'THROTTLE/BRAKE', 'Tilbury', 'Timetable',
+    'Trafford Park F.L.T.', 'WCML: Crewe to Milton Keynes', 'West Coast Main Line',
+    'ÖBB 5022 (Cityjet)', 'Železný Brod',
+})
+
+
+def _load_legacy_v9_curated_fixture() -> dict[str, str]:
+    """Build archived V9 flat dictionary fixture after Wave 2 migrated duplicates into L1/L2/L3."""
+    merged: dict[str, str] = {}
+    ddir = ROOT / 'kb' / 'dictionaries'
+    for rel in (
+        sorted((ddir / 'L2_region').glob('*.json'))
+        + sorted((ddir / 'L3_dlc').glob('*.json'))
+        + [ddir / 'L1_global.json', ddir / 'curated_overrides.json']
+    ):
+        if rel.is_file():
+            data = json.loads(rel.read_text(encoding='utf-8'))
+            for k, v in data.items():
+                if isinstance(k, str) and isinstance(v, str) and k in _LEGACY_V9_CURATED_KEYS:
+                    merged[k] = v
+    return merged
+
+
 def load_colab_engine(work_root: Path):
     """Load pure engine + pack_lib sections from colab_runtime.py into an isolated namespace."""
     src = (ROOT / 'archive_legacy' / 'colab_runtime.py').read_text(encoding='utf-8')
@@ -101,7 +134,7 @@ def load_colab_engine(work_root: Path):
         'strip_operator_suffix': text_ops.strip_operator_suffix,
         'sanitize_legacy_zh': text_ops.sanitize_legacy_zh,
         'IN_COLAB': False,
-        'ZIP_CURATED_OVERRIDES': json.loads((ROOT / 'kb/dictionaries/curated_overrides.json').read_text(encoding='utf-8')),
+        'ZIP_CURATED_OVERRIDES': _load_legacy_v9_curated_fixture(),
         'ZIP_DICTIONARIES': {},
         'CURATED_OVERRIDES_PATH': work_root / 'library' / 'curated_overrides.json',
         'DICTIONARIES_DIR': work_root / 'library' / 'dictionaries',

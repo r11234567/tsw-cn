@@ -299,7 +299,7 @@ def run_stage2_translate(
     def _safe_history(wid, zh, terms):
         m = item_meta[wid]
         return (not m.get('low_station') and not m.get('context_ambiguous')
-                and not rules.audit_translation(m['source'], zh)
+                and not rules.audit_translation(m['source'], zh, evidence=m.get('service_evidence'))
                 and not rules.find_glossary_violations(m['source'], zh, terms)
                 and not rules.is_high_risk_review_item(m['source']))
 
@@ -426,7 +426,7 @@ def run_stage2_translate(
             if not zh or not zh.strip():
                 return ['empty']
             final[wid] = (zh, before)
-            bad = rules.translation_blockers(src, zh, row.get('terms'))
+            bad = rules.translation_blockers(src, zh, row.get('terms'), evidence=m.get('service_evidence'))
             bad.extend(station_fallback_issues(m, zh))
             bad.extend(h.rule_id for h in rules.check_p1(src, zh, stage='translate_hard'))
             return list(dict.fromkeys(bad))
