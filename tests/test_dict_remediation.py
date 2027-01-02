@@ -820,6 +820,159 @@ class TestDictionaryRemediation(unittest.TestCase):
         self.assertIn('missing_han', self.rules.translation_blockers('GB Railfreight service to Crewe', 'GBRf'))
         self.assertTrue(self.rules.audit_translation('STOP', 'STOP'))
 
+    def test_extract_partial_german_preserves_slot_de_and_packer_per_key_service_gate(self) -> None:
+        import extract_pack
+        from tswloc.locres import native_hash, save as save_locres
+        from tswloc.packer import ensure_repak, pack_and_archive
+        from tswloc.text_utils import load_routes_countries_from_dict
+
+        # 1. All dead ambiguous short control words removed from glossary.csv
+        glossary = self.eff['glossary']
+        for dead in ('Active', 'Blind', 'Both', 'Couple', 'Fast', 'Hold', 'Horn', 'Slow', 'Volume'):
+            self.assertNotIn(dead, glossary)
+
+        # 2. Newly added DLCs resolve to explicit countries (no 'global' fallback)
+        rc = load_routes_countries_from_dict(self.eff['routes'])
+        self.assertEqual(infer_pak_region_context(['Artemis'], '', rc)[0], 'uk')
+        self.assertEqual(infer_pak_region_context(['ArtemisBirthdayPack'], '', rc)[0], 'uk')
+        self.assertEqual(infer_pak_region_context(['TrainingCentre-coredata'], '', rc)[0], 'uk')
+        self.assertEqual(infer_pak_region_context(['HolidayExpress'], '', rc)[0], 'us')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repak_bin = REPAK if REPAK.is_file() else ensure_repak(root / 'repak_cache')
+
+            # 3. Packer per-key loc_key gate on conflicted Service {Service} table (DSNClass31)
+            st = RunStorage(root / 'work', run_tag='dsn31-pack', input_sha='0000000000000000')
+            src = 'Service {Service}'
+            sid = text_sha16(src)
+            slot_31 = 'TS2Prototype/Plugins/DLC/DSN_BR_Class31-1/Content/DSN_BR_Class31-1.locres'
+            k_brake = '/CE6416CB45E2BE9862D5EABAA9381DC3'
+            k_leist = '/EA3B39524785307E48463AA5B64BEB23'
+            strings = {
+                sid: {
+                    's': src, 'paks': ['DSNClass31'], 'scopes': ['dlc'], 'role': 'cab_ui',
+                    'slot_ctx': {
+                        'DSNClass31::DSN_BR_Class31-1': {
+                            'de': '', 'de_conflict': True, 'role': 'cab_ui',
+                            'key_de': {
+                                k_brake: 'Bremsen {Service}',
+                                k_leist: 'Leistung {Service}',
+                            },
+                        },
+                    },
+                },
+            }
+            dlc_tables = {
+                slot_31: {
+                    'pak': 'DSNClass31',
+                    'entries': [
+                        [k_brake, 1463860688, None, sid],
+                        [k_leist, 1463860688, None, sid],
+                    ],
+                },
+            }
+            plan = build_work_plan(
+                strings, dlc_tables, {'mods': {}}, storage=st, rules=self.rules,
+                tiered_dicts=self.eff['tiered_dicts'], routes=self.eff['routes'],
+            )
+            # Inject bad '班次 {Service}' and bypass mandatory audit via diagnostic_only or reviewed state:
+            # strict_p1_gate MUST block because k_brake has German 'Bremsen {Service}'!
+            bad_zh = '班次 {Service}'
+            plan['resolved_layers'][sid] = ('ai_llm', bad_zh)
+            plan['resolved_scoped'][('DSNClass31', sid)] = bad_zh
+            st.merge_mandatory_audit_state(upserts=[], resolved_keys=[f'DSNClass31::{sid}'])
+            st.append_review_done([{'k': f'DSNClass31::{sid}', 'status': 'OK', 'zh_hash': text_sha16(bad_zh)}])
+            with self.assertRaisesRegex(RuntimeError, 'P1 硬 QA 门禁拦截'):
+                pack_and_archive(
+                    plan, strings, dlc_tables, {'mods': {}},
+                    rules=self.rules, storage=st, repak_bin=repak_bin,
+                )
+            p1_csv = st.p1_blockers_csv_path.read_text(encoding='utf-8-sig')
+            self.assertIn(k_brake, p1_csv)
+            self.assertIn('domain_bad_116', p1_csv)
+
+            # Whereas '常用制动 {Service}' passes cleanly on both keys and packs round-trip!
+            good_zh = '常用制动 {Service}'
+            plan['resolved_layers'][sid] = ('ai_llm', good_zh)
+            plan['resolved_scoped'][('DSNClass31', sid)] = good_zh
+            st.append_review_done([{'k': f'DSNClass31::{sid}', 'status': 'OK', 'zh_hash': text_sha16(good_zh)}])
+            pack_res = pack_and_archive(
+                plan, strings, dlc_tables, {'mods': {}},
+                rules=self.rules, storage=st, repak_bin=repak_bin,
+            )
+            self.assertEqual(len(pack_res['built_paks']), 1)
+
+            # 4. extract_pack: 1 key with German + 1 key missing German in same slot must NOT trigger false de_conflict
+            core_dir = root / 'core'
+            dlc_dir = root / 'dlc'
+            core_dir.mkdir()
+            dlc_dir.mkdir()
+
+            def _pack(src_d: Path, dst_pak: Path) -> None:
+                subprocess.run(
+                    [str(repak_bin), 'pack', str(src_d), str(dst_pak), '--version', 'V11', '--compression', 'Zlib', '-q'],
+                    check=True,
+                )
+
+            c_stage = root / '_core_stage'
+            save_locres(c_stage / 'TS2Prototype/Content/Localization/CSXHeavyHaul/en/CSXHeavyHaul.locres',
+                        {'UI/CORE': (native_hash('Core'), 'Core')})
+            _pack(c_stage, core_dir / 'TS2Prototype-WindowsNoEditor.pak')
+
+            d_stage = root / '_dlc_stage'
+            en_rel = 'TS2Prototype/Plugins/DLC/TestCab/Content/Localization/TestCab/en/TestCab.locres'
+            de_rel = 'TS2Prototype/Plugins/DLC/TestCab/Content/Localization/TestCab/de/TestCab.locres'
+            h_pressed = native_hash('Pressed')
+            h_open = native_hash('Open')
+            save_locres(d_stage / en_rel, {
+                'K/P1': (h_pressed, 'Pressed'),
+                'K/P2': (h_pressed, 'Pressed'),
+                'K/O1': (h_open, 'Open'),
+                'K/O2': (h_open, 'Open'),
+            })
+            # K/P1 has German 'Gedrückt', K/P2 is missing from de table; K/O1 & K/O2 have genuinely distinct German
+            save_locres(d_stage / de_rel, {
+                'K/P1': (h_pressed, 'Gedrückt'),
+                'K/O1': (h_open, 'Offen'),
+                'K/O2': (h_open, 'Geöffnet'),
+            })
+            _pack(d_stage, dlc_dir / 'TS2Prototype-WindowsNoEditor-TestCab.pak')
+
+            out_zip = root / 'out.zip'
+            old_state = (
+                extract_pack.REPAK, extract_pack.CACHE_DIR, extract_pack.INDEX_CACHE_PATH,
+                extract_pack.MOD_SNAPSHOT_PATH, extract_pack.MOD_KEY_REGISTRY_PATH, extract_pack.OUTPUT_DIR,
+            )
+            try:
+                extract_pack.REPAK = repak_bin
+                extract_pack.CACHE_DIR = root / 'ext_cache'
+                extract_pack.INDEX_CACHE_PATH = extract_pack.CACHE_DIR / 'idx.json'
+                extract_pack.MOD_SNAPSHOT_PATH = extract_pack.CACHE_DIR / 'mod_snap.json'
+                extract_pack.MOD_KEY_REGISTRY_PATH = extract_pack.CACHE_DIR / 'mod_reg.json'
+                extract_pack.OUTPUT_DIR = root / 'ext_out'
+                extract_pack.main([
+                    '--mode', 'dlc', '--core-dir', str(core_dir), '--dlc-dir', str(dlc_dir),
+                    '--out', str(out_zip), '--no-binary-patches',
+                ])
+            finally:
+                (
+                    extract_pack.REPAK, extract_pack.CACHE_DIR, extract_pack.INDEX_CACHE_PATH,
+                    extract_pack.MOD_SNAPSHOT_PATH, extract_pack.MOD_KEY_REGISTRY_PATH, extract_pack.OUTPUT_DIR,
+                ) = old_state
+
+            with ZipFile(out_zip) as zf:
+                ext_strings = json.loads(zf.read('strings.json'))
+            sc_pressed = ext_strings[text_sha16('Pressed')]['slot_ctx']['TestCab::TestCab']
+            self.assertEqual(sc_pressed['de'], 'Gedrückt')
+            self.assertFalse(sc_pressed.get('de_conflict', False))
+            self.assertNotIn('key_de', sc_pressed)
+
+            sc_open = ext_strings[text_sha16('Open')]['slot_ctx']['TestCab::TestCab']
+            self.assertEqual(sc_open['de'], '')
+            self.assertTrue(sc_open.get('de_conflict'))
+            self.assertEqual(sc_open['key_de'], {'K/O1': 'Offen', 'K/O2': 'Geöffnet'})
+
 
 if __name__ == '__main__':
     unittest.main()

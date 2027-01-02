@@ -1,6 +1,5 @@
 PBC,主手柄
 AWS,AWS
-Active,激活
 BP,BP
 Brake,制动
 WMT,西米德兰铁路
@@ -10,7 +9,6 @@ DRA,DRA
 GSMR,GSMR
 Car,车厢
 Coach,车厢
-Couple,连挂
 Coupler,车钩
 Uncouple,解挂
 Cut-In,切入
@@ -20,13 +18,10 @@ Cut Out,切除
 Emergency,紧急
 Emergency Brake,紧急制动
 Emergency Brakes,紧急制动
-Volume,音量
 Door,车门
 Door Open,车门打开
 Door Close,车门关闭
 Energised,通电
-Fast,快
-Hold,保持
 MR,主风缸
 BC,制动缸
 EQ,均衡缸
@@ -41,8 +36,6 @@ Marker Lights,标志灯
 Tail Lights,车尾灯
 Head Lights,前照灯
 XC,越野铁路
-Blind,遮阳帘
-Both,同时
 Doors Close,车门关闭
 Doors Open,车门打开
 Doors Release,车门解锁
@@ -60,13 +53,11 @@ Sit in Driver's Seat,坐在驾驶座上
 Sit in First Class Seat,坐在一等座座位上
 Coupled Test,连挂测试
 Radio Cut Out,电台切除
-Horn,鸣笛
 Horn Soft,柔和鸣笛
 B{BrakeText},B{BrakeText}
 P{PowerPos},P{PowerPos}
 Hill Start,坡道启动
 Intermittent,间歇
-Slow,慢
 Open Doors,打开车门
 Proceed at Restricted Speed.,依照限速行驶
 Proceed as signals indicate.,依照信号指示行驶

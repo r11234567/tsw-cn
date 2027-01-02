@@ -753,8 +753,11 @@ def main(argv=None):
                 if key_str:
                     all_kd = existing_sc.setdefault('_all_key_de', {})
                     all_kd[key_str] = clean_de
-                    if len(set(all_kd.values())) > 1:
+                    non_empty_de = {v for v in all_kd.values() if v}
+                    if len(non_empty_de) > 1:
                         existing_sc.update(de='', de_conflict=True)
+                    elif len(non_empty_de) == 1 and not existing_sc.get('de_conflict'):
+                        existing_sc['de'] = next(iter(non_empty_de))
                 elif existing_sc.get('de') and clean_de and existing_sc['de'] != clean_de:
                     existing_sc.update(de='', de_conflict=True)
                 elif not existing_sc.get('de') and clean_de and not existing_sc.get('de_conflict'):
@@ -1470,10 +1473,14 @@ def main(argv=None):
     for rec in strings_map.values():
         for sc in (rec.get('slot_ctx') or {}).values():
             all_kd = sc.pop('_all_key_de', None)
-            if isinstance(all_kd, dict) and len(set(all_kd.values())) > 1:
-                sc['de'] = ''
-                sc['de_conflict'] = True
-                sc['key_de'] = all_kd
+            if isinstance(all_kd, dict):
+                non_empty_de = {v for v in all_kd.values() if v}
+                if len(non_empty_de) > 1:
+                    sc['de'] = ''
+                    sc['de_conflict'] = True
+                    sc['key_de'] = all_kd
+                elif len(non_empty_de) == 1 and not sc.get('de_conflict'):
+                    sc['de'] = next(iter(non_empty_de))
 
     # 7. Write reports and content-addressed ZIP
     binary_patches: dict[str, bytes] = {}

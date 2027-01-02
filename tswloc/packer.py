@@ -380,7 +380,9 @@ def pack_and_archive(
                 _record_p1(pak_name, slot, key, src, zh, fixed=True)
             else:
                 m_here = meta_by_slot_sid.get((pak_name, slot_stem, sid)) or meta_by_pak_sid.get((pak_name, sid))
-                _record_qa(pak_name, slot, key, src, zh, raw, evidence=(m_here or {}).get('service_evidence'))
+                base_ev = (m_here or {}).get('service_evidence')
+                ev_here = {**base_ev, 'slot': slot, 'loc_key': key} if isinstance(base_ev, dict) else None
+                _record_qa(pak_name, slot, key, src, zh, raw, evidence=ev_here)
             return key, h, src, zh
         missing_rows.append({'scope': kind, 'pak': pak_name, 'slot': slot, 'key': key, 'hash': h, 'source': src, 'zh': ''})
         qa_counts['untranslated'] += 1
