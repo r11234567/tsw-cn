@@ -54,7 +54,7 @@ MODEL_GGUF_SPECS: dict[str, dict[str, dict[str, str]]] = {
         'IQ4_XS': {'repo': 'unsloth/gemma-4-31B-it-GGUF', 'file': 'gemma-4-31B-it-IQ4_XS.gguf'},
     },
     'gemma4-12b': {
-        'Q4_K_M': {'repo': 'unsloth/gemma-4-12B-it-GGUF', 'file': 'gemma-4-12B-it-Q4_K_M.gguf'},
+        'Q4_K_M': {'repo': 'unsloth/gemma-4-12b-it-GGUF', 'file': 'gemma-4-12b-it-Q4_K_M.gguf'},
     },
 }
 
@@ -357,8 +357,8 @@ class TranslationBudget:
                 yield prompt, row
         if prompt != base_prompt:
             yield base_prompt, row
-        if 'ref' in row:
-            row = {k: v for k, v in row.items() if k not in ('ref', 'ref_scope')}
+        if 'ref' in row or 'key_ref' in row:
+            row = {k: v for k, v in row.items() if k not in ('ref', 'ref_scope', 'key_ref')}
             yield base_prompt, row
         if 'prev_note' in row:
             yield base_prompt, {k: v for k, v in row.items() if k != 'prev_note'}

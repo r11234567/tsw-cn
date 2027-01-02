@@ -745,7 +745,14 @@ def build_work_plan(
                         elif _sc.get('de'):
                             key_de[f'{_st}:default'] = str(_sc['de'])
             if key_de:
-                refs['key_ref'] = dict(key_de)
+                distinct_key_de = list(dict.fromkeys(
+                    v.strip() for v in key_de.values()
+                    if isinstance(v, str) and v.strip() and v.strip() != src.strip()
+                ))
+                if len(distinct_key_de) > 1:
+                    refs['key_ref'] = [v[:240] for v in distinct_key_de[:8]]
+                elif len(distinct_key_de) == 1 and 'ref' not in refs:
+                    refs['ref'] = distinct_key_de[0]
             service_evidence = None
             service_ctx = 'not_applicable'
             service_conflict = False
@@ -761,9 +768,9 @@ def build_work_plan(
                 service_ctx = rules.classify_service_context(src, svc_ev)
                 if service_ctx != 'not_applicable':
                     service_evidence = svc_ev
-                    if service_ctx == 'brake' and isinstance(refs.get('audit_force_meta'), dict) and '指服务/班次而非制动' in refs['audit_force_meta'].get('reason', ''):
+                    if service_ctx in ('brake', 'conflict') and isinstance(refs.get('audit_force_meta'), dict) and '指服务/班次而非制动' in refs['audit_force_meta'].get('reason', ''):
                         refs.pop('audit_force_meta', None)
-                    elif service_ctx == 'conflict':
+                    if service_ctx == 'conflict':
                         service_conflict = True
                         if not is_forced:
                             mandatory_keys = sorted(

@@ -134,10 +134,11 @@ def coverage_report(wf, plan, out):
             rec['terms'] += bool(hits)
             refs = m['references']
             shared = refs.get('ref_scope') == 'shared'
+            has_ref = bool(refs.get('ref') or refs.get('key_ref'))
             rec['neighbors'] += bool(refs.get('neighbors'))
-            rec['ref'] += bool(refs.get('ref'))
-            rec['shared_ref'] += bool(refs.get('ref')) and shared
-            if not refs.get('neighbors') and (not refs.get('ref') or shared):
+            rec['ref'] += has_ref
+            rec['shared_ref'] += has_ref and shared
+            if not refs.get('neighbors') and (not has_ref or shared):
                 rec['no_local_context'] += 1
                 if len(samples[src]) < 3:
                     samples[src].append(m)

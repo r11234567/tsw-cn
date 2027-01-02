@@ -973,6 +973,117 @@ class TestDictionaryRemediation(unittest.TestCase):
             self.assertTrue(sc_open.get('de_conflict'))
             self.assertEqual(sc_open['key_de'], {'K/O1': 'Offen', 'K/O2': 'Geöffnet'})
 
+    def test_p0_key_ref_compaction_dsn31_5stage_symmetry_and_t4_gemma12b_spec(self) -> None:
+        from tswloc.llm_client import MODEL_GGUF_SPECS, TranslationBudget, estimate_tokens
+        from tswloc.planner import model_context
+        from tswloc.reviewer import run_review_stage
+
+        # 1. T4 review model gemma4-12b exact HuggingFace lowercase 12b repo & filename
+        g12_spec = MODEL_GGUF_SPECS['gemma4-12b']['Q4_K_M']
+        self.assertEqual(g12_spec['repo'], 'unsloth/gemma-4-12b-it-GGUF')
+        self.assertEqual(g12_spec['file'], 'gemma-4-12b-it-Q4_K_M.gguf')
+
+        # 2. P0: 208 loc_keys with 2 distinct German values must compact to 2 strings without UUID bloat
+        with tempfile.TemporaryDirectory() as tmp:
+            st = RunStorage(Path(tmp), run_tag='p0-208', input_sha='0000000000000000')
+            sid_open = text_sha16('Open')
+            huge_key_de = {
+                f'/A{i:07X}4FE4330F5A7BF6BB9CEB6595': ('Offen' if i % 2 == 0 else 'Geöffnet')
+                for i in range(208)
+            }
+            strings = {
+                sid_open: {
+                    's': 'Open', 'paks': ['PakDE'], 'scopes': ['dlc'], 'role': 'cab_ui',
+                    'slot_ctx': {
+                        'PakDE::BigCab': {'de': '', 'de_conflict': True, 'role': 'cab_ui', 'key_de': huge_key_de},
+                    },
+                },
+            }
+            dlc_tables = {
+                'TS2Prototype/Plugins/DLC/PakDE/Content/BigCab.locres': {
+                    'pak': 'PakDE',
+                    'entries': [[k, 1, None, sid_open] for k in huge_key_de],
+                },
+            }
+            plan = build_work_plan(
+                strings, dlc_tables, {'mods': {}}, storage=st, rules=self.rules,
+                tiered_dicts=self.eff['tiered_dicts'], routes={'countries': {'PakDE': 'de'}},
+            )
+            meta = plan['item_meta'][sid_open]
+            ctx_payload = model_context(meta, plan['match_terms_for'])
+            self.assertEqual(ctx_payload['key_ref'], ['Offen', 'Geöffnet'])
+            wire_json = json.dumps([{'id': sid_open, 'src': 'Open', **ctx_payload}], ensure_ascii=False)
+            self.assertNotIn('4FE4330F5A7BF6BB9CEB6595', wire_json)
+            self.assertLess(estimate_tokens(wire_json), 150)
+
+            # TranslationBudget.variants also strips key_ref when shrinking extreme rows
+            budget = TranslationBudget(8192, 3800)
+            lean_variants = [r for _p, r in budget.variants('sys', 'sys', {'id': '1', 'src': 'Open', **ctx_payload})]
+            self.assertTrue(any('key_ref' not in r for r in lean_variants))
+
+        # 3. P1: DSNClass31 conflicted Service {Service} must reject '班次 {Service}' across TM resume, Stage 2, and Stage 3 writeback
+        with tempfile.TemporaryDirectory() as tmp:
+            st = RunStorage(Path(tmp), run_tag='p1-dsn31', input_sha='0000000000000000')
+            src = 'Service {Service}'
+            sid = text_sha16(src)
+            k_brake = '/CE6416CB45E2BE9862D5EABAA9381DC3'
+            k_leist = '/EA3B39524785307E48463AA5B64BEB23'
+            strings = {
+                sid: {
+                    's': src, 'paks': ['DSNClass31'], 'scopes': ['dlc'], 'role': 'cab_ui',
+                    'slot_ctx': {
+                        'DSNClass31::DSN_BR_Class31-1': {
+                            'de': '', 'de_conflict': True, 'role': 'cab_ui',
+                            'key_de': {k_brake: 'Bremsen {Service}', k_leist: 'Leistung {Service}'},
+                        },
+                    },
+                },
+            }
+            dlc_tables = {
+                'TS2Prototype/Plugins/DLC/DSN_BR_Class31-1/Content/DSN_BR_Class31-1.locres': {
+                    'pak': 'DSNClass31',
+                    'entries': [[k_brake, 1463860688, None, sid], [k_leist, 1463860688, None, sid]],
+                },
+            }
+            # (a) Bad cached '班次 {Service}' in current-run TM must be rejected on resume!
+            st.append_ai_tm([{'k': f'DSNClass31::{sid}', 'sid': sid, 's': src, 'zh': '班次 {Service}', 'pak': 'DSNClass31', 'role': 'cab_ui', 'layer': 'ai_llm'}])
+            plan = build_work_plan(
+                strings, dlc_tables, {'mods': {}}, storage=st, rules=self.rules,
+                tiered_dicts=self.eff['tiered_dicts'], routes=self.eff['routes'],
+                audit_force_pairs={('DSNClass31', sid)},
+                audit_force_meta={f'DSNClass31::{sid}': {'reason': '语义错误，Service在此指服务/班次而非制动', 'prev_bad': '常用制动 {Service}'}},
+            )
+            self.assertNotIn(sid, plan['resolved_layers'])
+            self.assertNotIn('audit_force_meta', plan['item_meta'][sid]['references'])
+            self.assertEqual(plan['item_meta'][sid]['references']['key_ref'], ['Bremsen {Service}', 'Leistung {Service}'])
+
+            # (b) Stage 2 translator must reject '班次 {Service}' immediately (never persist to ai_tm)
+            bad_cli = OpenAICompatClient(
+                '', 'mock',
+                transport=lambda _s, u, _p: json.dumps({'rows': [{'id': r['id'], 'zh': r['src'].replace('Service', '班次')} for r in json.loads(u)]}, ensure_ascii=False),
+            )
+            tr_bad = run_stage2_translate(plan, kb=self.kb, rules=self.rules, storage=st, client=bad_cli)
+            self.assertNotIn(sid, plan['resolved_layers'])
+            self.assertTrue(tr_bad['failed'])
+            self.assertTrue(any('domain_bad_116' in f.get('defect', '') for f in tr_bad['failed']))
+
+            # (c) Stage 2 translator accepts '常用制动 {Service}', and Stage 3 review writeback rejects rewriting back to '班次 {Service}'
+            good_cli = OpenAICompatClient(
+                '', 'mock',
+                transport=lambda _s, u, _p: json.dumps({'rows': [{'id': r['id'], 'zh': r['src'].replace('Service', '常用制动')} for r in json.loads(u)]}, ensure_ascii=False),
+            )
+            tr_good = run_stage2_translate(plan, kb=self.kb, rules=self.rules, storage=st, client=good_cli)
+            self.assertEqual(tr_good['translated'], 1)
+            self.assertEqual(plan['resolved_layers'][sid][1], '常用制动 {Service}')
+
+            rev_bad_cli = OpenAICompatClient(
+                '', 'mock',
+                transport=lambda _s, u, _p: json.dumps({r['id']: ['班次 {Service}', '误改班次'] for r in json.loads(u)}, ensure_ascii=False),
+            )
+            rev_res = run_review_stage(plan, kb=self.kb, rules=self.rules, storage=st, client=rev_bad_cli)
+            self.assertEqual(rev_res['direct_commits'], 0)
+            self.assertEqual(plan['resolved_layers'][sid][1], '常用制动 {Service}')
+
 
 if __name__ == '__main__':
     unittest.main()

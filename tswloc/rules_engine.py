@@ -701,7 +701,7 @@ def _op_service_brake_context(rule: dict[str, Any], ctx: dict[str, Any]) -> bool
     brake_bad = rule.get('_compiled_brake_bad')
     if brake_bad is not None and brake_bad.search(zh):
         eng: RulesEngine | None = ctx.get('engine')
-        return bool(eng and eng.classify_service_context(ctx.get('source', ''), ctx.get('evidence')) == 'brake')
+        return bool(eng and eng.classify_service_context(ctx.get('source', ''), ctx.get('evidence')) in ('brake', 'conflict'))
     return False
 
 
